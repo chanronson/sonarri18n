@@ -255,3 +255,54 @@ fn chinese_script_match_matrix_covers_every_cell_both_families() {
     }
     assert_eq!(assertions, 48);
 }
+
+#[test]
+fn strict_scripted_expected_never_matches_no_script_stream() {
+    // Spec §8.6 strict rule: a scripted expected (any Chinese-family base,
+    // including cmn/yue) matches only a script-equal stream.
+    assert_eq!(
+        language_matches(
+            &"cmn-hans".into(),
+            Some(&"cmn".into()),
+            ChineseFamily::Strict
+        ),
+        MatchClass::NoMatch
+    );
+    assert_eq!(
+        language_matches(
+            &"yue-hant".into(),
+            Some(&"yue".into()),
+            ChineseFamily::Strict
+        ),
+        MatchClass::NoMatch
+    );
+    assert_eq!(
+        language_matches(
+            &"cmn-hans".into(),
+            Some(&"cmn-hans".into()),
+            ChineseFamily::Strict
+        ),
+        MatchClass::Match
+    );
+    assert_eq!(
+        language_matches(&"zh-Hans".into(), Some(&"zh".into()), ChineseFamily::Strict),
+        MatchClass::NoMatch
+    );
+    // Macrolanguage behaviour is unchanged.
+    assert_eq!(
+        language_matches(
+            &"cmn-hans".into(),
+            Some(&"cmn".into()),
+            ChineseFamily::Macrolanguage
+        ),
+        MatchClass::Match
+    );
+    assert_eq!(
+        language_matches(
+            &"yue-hant".into(),
+            Some(&"yue".into()),
+            ChineseFamily::Macrolanguage
+        ),
+        MatchClass::Match
+    );
+}

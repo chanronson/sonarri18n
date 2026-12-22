@@ -296,18 +296,11 @@ pub fn language_matches(
                         MatchClass::NoMatch
                     }
                 }
-                (Some(exp_script), None) => match family {
+                (Some(_), None) => match family {
                     ChineseFamily::Macrolanguage => MatchClass::Match,
                     // Strict: a no-script stream never matches a scripted
-                    // zh expected; cmn/yue hosts keep primary equality.
-                    ChineseFamily::Strict => {
-                        if exp_base == "zh" {
-                            let _ = exp_script;
-                            MatchClass::NoMatch
-                        } else {
-                            MatchClass::Match
-                        }
-                    }
+                    // expected, for every Chinese-family base (§8.6).
+                    ChineseFamily::Strict => MatchClass::NoMatch,
                 },
                 _ => MatchClass::Match,
             };
