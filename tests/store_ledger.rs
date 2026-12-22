@@ -629,3 +629,45 @@ async fn store_satisfies_probe_cache_port_round_trip() {
 
     store.ping().await.unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_claims_exactly_one_wins_without_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.db");
+    let now: i64 = 1_700_000_000_000;
+    // Two independent Store pools on the same DB file, like the
+    // webhook handler and the poller racing on `claim_item` (§9.5).
+    let store_a = Store::open(&path).await.unwrap();
+    let store_b = Store::open(&path).await.unwrap();
+    for round in 0..10 {
+        let key = format!("race-{round}");
+        store_a
+            .upsert_item(&seed(&key, 100 + round, ItemState::Pending), now)
+            .await
+            .unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let a_clone = store_a.clone();
+        let key1 = key.clone();
+        let first = tokio::spawn(async move {
+            b1.wait().await;
+            a_clone.claim_item(&key1, "worker-a", now, 120).await
+        });
+        let b2 = barrier.clone();
+        let b_clone = store_b.clone();
+        let second = tokio::spawn(async move {
+            b2.wait().await;
+            b_clone.claim_item(&key, "worker-b", now, 120).await
+        });
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert_ne!(first, second, "round {round}: exactly one claim must win");
+        let row = store_a
+            .get_item(&format!("race-{round}"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, ItemState::InProgress);
+        assert_eq!(row.lease_expires_at, Some(now + 120_000));
+    }
+}

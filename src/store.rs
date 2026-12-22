@@ -590,8 +590,11 @@ impl Store {
         Ok(())
     }
 
-    /// Claim with `BEGIN IMMEDIATE` semantics via a transaction (§9.5):
-    /// exactly one row updated means the claim succeeded.
+    /// Claim under an explicit `BEGIN IMMEDIATE` transaction (§9.5):
+    /// the write lock is taken before the UPDATE so a concurrent claim
+    /// waits and then sees 0 rows updated instead of failing with
+    /// `SQLITE_BUSY` on a deferred lock upgrade. Exactly one row
+    /// updated means the claim succeeded.
     pub async fn claim_item(
         &self,
         item_key: &str,
@@ -600,7 +603,7 @@ impl Store {
         lease_secs: i64,
     ) -> Result<bool, StoreError> {
         let expires = now_ms.saturating_add(lease_secs.saturating_mul(1000));
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE items SET state='InProgress', lease_owner=?, lease_expires_at=?, updated_at=? \
              WHERE item_key=? AND (state != 'InProgress' OR lease_expires_at < ?)",
@@ -787,7 +790,10 @@ impl Store {
 
     /// Update the item and insert the `notify_log` dedup row in one
     /// transaction. Returns whether the dedup row was new. This is the
-    /// only `notify_log` writer.
+    /// only `notify_log` writer. The transaction needs no
+    /// `BEGIN IMMEDIATE`: its first statement is the UPDATE, so the
+    /// write lock is taken before any read and the dedup insert sees
+    /// a committed or current snapshot only.
     pub async fn save_item_and_notify(
         &self,
         item: &ItemRow,
