@@ -1,0 +1,9 @@
+{
+  "id": 9,
+  "title": "Test Movie",
+  "tmdbId": 98765,
+  "imdbId": "tt7654321",
+  "qualityProfileId": 2,
+  "year": 2021,
+  "originalLanguage": "Japanese"
+}

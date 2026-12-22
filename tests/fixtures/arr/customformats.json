@@ -1,0 +1,30 @@
+[
+  {
+    "id": 1,
+    "name": "English Required",
+    "specifications": [
+      {
+        "implementation": "LanguageSpecification",
+        "required": true,
+        "language": {"id": 1, "name": "English"}
+      },
+      {
+        "implementation": "LanguageSpecification",
+        "value": 2,
+        "negate": true,
+        "exceptLanguage": true
+      }
+    ]
+  },
+  {
+    "id": 2,
+    "name": "French Via Value",
+    "specs": [
+      {
+        "implementation": "LanguageSpecification",
+        "required": true,
+        "value": "French"
+      }
+    ]
+  }
+]

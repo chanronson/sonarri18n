@@ -1,0 +1,306 @@
+//! `ArrClient` trait and HTTP implementation for *arr `/api/v3` (§12).
+
+use super::types::{
+    ApiVersionInfo, ArrError, ArrErrorKind, ArrLanguage, CommandStatus, CustomFormat,
+    DeleteOutcome, Episode, EpisodeFile, HistoryPage, HistoryQuery, Movie, MovieFile,
+    QualityProfile, QueueItem, ReleasePush, SearchCommand, Series, SystemStatus,
+};
+use crate::config::{InstanceConfig, InstanceKind};
+use async_trait::async_trait;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::time::Duration;
+
+const MAX_READ_ATTEMPTS: usize = 3;
+const READ_RETRY_BACKOFF: Duration = Duration::from_millis(10);
+
+#[async_trait]
+pub trait ArrClient: Send + Sync {
+    async fn api_version(&self) -> Result<ApiVersionInfo, ArrError>;
+    async fn status(&self) -> Result<SystemStatus, ArrError>;
+    async fn languages(&self) -> Result<Vec<ArrLanguage>, ArrError>;
+    async fn quality_profiles(&self) -> Result<Vec<QualityProfile>, ArrError>;
+    async fn custom_formats(&self) -> Result<Vec<CustomFormat>, ArrError>;
+    async fn series(&self, id: i64) -> Result<Series, ArrError>;
+    async fn movie(&self, id: i64) -> Result<Movie, ArrError>;
+    async fn episode(&self, id: i64) -> Result<Episode, ArrError>;
+    async fn episodes_for_series(&self, series_id: i64) -> Result<Vec<Episode>, ArrError>;
+    async fn episode_file(&self, id: i64) -> Result<EpisodeFile, ArrError>;
+    async fn movie_file(&self, id: i64) -> Result<MovieFile, ArrError>;
+    async fn history(&self, query: &HistoryQuery) -> Result<HistoryPage, ArrError>;
+    async fn queue(&self) -> Result<Vec<QueueItem>, ArrError>;
+    async fn mark_failed(&self, history_id: i64) -> Result<(), ArrError>;
+    async fn delete_file(
+        &self,
+        kind: InstanceKind,
+        file_id: i64,
+    ) -> Result<DeleteOutcome, ArrError>;
+    async fn search_episodes(&self, episode_ids: &[i64]) -> Result<SearchCommand, ArrError>;
+    async fn search_movies(&self, movie_ids: &[i64]) -> Result<SearchCommand, ArrError>;
+    async fn command_status(&self, command_id: i64) -> Result<CommandStatus, ArrError>;
+    async fn release_push(&self, push: &ReleasePush) -> Result<(), ArrError>;
+}
+
+#[derive(Clone)]
+pub struct HttpArrClient {
+    root: String,
+    v3_base: String,
+    api_key: String,
+    http: reqwest::Client,
+}
+
+impl std::fmt::Debug for HttpArrClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpArrClient")
+            .field("v3_base", &self.v3_base)
+            .field("api_key", &"REDACTED")
+            .finish()
+    }
+}
+
+impl HttpArrClient {
+    pub fn new(instance: &InstanceConfig, api_key: String, http: reqwest::Client) -> Self {
+        let base = instance.base_url.trim_end_matches('/');
+        let url_base = instance.url_base.trim_end_matches('/');
+        let root = format!("{base}{url_base}");
+        let v3_base = format!("{root}/api/v3");
+        HttpArrClient {
+            root,
+            v3_base,
+            api_key,
+            http,
+        }
+    }
+
+    fn sanitize(&self, message: String) -> String {
+        if self.api_key.is_empty() {
+            message
+        } else {
+            message.replace(&self.api_key, "REDACTED")
+        }
+    }
+
+    fn map_reqwest_error(&self, error: reqwest::Error, operation: &str) -> ArrError {
+        let kind = if error.is_timeout() {
+            ArrErrorKind::Timeout
+        } else {
+            ArrErrorKind::Connection
+        };
+        ArrError::new(kind, None, self.sanitize(format!("{operation}: {error}")))
+    }
+
+    fn map_status_error(&self, status: u16, body: &str) -> ArrError {
+        let kind = match status {
+            401 | 403 => ArrErrorKind::Unauthorized,
+            404 => ArrErrorKind::NotFound,
+            500..=599 => ArrErrorKind::Http5xx,
+            _ => ArrErrorKind::Rejected,
+        };
+        let snippet: String = body.chars().take(200).collect();
+        let message = if snippet.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {snippet}")
+        };
+        ArrError::new(kind, Some(status), self.sanitize(message))
+    }
+
+    fn bad_payload(&self, operation: &str, error: impl std::fmt::Display) -> ArrError {
+        ArrError::new(
+            ArrErrorKind::BadPayload,
+            None,
+            self.sanitize(format!("invalid payload from {operation}: {error}")),
+        )
+    }
+
+    async fn read_bytes_url(&self, url: &str, operation: &str) -> Result<Vec<u8>, ArrError> {
+        let mut last_error: Option<ArrError> = None;
+        for attempt in 1..=MAX_READ_ATTEMPTS {
+            let error = match self
+                .http
+                .get(url)
+                .header("X-Api-Key", &self.api_key)
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    let status = response.status();
+                    if status.is_success() {
+                        match response.bytes().await {
+                            Ok(bytes) => return Ok(bytes.to_vec()),
+                            Err(err) => self.map_reqwest_error(err, operation),
+                        }
+                    } else {
+                        let body = response.text().await.unwrap_or_default();
+                        self.map_status_error(status.as_u16(), &body)
+                    }
+                }
+                Err(err) => self.map_reqwest_error(err, operation),
+            };
+            let retryable = matches!(
+                error.kind,
+                ArrErrorKind::Http5xx | ArrErrorKind::Timeout | ArrErrorKind::Connection
+            );
+            if retryable && attempt < MAX_READ_ATTEMPTS {
+                last_error = Some(error);
+                tokio::time::sleep(READ_RETRY_BACKOFF).await;
+            } else {
+                return Err(error);
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            ArrError::new(
+                ArrErrorKind::Connection,
+                None,
+                format!("{operation}: read failed"),
+            )
+        }))
+    }
+
+    async fn read_v3_bytes(&self, path: &str, operation: &str) -> Result<Vec<u8>, ArrError> {
+        let url = format!("{}{}", self.v3_base, path);
+        self.read_bytes_url(&url, operation).await
+    }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        operation: &str,
+    ) -> Result<T, ArrError> {
+        let bytes = self.read_v3_bytes(path, operation).await?;
+        serde_json::from_slice(&bytes).map_err(|err| self.bad_payload(operation, err))
+    }
+
+    async fn get_vec_or_single<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        operation: &str,
+    ) -> Result<Vec<T>, ArrError> {
+        let bytes = self.read_v3_bytes(path, operation).await?;
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|err| self.bad_payload(operation, err))?;
+        match value {
+            Value::Array(_) => {
+                serde_json::from_value(value).map_err(|err| self.bad_payload(operation, err))
+            }
+            Value::Object(_) => serde_json::from_value::<T>(value)
+                .map(|item| vec![item])
+                .map_err(|err| self.bad_payload(operation, err)),
+            Value::Null => Ok(Vec::new()),
+            _ => Err(self.bad_payload(operation, "expected array or object")),
+        }
+    }
+}
+
+#[async_trait]
+impl ArrClient for HttpArrClient {
+    async fn api_version(&self) -> Result<ApiVersionInfo, ArrError> {
+        let url = format!("{}/api", self.root);
+        let bytes = self.read_bytes_url(&url, "GET /api").await?;
+        match serde_json::from_slice::<ApiVersionInfo>(&bytes) {
+            Ok(info) => {
+                tracing::info!(
+                    operation = "api_version",
+                    current = %info.current,
+                    deprecated = ?info.deprecated,
+                    "arr api version response"
+                );
+                Ok(info)
+            }
+            Err(err) => {
+                tracing::info!(
+                    operation = "api_version",
+                    error = %err,
+                    "malformed arr api version response; continuing with /api/v3"
+                );
+                Ok(ApiVersionInfo::default())
+            }
+        }
+    }
+
+    async fn status(&self) -> Result<SystemStatus, ArrError> {
+        self.get_json("/system/status", "GET /system/status").await
+    }
+
+    async fn languages(&self) -> Result<Vec<ArrLanguage>, ArrError> {
+        self.get_json("/language", "GET /language").await
+    }
+
+    async fn quality_profiles(&self) -> Result<Vec<QualityProfile>, ArrError> {
+        self.get_json("/qualityprofile", "GET /qualityprofile")
+            .await
+    }
+
+    async fn custom_formats(&self) -> Result<Vec<CustomFormat>, ArrError> {
+        self.get_json("/customformat", "GET /customformat").await
+    }
+
+    async fn series(&self, id: i64) -> Result<Series, ArrError> {
+        self.get_json(&format!("/series/{id}"), "GET /series/{id}")
+            .await
+    }
+
+    async fn movie(&self, id: i64) -> Result<Movie, ArrError> {
+        self.get_json(&format!("/movie/{id}"), "GET /movie/{id}")
+            .await
+    }
+
+    async fn episode(&self, id: i64) -> Result<Episode, ArrError> {
+        self.get_json(&format!("/episode/{id}"), "GET /episode/{id}")
+            .await
+    }
+
+    async fn episodes_for_series(&self, series_id: i64) -> Result<Vec<Episode>, ArrError> {
+        self.get_vec_or_single(
+            &format!("/episode?seriesId={series_id}&includeEpisodeFile=true"),
+            "GET /episode?seriesId=&includeEpisodeFile=true",
+        )
+        .await
+    }
+
+    // Task 7 adds file, history, and queue reads.
+    async fn episode_file(&self, _id: i64) -> Result<EpisodeFile, ArrError> {
+        Err(ArrError::unsupported("episode_file"))
+    }
+
+    async fn movie_file(&self, _id: i64) -> Result<MovieFile, ArrError> {
+        Err(ArrError::unsupported("movie_file"))
+    }
+
+    async fn history(&self, _query: &HistoryQuery) -> Result<HistoryPage, ArrError> {
+        Err(ArrError::unsupported("history"))
+    }
+
+    async fn queue(&self) -> Result<Vec<QueueItem>, ArrError> {
+        Err(ArrError::unsupported("queue"))
+    }
+
+    // Tasks 12 and 15 add mutating calls.
+    async fn mark_failed(&self, _history_id: i64) -> Result<(), ArrError> {
+        Err(ArrError::unsupported("mark_failed"))
+    }
+
+    async fn delete_file(
+        &self,
+        _kind: InstanceKind,
+        _file_id: i64,
+    ) -> Result<DeleteOutcome, ArrError> {
+        Err(ArrError::unsupported("delete_file"))
+    }
+
+    async fn search_episodes(&self, _episode_ids: &[i64]) -> Result<SearchCommand, ArrError> {
+        Err(ArrError::unsupported("search_episodes"))
+    }
+
+    async fn search_movies(&self, _movie_ids: &[i64]) -> Result<SearchCommand, ArrError> {
+        Err(ArrError::unsupported("search_movies"))
+    }
+
+    async fn command_status(&self, _command_id: i64) -> Result<CommandStatus, ArrError> {
+        Err(ArrError::unsupported("command_status"))
+    }
+
+    async fn release_push(&self, _push: &ReleasePush) -> Result<(), ArrError> {
+        Err(ArrError::unsupported("release_push"))
+    }
+}
