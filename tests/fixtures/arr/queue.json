@@ -1,0 +1,16 @@
+[
+  {
+    "id": 501,
+    "downloadId": "guid-queue-1",
+    "title": "Test.Show.S01E01E02.1080p",
+    "status": "downloading",
+    "languages": ["English", {"id": 2, "name": "French"}, 5]
+  },
+  {
+    "id": 502,
+    "download_id": "guid-queue-2",
+    "title": "Test.Movie.2021.1080p",
+    "status": "completed",
+    "languages": [{"id": 1, "name": "English"}]
+  }
+]

@@ -258,21 +258,57 @@ impl ArrClient for HttpArrClient {
         .await
     }
 
-    // Task 7 adds file, history, and queue reads.
-    async fn episode_file(&self, _id: i64) -> Result<EpisodeFile, ArrError> {
-        Err(ArrError::unsupported("episode_file"))
+    async fn episode_file(&self, id: i64) -> Result<EpisodeFile, ArrError> {
+        self.get_json(&format!("/episodefile/{id}"), "GET /episodefile/{id}")
+            .await
     }
 
-    async fn movie_file(&self, _id: i64) -> Result<MovieFile, ArrError> {
-        Err(ArrError::unsupported("movie_file"))
+    async fn movie_file(&self, id: i64) -> Result<MovieFile, ArrError> {
+        self.get_json(&format!("/moviefile/{id}"), "GET /moviefile/{id}")
+            .await
     }
 
-    async fn history(&self, _query: &HistoryQuery) -> Result<HistoryPage, ArrError> {
-        Err(ArrError::unsupported("history"))
+    async fn history(&self, query: &HistoryQuery) -> Result<HistoryPage, ArrError> {
+        let since = query.since.as_deref().filter(|s| !s.is_empty());
+        let download_id = query.download_id.as_deref().filter(|s| !s.is_empty());
+        let mut params = Vec::new();
+        if let Some(since) = since {
+            params.push(format!("since={since}"));
+        }
+        // Exact lookup shape from §12 when no pagination cursor is set.
+        if let (Some(download_id), None) = (download_id, since) {
+            params.push(format!("downloadId={download_id}"));
+        } else {
+            params.push(format!("page={}", query.page));
+            params.push(format!("pageSize={}", query.page_size));
+            if let Some(download_id) = download_id {
+                params.push(format!("downloadId={download_id}"));
+            }
+        }
+        let path = format!("/history?{}", params.join("&"));
+        self.get_json(&path, "GET /history").await
     }
 
     async fn queue(&self) -> Result<Vec<QueueItem>, ArrError> {
-        Err(ArrError::unsupported("queue"))
+        let bytes = self.read_v3_bytes("/queue", "GET /queue").await?;
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|err| self.bad_payload("GET /queue", err))?;
+        let items = match value {
+            Value::Array(items) => Value::Array(items),
+            Value::Null => Value::Array(Vec::new()),
+            Value::Object(map) => {
+                if let Some(Value::Array(_)) = map.get("records").or_else(|| map.get("items")) {
+                    map.get("records")
+                        .or_else(|| map.get("items"))
+                        .cloned()
+                        .unwrap_or_else(|| Value::Array(Vec::new()))
+                } else {
+                    Value::Array(vec![Value::Object(map)])
+                }
+            }
+            _ => return Err(self.bad_payload("GET /queue", "expected array or object")),
+        };
+        serde_json::from_value(items).map_err(|err| self.bad_payload("GET /queue", err))
     }
 
     // Tasks 12 and 15 add mutating calls.

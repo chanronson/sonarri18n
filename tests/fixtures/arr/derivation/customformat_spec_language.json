@@ -1,0 +1,14 @@
+[
+  {
+    "id": 14,
+    "name": "Mandarin Via Spec Language",
+    "specs": [
+      {
+        "name": "Language",
+        "implementation": "languagespecification",
+        "required": true,
+        "language": {"id": 5, "name": "Mandarin"}
+      }
+    ]
+  }
+]

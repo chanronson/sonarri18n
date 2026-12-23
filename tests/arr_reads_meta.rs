@@ -140,8 +140,8 @@ async fn sends_v3_requests_with_api_key_and_maps_statuses() {
     assert_eq!(version.current, "");
     assert!(version.deprecated.is_empty());
 
-    // Mutating methods and file/history/queue reads stay Unsupported and make
-    // no HTTP calls in Task 6.
+    // Mutating methods stay Unsupported until Tasks 12 and 15 and make
+    // no HTTP calls. File/history/queue reads are implemented in Task 7.
     let server = MockServer::start().await;
     let client = client_for(&server, "");
     for result in [
@@ -161,9 +161,11 @@ async fn sends_v3_requests_with_api_key_and_maps_statuses() {
             .await
             .map(|_| ())
             .map_err(|e| e.kind),
-        client.episode_file(1).await.map(|_| ()).map_err(|e| e.kind),
-        client.movie_file(1).await.map(|_| ()).map_err(|e| e.kind),
-        client.queue().await.map(|_| ()).map_err(|e| e.kind),
+        client
+            .command_status(1)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.kind),
     ] {
         assert_eq!(result.unwrap_err(), ArrErrorKind::Unsupported);
     }

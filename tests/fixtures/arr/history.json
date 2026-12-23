@@ -1,0 +1,33 @@
+{
+  "page": 1,
+  "pageSize": 100,
+  "totalRecords": 3,
+  "records": [
+    {
+      "id": 101,
+      "downloadId": "guid-sonarr-1",
+      "date": "2026-12-22T01:02:03Z",
+      "eventType": "download",
+      "sourceTitle": "Test.Show.S01E01E02.1080p",
+      "seriesId": 7,
+      "episodeId": 3,
+      "episodeFileId": 42
+    },
+    {
+      "id": 102,
+      "download_id": "guid-radarr-1",
+      "date": "2026-12-22T02:03:04Z",
+      "event_type": "Download",
+      "source_title": "Test.Movie.2021.1080p",
+      "movie": {"id": 9},
+      "movieFile": {"id": 88}
+    },
+    {
+      "id": 103,
+      "downloadId": "guid-ignored",
+      "date": "2026-12-22T03:00:00Z",
+      "eventType": "grab",
+      "sourceTitle": "Other.Release"
+    }
+  ]
+}
