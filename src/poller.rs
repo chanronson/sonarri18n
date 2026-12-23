@@ -37,6 +37,11 @@ pub struct SweepReport {
     pub ingested: usize,
     pub reconciled: usize,
     pub processed: usize,
+    /// Instances whose sweep failed this round; their cursors did not
+    /// advance and no items were ingested from them by the failed call.
+    pub failed_instances: Vec<String>,
+    /// `"<instance>: <error>"` strings parallel to `failed_instances`.
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +127,9 @@ impl Poller {
 
     /// One full sweep: history ingest (oldest-first, cursor last),
     /// per-item reconciliation, then due-work processing, per instance.
+    /// Per-instance failures (including the history pagination cap) are
+    /// isolated: they are logged, listed in the report, and never abort
+    /// the sweep for the remaining instances.
     pub async fn sweep_once(&self, now_ms: i64) -> Result<SweepReport, PollerError> {
         let mut report = SweepReport::default();
         let mut any_swept = false;
@@ -134,12 +142,45 @@ impl Poller {
                 continue;
             };
             any_swept = true;
-            let (ingested, processed_ingest) =
-                self.ingest_instance(instance, client, now_ms).await?;
-            report.ingested += ingested;
-            report.processed += processed_ingest;
-            report.reconciled += self.reconcile_instance(instance, client, now_ms).await?;
-            report.processed += self.process_due(&instance.name, now_ms).await?;
+            // Silent degraded recovery: when the cache is incomplete but
+            // health is Healthy (no notified recovery may ever fire),
+            // retry the refresh at sweep start. No-op when complete.
+            if !self.engine.cache_complete(&instance.name)
+                && self
+                    .health
+                    .snapshot(&instance.name)
+                    .is_some_and(|snapshot| {
+                        snapshot.state == crate::health::InstanceHealthState::Healthy
+                    })
+            {
+                self.engine
+                    .refresh_instance_cache_at(&instance.name, now_ms)
+                    .await;
+            }
+            let outcome = async {
+                let (ingested, processed_ingest) =
+                    self.ingest_instance(instance, client, now_ms).await?;
+                let reconciled = self.reconcile_instance(instance, client, now_ms).await?;
+                let processed_due = self.process_due(&instance.name, now_ms).await?;
+                Ok::<(usize, usize, usize), PollerError>((
+                    ingested,
+                    processed_ingest + processed_due,
+                    reconciled,
+                ))
+            }
+            .await;
+            match outcome {
+                Ok((ingested, processed, reconciled)) => {
+                    report.ingested += ingested;
+                    report.processed += processed;
+                    report.reconciled += reconciled;
+                }
+                Err(error) => {
+                    tracing::warn!(instance = %instance.name, error = %error, "poll sweep failed for instance; continuing");
+                    report.errors.push(format!("{}: {error}", instance.name));
+                    report.failed_instances.push(instance.name.clone());
+                }
+            }
         }
         if any_swept {
             self.flush_health().await;
@@ -546,7 +587,10 @@ impl Poller {
         };
         let desired = lookup_failed.then_some("episodefile_lookup_failed".to_string());
         let mut changed = false;
-        if row.annotation != desired {
+        // Never clobber the engine's cache_incomplete revival marker.
+        if row.annotation.as_deref() != Some(crate::engine::CACHE_INCOMPLETE_ANNOTATION)
+            && row.annotation != desired
+        {
             row.annotation = desired;
             changed = true;
         }

@@ -9,7 +9,7 @@ use sonarri18n::arr::{
     SearchCommand, Series, SystemStatus,
 };
 use sonarri18n::config::{Config, InstanceConfig, InstanceKind};
-use sonarri18n::engine::{format_episode_label, Engine};
+use sonarri18n::engine::{format_episode_label, DownloadPayload, Engine};
 use sonarri18n::evidence::CheckMode;
 use sonarri18n::health::{HealthRegistry, HealthyArrClient};
 use sonarri18n::notify::NotifyService;
@@ -58,6 +58,7 @@ fn err(kind: ArrErrorKind, status: u16) -> ArrError {
 struct ClientState {
     languages_fail: bool,
     always_full_page: Option<HistoryPage>,
+    full_page_budget: Option<usize>,
     history_pages: HashMap<u32, HistoryPage>,
     history_calls: Vec<HistoryQuery>,
     episode_files: HashMap<i64, Result<EpisodeFile, ArrError>>,
@@ -80,6 +81,12 @@ impl TestClient {
 
     fn set_always_full_page(&self, page: HistoryPage) {
         self.state.lock().unwrap().always_full_page = Some(page);
+    }
+
+    fn set_full_page_budget(&self, page: HistoryPage, budget: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.always_full_page = Some(page);
+        state.full_page_budget = Some(budget);
     }
 
     fn set_history_page(&self, page: HistoryPage) {
@@ -203,10 +210,15 @@ impl ArrClient for TestClient {
     async fn history(&self, query: &HistoryQuery) -> Result<HistoryPage, ArrError> {
         let mut state = self.state.lock().unwrap();
         state.history_calls.push(query.clone());
-        if let Some(page) = &state.always_full_page {
-            let mut page = page.clone();
-            page.page = query.page;
-            return Ok(page);
+        if state.full_page_budget != Some(0) {
+            if let Some(stored) = state.always_full_page.clone() {
+                if let Some(budget) = &mut state.full_page_budget {
+                    *budget -= 1;
+                }
+                let mut page = stored;
+                page.page = query.page;
+                return Ok(page);
+            }
         }
         Ok(state
             .history_pages
@@ -1256,8 +1268,16 @@ async fn poller_page_ignoring_server_hits_cap_without_advancing_cursor() {
     let records: Vec<HistoryRecord> = (1..=100).map(grab_record).collect();
     env.client
         .set_always_full_page(history_page(1, 999_999, records));
-    let result = env.poller.sweep_once(NOW).await;
-    assert!(result.is_err(), "expected typed pagination error");
+    // Isolated failure: Ok report listing the failed instance, no ingest.
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert_eq!(report.failed_instances, vec!["sonarr-main".to_string()]);
+    assert_eq!(report.errors.len(), 1);
+    assert!(
+        report.errors[0].contains("exceeded 1000 pages"),
+        "{}",
+        report.errors[0]
+    );
+    assert_eq!(report.ingested, 0);
     assert_eq!(env.client.history_calls().len(), 1000);
     assert!(
         env.store
@@ -1313,4 +1333,116 @@ async fn poller_recovery_event_refreshes_engine_cache() {
         env.engine.cache_complete("sonarr-main"),
         "instance_recovered flush must refresh the cache"
     );
+}
+
+#[tokio::test]
+async fn poller_silent_degraded_recovery_refreshes_at_sweep_start_and_revives_unknown() {
+    let env = Env::new(ENG_AUDIO, false, vec![sonarr_instance()]).await;
+    env.client.set_languages_fail(true);
+    assert!(
+        !env.engine
+            .refresh_instance_cache_at("sonarr-main", NOW)
+            .await
+    );
+    let key = make_item_key("sonarr-main", InstanceKind::Sonarr, 7, &[3]);
+    let payload = DownloadPayload {
+        kind: InstanceKind::Sonarr,
+        instance: "sonarr-main".to_string(),
+        item_key: key.clone(),
+        media_id: 7,
+        title: "Test Show".to_string(),
+        episode_label: Some("S01E01".to_string()),
+        episode_ids: vec![3],
+        download_id: Some("dl-1".to_string()),
+        file_id: Some(42),
+        path: Some("/media/show.mkv".to_string()),
+        size: Some(100),
+        mtime: Some(1_700_000_000),
+        languages: vec![],
+        media_info: None,
+        quality_profile_id: None,
+        original_language: None,
+    };
+    env.engine.accept_download(&payload, NOW).await.unwrap();
+    let row = env.item(&key).await;
+    assert_eq!(row.state, ItemState::DoneUnknown);
+    assert_eq!(row.annotation.as_deref(), Some("cache_incomplete"));
+
+    // Endpoint recovers below the notify threshold: health was never
+    // notified (no events queued) and the snapshot is Healthy.
+    env.client.set_languages_fail(false);
+    assert!(env.health.drain_health_events().is_empty());
+    assert_eq!(
+        env.health.snapshot("sonarr-main").unwrap().state,
+        sonarri18n::health::InstanceHealthState::Healthy
+    );
+    env.client.set_episode_file(sonarr_file(
+        42,
+        "/media/show.mkv",
+        100,
+        1_700_000_000,
+        &[(3, 1, 1)],
+    ));
+    env.client
+        .set_episodes_for_series(7, vec![episode_row(3, Some(42))]);
+    env.client.set_history_page(history_page(1, 0, vec![]));
+
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert!(report.failed_instances.is_empty(), "{report:?}");
+    assert!(env.engine.cache_complete("sonarr-main"));
+    let row = env.item(&key).await;
+    assert_eq!(
+        row.state,
+        ItemState::DonePass,
+        "revived item re-derives en and passes ENG audio"
+    );
+    assert_eq!(row.annotation, None);
+    assert_eq!(row.expected_json, "[\"en\"]");
+    assert!(
+        env.notify_bodies().await.is_empty(),
+        "no recovery notification fired"
+    );
+}
+
+#[tokio::test]
+async fn poller_pagination_cap_failure_is_isolated_per_instance() {
+    let env = Env::new(ENG_AUDIO, false, vec![sonarr_instance(), radarr_instance()]).await;
+    // Sonarr (first) consumes exactly the 1000-page budget and fails;
+    // radarr then ingests from the normal page map in the same sweep.
+    let records: Vec<HistoryRecord> = (1..=100).map(grab_record).collect();
+    env.client
+        .set_full_page_budget(history_page(1, 999_999, records), 1000);
+    env.client.set_history_page(history_page(
+        1,
+        1,
+        vec![radarr_record(13, "2023-11-14T03:00:00Z", "dl-radarr-1")],
+    ));
+    env.client.set_movie_file(MovieFile {
+        id: 88,
+        path: "/media/movie.mkv".to_string(),
+        size: Some(100),
+        mtime: Some(1_700_000_000),
+        languages: vec![],
+        media_info: None,
+    });
+
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert_eq!(report.failed_instances, vec!["sonarr-main".to_string()]);
+    assert!(report.errors[0].contains("exceeded 1000 pages"));
+    assert_eq!(report.ingested, 1, "radarr ingests in the same sweep");
+    assert!(
+        env.store
+            .get_meta("last_poll_cursor.sonarr-main")
+            .await
+            .unwrap()
+            .is_none(),
+        "failed instance cursor must not advance"
+    );
+    let cursor = env
+        .store
+        .get_meta("last_poll_cursor.radarr-main")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cursor.contains("\"id\":13"), "radarr cursor: {cursor}");
 }
