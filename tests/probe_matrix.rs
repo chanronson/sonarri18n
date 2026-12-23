@@ -557,7 +557,9 @@ async fn outcome_matrix_and_precedence_are_exact() {
     assert!(!pairs.iter().any(|(file, _)| file == "Other.en.srt"));
 }
 
-#[tokio::test]
+// current_thread: set_default below is thread-local, so the task must not
+// migrate between worker threads across awaits (CI flake: 0 log matches).
+#[tokio::test(flavor = "current_thread")]
 async fn unmapped_path_warns_once_per_prefix() {
     let buffer = Buffer::default();
     let subscriber = tracing_subscriber::fmt()
