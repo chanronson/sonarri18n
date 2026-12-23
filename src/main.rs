@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sonarri18n::arr::{ArrClient, HttpArrClient};
 use sonarri18n::cli::{parse_cli, CliCommand};
-use sonarri18n::config::{load_config_with_env, Config};
+use sonarri18n::config::{load_config_with_env, Config, EngineMode};
 use sonarri18n::engine::Engine;
 use sonarri18n::health::{HealthRegistry, HealthyArrClient};
 use sonarri18n::notify::NotifyService;
@@ -18,6 +18,16 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 const DB_PATH: &str = "/data/sonarri18n.db";
+
+/// Enforce-mode all-off warning (§10.2.1): no mutating remediation step can
+/// ever run. In `dry_run`, Fail becomes `WouldRemediate` instead (no warning).
+fn all_mutating_steps_disabled(config: &Config) -> bool {
+    config.engine.mode == EngineMode::Enforce
+        && !config.remediation.mark_failed
+        && !config.remediation.delete_wrong_file
+        && !config.remediation.arr_search
+        && !(config.hydra.is_some() && config.remediation.hydra_fallback)
+}
 
 #[derive(Debug, thiserror::Error)]
 enum AppError {
@@ -66,6 +76,13 @@ async fn run_service(
     env: &HashMap<String, String>,
     shutdown: CancellationToken,
 ) -> Result<(), AppError> {
+    if all_mutating_steps_disabled(&config) {
+        tracing::warn!(
+            warning = "no_remediation_steps_enabled",
+            "no_remediation_steps_enabled: enforce mode has no mutating remediation steps enabled"
+        );
+    }
+
     // 2. Open the store and run embedded migrations.
     let store = Arc::new(Store::open(Path::new(DB_PATH)).await?);
 
@@ -274,5 +291,40 @@ async fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sonarri18n::config::HydraConfig;
+
+    fn all_off(mode: EngineMode) -> Config {
+        let mut config = Config::default();
+        config.engine.mode = mode;
+        config.remediation.mark_failed = false;
+        config.remediation.delete_wrong_file = false;
+        config.remediation.arr_search = false;
+        config.remediation.hydra_fallback = false;
+        config
+    }
+
+    #[test]
+    fn all_off_enforce_warns_but_dry_run_does_not() {
+        assert!(all_mutating_steps_disabled(&all_off(EngineMode::Enforce)));
+        assert!(!all_mutating_steps_disabled(&all_off(EngineMode::DryRun)));
+
+        let mut config = all_off(EngineMode::Enforce);
+        config.remediation.mark_failed = true;
+        assert!(!all_mutating_steps_disabled(&config));
+
+        let mut config = all_off(EngineMode::Enforce);
+        config.hydra = Some(HydraConfig::default());
+        config.remediation.hydra_fallback = true;
+        assert!(!all_mutating_steps_disabled(&config));
+
+        let mut config = all_off(EngineMode::Enforce);
+        config.hydra = Some(HydraConfig::default());
+        assert!(all_mutating_steps_disabled(&config));
     }
 }

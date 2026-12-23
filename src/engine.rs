@@ -4,8 +4,8 @@
 //! `config.language.chinese_family` at every verdict call site.
 
 use crate::arr::{
-    ArrClient, ArrError, ArrErrorKind, CustomFormat, DeleteOutcome, HistoryQuery, HistoryRecord,
-    LanguageRef, QualityProfile, QueueItem, SearchCommand,
+    ArrClient, ArrError, ArrErrorKind, CustomFormat, DeleteOutcome, Episode, HistoryQuery,
+    HistoryRecord, LanguageRef, QualityProfile, QueueItem, SearchCommand,
 };
 use crate::config::{
     map_media_path, Config, DerivationStrategy, EngineMode, InstanceConfig, InstanceKind,
@@ -568,6 +568,42 @@ enum StepResult {
     EndRound,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardCheckpoint {
+    /// (a) round start, before the `remediation_attempts` increment (§9.4).
+    RoundStart,
+    /// (b) before a Hydra push (§9.4).
+    BeforeHydraPush,
+    /// (c) at every `final_recheck` wait/recheck (§9.4, §9.5.1).
+    Recheck,
+}
+
+impl GuardCheckpoint {
+    fn as_str(self) -> &'static str {
+        match self {
+            GuardCheckpoint::RoundStart => "a",
+            GuardCheckpoint::BeforeHydraPush => "b",
+            GuardCheckpoint::Recheck => "c",
+        }
+    }
+}
+
+struct GuardDecision {
+    stopped: bool,
+    notifications: Vec<NotifyTrigger>,
+}
+
+enum CurrentFile {
+    /// No change of file identity relative to the stored row.
+    Same,
+    /// A new file identity for this logical item.
+    Changed(FileIdentity),
+    /// Expected absence (e.g. 404 after delete), never `DoneGone`.
+    ExpectedAbsence,
+    /// Stored-file 404 on a row satisfying `is_done_gone_eligible`.
+    DoneGone,
+}
+
 fn is_rejected_arr_error(error: &ArrError) -> bool {
     matches!(error.kind, ArrErrorKind::Rejected | ArrErrorKind::NotFound)
 }
@@ -1096,13 +1132,29 @@ impl Engine {
         }
 
         if self.config.engine.mode == EngineMode::Enforce {
-            if let Some(step) = item.current_step {
-                if step != RemediationStep::FinalRecheck {
-                    return self.resume_enforce_item(item, now_ms).await;
+            match item.current_step {
+                Some(RemediationStep::FinalRecheck) => {
+                    return self.final_recheck_wake(item, now_ms).await;
                 }
+                Some(_) => return self.resume_enforce_item(item, now_ms).await,
+                None => {}
             }
         }
 
+        self.probe_and_decide(item, media_info, now_ms, false).await
+    }
+
+    /// Probes a file identity and applies the verdict rules (§9.3, §9.4).
+    /// `recheck_new_file` marks the step-3 new-file branch of §9.5.1, where
+    /// `Fail` records `all_replacements_wrong` instead of starting a round.
+    async fn probe_and_decide(
+        &self,
+        mut item: ItemRow,
+        media_info: Option<&RawMediaInfo>,
+        now_ms: i64,
+        recheck_new_file: bool,
+    ) -> Result<ProcessResult, EngineError> {
+        let expected = expected_from_json(&item.expected_json)?;
         let path = item.path.clone().unwrap_or_default();
         let language_map = self.language_maps.get(&item.instance);
         let cache: Arc<dyn ProbeCache> = self.store.clone();
@@ -1162,7 +1214,7 @@ impl Engine {
                     };
                     let inserted = self
                         .store
-                        .save_item_and_notify(&mut item, Some(&dedup), now_ms)
+                        .save_item_and_notify(&item, Some(&dedup), now_ms)
                         .await?;
                     let notifications = if inserted {
                         vec![NotifyTrigger {
@@ -1176,6 +1228,10 @@ impl Engine {
                         Vec::new()
                     };
                     Ok(ProcessResult { notifications })
+                } else if recheck_new_file {
+                    self.record_new_wrong_file_recheck(&mut item, now_ms)
+                        .await?;
+                    Ok(ProcessResult::default())
                 } else {
                     self.log_non_pass(&item, "fail");
                     let mut notifications: Vec<NotifyTrigger> = self
@@ -1427,13 +1483,16 @@ impl Engine {
         Ok(())
     }
 
-    async fn enforce_round(
+    /// Queue-guard checkpoint (§9.4) shared by checkpoints (a), (b), and (c).
+    /// A stop records `queue_guard_stop`, increments `guard_stops` only, and
+    /// preserves `current_step` / `recheck_next_step` until termination.
+    async fn guard_checkpoint(
         &self,
-        mut item: ItemRow,
-        expected: &ExpectedLanguages,
+        item: &mut ItemRow,
+        checkpoint: GuardCheckpoint,
         now_ms: i64,
-    ) -> Result<ProcessResult, EngineError> {
-        let mut notifications = Vec::new();
+    ) -> Result<GuardDecision, EngineError> {
+        let expected = expected_from_json(&item.expected_json)?;
         let client = self.arr_client(&item.instance)?;
         let queue = match client.queue().await {
             Ok(queue) => queue,
@@ -1449,40 +1508,101 @@ impl Engine {
         };
         let family = self.config.language.chinese_family;
         let language_map = self.language_maps.get(&item.instance);
-        if queue_guard_hit(
+        if !queue_guard_hit(
             &queue,
             item.download_id.as_deref(),
-            expected,
+            &expected,
             family,
             language_map,
         ) {
-            item.guard_stops = item.guard_stops.saturating_add(1);
-            let detail = serde_json::json!({
-                "marker": "queue_guard_stop",
-                "download_id": item.download_id.clone(),
-                "guard_stops": item.guard_stops,
+            return Ok(GuardDecision {
+                stopped: false,
+                notifications: Vec::new(),
             });
+        }
+        item.guard_stops = item.guard_stops.saturating_add(1);
+        let detail = serde_json::json!({
+            "marker": "queue_guard_stop",
+            "checkpoint": checkpoint.as_str(),
+            "download_id": item.download_id.clone(),
+            "guard_stops": item.guard_stops,
+        });
+        self.insert_enforce_action(
+            item,
+            "queue_guard_stop",
+            ActionOutcome::NoOp,
+            detail,
+            now_ms,
+        )
+        .await?;
+        if item.guard_stops >= QUEUE_GUARD_MAX_STOPS {
+            let notifications = self
+                .finish_exhausted(item, "queue_guard_persistent", now_ms)
+                .await?;
+            return Ok(GuardDecision {
+                stopped: true,
+                notifications,
+            });
+        }
+        item.state = ItemState::WaitingAction;
+        item.next_action_at = Some(now_ms.saturating_add(
+            (self.config.engine.attempt_cooldown_secs as i64).saturating_mul(1000),
+        ));
+        clear_lease(item);
+        self.store.save_item(item, now_ms).await?;
+        Ok(GuardDecision {
+            stopped: true,
+            notifications: Vec::new(),
+        })
+    }
+
+    /// Checkpoint (b) before a Hydra push (§9.4, §10.2.1). Task 15 calls this
+    /// helper before `release_push`; a stop preserves `current_step=hydra_push`.
+    async fn guard_checkpoint_before_hydra_push(
+        &self,
+        item: &mut ItemRow,
+        now_ms: i64,
+    ) -> Result<GuardDecision, EngineError> {
+        self.guard_checkpoint(item, GuardCheckpoint::BeforeHydraPush, now_ms)
+            .await
+    }
+
+    async fn enforce_round(
+        &self,
+        mut item: ItemRow,
+        _expected: &ExpectedLanguages,
+        now_ms: i64,
+    ) -> Result<ProcessResult, EngineError> {
+        let mut notifications = Vec::new();
+        // Checkpoint (a) runs FIRST, before the round-start increment and cap.
+        let guard = self
+            .guard_checkpoint(&mut item, GuardCheckpoint::RoundStart, now_ms)
+            .await?;
+        notifications.extend(guard.notifications);
+        if guard.stopped {
+            return Ok(ProcessResult { notifications });
+        }
+
+        // All mutating steps off in enforce: no round starts, no attempt
+        // increment; record `no_mutating_steps` and terminate (§10.2.1).
+        if !self.config.remediation.mark_failed
+            && !self.config.remediation.delete_wrong_file
+            && !self.config.remediation.arr_search
+            && !self.hydra_active()
+        {
+            let detail = serde_json::json!({"marker": "no_mutating_steps"});
             self.insert_enforce_action(
                 &item,
-                "queue_guard_stop",
+                "no_mutating_steps",
                 ActionOutcome::NoOp,
                 detail,
                 now_ms,
             )
             .await?;
-            if item.guard_stops >= QUEUE_GUARD_MAX_STOPS {
-                notifications.extend(
-                    self.finish_exhausted(&mut item, "queue_guard_persistent", now_ms)
-                        .await?,
-                );
-            } else {
-                item.state = ItemState::WaitingAction;
-                item.next_action_at = Some(now_ms.saturating_add(
-                    (self.config.engine.attempt_cooldown_secs as i64).saturating_mul(1000),
-                ));
-                clear_lease(&mut item);
-                self.store.save_item(&item, now_ms).await?;
-            }
+            notifications.extend(
+                self.finish_exhausted(&mut item, "no_mutating_steps", now_ms)
+                    .await?,
+            );
             return Ok(ProcessResult { notifications });
         }
 
@@ -1542,9 +1662,21 @@ impl Engine {
             Some(RemediationStep::ArrSearch) => {
                 notifications.extend(self.arr_search_step(&mut item, now_ms).await?);
             }
-            Some(RemediationStep::HydraPush) | Some(RemediationStep::FinalRecheck) | None => {
-                // Hydra push arrives in Task 15; final_recheck wake transitions
-                // arrive in Task 13.
+            Some(RemediationStep::HydraPush) => {
+                // Wake after a checkpoint (b) guard stop: re-run only that
+                // guard, then continue at hydra_push (Task 15 executes push).
+                let guard = self
+                    .guard_checkpoint_before_hydra_push(&mut item, now_ms)
+                    .await?;
+                notifications.extend(guard.notifications);
+                if !guard.stopped {
+                    notifications.extend(self.end_round(&mut item, now_ms).await?);
+                }
+            }
+            Some(RemediationStep::FinalRecheck) => {
+                return self.final_recheck_wake(item, now_ms).await;
+            }
+            None => {
                 notifications.extend(self.end_round(&mut item, now_ms).await?);
             }
         }
@@ -1573,25 +1705,6 @@ impl Engine {
         }
         if self.hydra_active() {
             notifications.extend(self.end_round(item, now_ms).await?);
-            return Ok(());
-        }
-        if !self.config.remediation.mark_failed
-            && !self.config.remediation.delete_wrong_file
-            && !self.config.remediation.arr_search
-        {
-            let detail = serde_json::json!({"marker": "no_mutating_steps"});
-            self.insert_enforce_action(
-                item,
-                "no_mutating_steps",
-                ActionOutcome::NoOp,
-                detail,
-                now_ms,
-            )
-            .await?;
-            notifications.extend(
-                self.finish_exhausted(item, "no_mutating_steps", now_ms)
-                    .await?,
-            );
             return Ok(());
         }
         notifications.extend(self.end_round(item, now_ms).await?);
@@ -2169,6 +2282,250 @@ impl Engine {
             }
         }
         None
+    }
+
+    /// Ordered `final_recheck` resume action (§9.5.1, same attempt):
+    /// guard(c) -> stored-file lookup -> new-file probe or `current_step :=
+    /// recheck_next_step` / round end. `remediation_attempts` and
+    /// `actions.attempt_no` never change on wake.
+    async fn final_recheck_wake(
+        &self,
+        mut item: ItemRow,
+        now_ms: i64,
+    ) -> Result<ProcessResult, EngineError> {
+        let mut notifications = Vec::new();
+        // 1. Queue-guard checkpoint (c).
+        let guard = self
+            .guard_checkpoint(&mut item, GuardCheckpoint::Recheck, now_ms)
+            .await?;
+        notifications.extend(guard.notifications);
+        if guard.stopped {
+            return Ok(ProcessResult { notifications });
+        }
+
+        // 2. Current-file lookup for the item (by ids, §13.1).
+        let client = self.arr_client(&item.instance)?;
+        match self
+            .lookup_current_file(&item, client.as_ref(), now_ms)
+            .await?
+        {
+            CurrentFile::DoneGone => {
+                item.state = ItemState::DoneGone;
+                item.next_action_at = None;
+                clear_lease(&mut item);
+                clear_resume(&mut item);
+                self.store.save_item(&item, now_ms).await?;
+                tracing::debug!(
+                    instance = %item.instance,
+                    item = %item.item_key,
+                    "stored file gone; marked DoneGone"
+                );
+                return Ok(ProcessResult { notifications });
+            }
+            CurrentFile::Changed(identity) => {
+                // 3. New file identity transition, then probe the new file.
+                item = self
+                    .store
+                    .apply_new_file_identity(item.pk, &identity, now_ms)
+                    .await?;
+                return self.probe_and_decide(item, None, now_ms, true).await;
+            }
+            CurrentFile::Same | CurrentFile::ExpectedAbsence => {}
+        }
+
+        // 4. Same file still current: advance to `recheck_next_step` in this
+        // attempt, or end the round if `recheck_next_step IS NULL`.
+        let next = item.recheck_next_step;
+        item.recheck_next_step = None;
+        match next {
+            Some(next_step) => {
+                item.current_step = Some(next_step.to_remediation_step());
+                self.store.save_item(&item, now_ms).await?;
+                match next_step {
+                    RecheckNextStep::MarkFailed => {
+                        self.run_mark_failed_path(&mut item, now_ms, &mut notifications)
+                            .await?;
+                    }
+                    RecheckNextStep::DeleteFile => {
+                        let result = self.delete_file_step(&mut item, now_ms).await?;
+                        if result == StepResult::EndRound || !self.config.remediation.arr_search {
+                            notifications.extend(self.end_round(&mut item, now_ms).await?);
+                        } else {
+                            notifications.extend(self.arr_search_step(&mut item, now_ms).await?);
+                        }
+                    }
+                    RecheckNextStep::ArrSearch => {
+                        notifications.extend(self.arr_search_step(&mut item, now_ms).await?);
+                    }
+                    RecheckNextStep::HydraPush => {
+                        let guard = self
+                            .guard_checkpoint_before_hydra_push(&mut item, now_ms)
+                            .await?;
+                        notifications.extend(guard.notifications);
+                        if !guard.stopped {
+                            // Hydra push executes in Task 15.
+                            notifications.extend(self.end_round(&mut item, now_ms).await?);
+                        }
+                    }
+                }
+            }
+            None => {
+                let detail = serde_json::json!({
+                    "result": "no_grab",
+                    "file_id": item.file_id,
+                    "recheck_next_step": serde_json::Value::Null,
+                });
+                self.insert_enforce_action(
+                    &item,
+                    "final_recheck",
+                    ActionOutcome::NoGrab,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                notifications.extend(self.end_round(&mut item, now_ms).await?);
+            }
+        }
+        Ok(ProcessResult { notifications })
+    }
+
+    /// Looks up the item's current stored file by ids (§13.1) and compares
+    /// its fingerprint with the stored row. Non-404 lookup errors are typed
+    /// errors: no `DoneGone`, no reset.
+    async fn lookup_current_file(
+        &self,
+        item: &ItemRow,
+        client: &dyn ArrClient,
+        now_ms: i64,
+    ) -> Result<CurrentFile, EngineError> {
+        let Some(stored_id) = item.file_id else {
+            return Ok(CurrentFile::ExpectedAbsence);
+        };
+        let current_id: Option<i64> = match item.kind {
+            InstanceKind::Sonarr => {
+                let wanted: Vec<i64> =
+                    serde_json::from_str(&item.episode_ids_json).unwrap_or_default();
+                match client.episodes_for_series(item.media_id).await {
+                    Ok(episodes) => {
+                        let mut matching: Vec<&Episode> = episodes
+                            .iter()
+                            .filter(|ep| {
+                                wanted.contains(&ep.id) && ep.episode_file_id.unwrap_or(0) > 0
+                            })
+                            .collect();
+                        matching.sort_by_key(|ep| ep.id);
+                        matching.first().and_then(|ep| ep.episode_file_id)
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            instance = %item.instance,
+                            item = %item.item_key,
+                            error = %error,
+                            "recheck current file lookup failed"
+                        );
+                        return Ok(CurrentFile::Same);
+                    }
+                }
+            }
+            InstanceKind::Radarr => match client.movie(item.media_id).await {
+                Ok(movie) => movie.movie_file_id.filter(|id| *id > 0),
+                Err(error) => {
+                    tracing::warn!(
+                        instance = %item.instance,
+                        item = %item.item_key,
+                        error = %error,
+                        "recheck current file lookup failed"
+                    );
+                    return Ok(CurrentFile::Same);
+                }
+            },
+        };
+        let Some(file_id) = current_id else {
+            return Ok(CurrentFile::ExpectedAbsence);
+        };
+        let loaded = match item.kind {
+            InstanceKind::Sonarr => client
+                .episode_file(file_id)
+                .await
+                .map(|file| (file.path, file.size, file.mtime)),
+            InstanceKind::Radarr => client
+                .movie_file(file_id)
+                .await
+                .map(|file| (file.path, file.size, file.mtime)),
+        };
+        let (path, size, mtime) = match loaded {
+            Ok(info) => info,
+            Err(error) if error.kind == ArrErrorKind::NotFound => {
+                if self
+                    .store
+                    .is_done_gone_eligible(&item.item_key, now_ms)
+                    .await?
+                {
+                    return Ok(CurrentFile::DoneGone);
+                }
+                // WaitingAction rows are never `is_done_gone_eligible`:
+                // expected absence, proceed with the ladder.
+                return Ok(CurrentFile::ExpectedAbsence);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    instance = %item.instance,
+                    item = %item.item_key,
+                    error = %error,
+                    "recheck stored file lookup failed"
+                );
+                return Ok(CurrentFile::Same);
+            }
+        };
+        let path = (!path.is_empty()).then_some(path.as_str());
+        let identity = self
+            .file_identity_from_arr(
+                &item.instance,
+                item.kind,
+                Some(file_id),
+                path,
+                size,
+                mtime,
+                item.download_id.clone(),
+                item.history_id,
+            )
+            .await;
+        if file_id != stored_id || identity.file_fingerprint != item.file_fingerprint {
+            Ok(CurrentFile::Changed(identity))
+        } else {
+            Ok(CurrentFile::Same)
+        }
+    }
+
+    /// Step-3 new-wrong-file branch of §9.5.1: record
+    /// `final_recheck` / `all_replacements_wrong` for the current attempt,
+    /// clear step fields, and wait one cooldown before the next round.
+    async fn record_new_wrong_file_recheck(
+        &self,
+        item: &mut ItemRow,
+        now_ms: i64,
+    ) -> Result<(), EngineError> {
+        let detail = serde_json::json!({
+            "result": "all_replacements_wrong",
+            "file_id": item.file_id,
+            "file_fingerprint": item.file_fingerprint,
+        });
+        self.insert_enforce_action(
+            item,
+            "final_recheck",
+            ActionOutcome::AllReplacementsWrong,
+            detail,
+            now_ms,
+        )
+        .await?;
+        clear_resume(item);
+        item.state = ItemState::WaitingAction;
+        item.next_action_at = Some(now_ms.saturating_add(
+            (self.config.engine.attempt_cooldown_secs as i64).saturating_mul(1000),
+        ));
+        clear_lease(item);
+        self.store.save_item(item, now_ms).await?;
+        Ok(())
     }
 
     async fn write_final_recheck_wait(
