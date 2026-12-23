@@ -5,7 +5,7 @@ use crate::arr::{
 };
 use crate::config::{Config, InstanceConfig, InstanceKind};
 use crate::engine::{format_episode_label, DownloadPayload, Engine, ProcessResult};
-use crate::health::HealthRegistry;
+use crate::health::{HealthNotifyKind, HealthRegistry};
 use crate::notify::{NotifyError, NotifyService};
 use crate::store::{make_item_key, FileIdentity, ItemRow, ItemState, Store, StoreError};
 use chrono::{DateTime, Utc};
@@ -169,6 +169,11 @@ impl Poller {
 
     async fn flush_health(&self) {
         for event in self.health.drain_health_events() {
+            if event.kind == HealthNotifyKind::InstanceRecovered
+                && !self.engine.refresh_instance_cache(&event.instance).await
+            {
+                tracing::warn!(instance = %event.instance, "cache refresh after recovery incomplete");
+            }
             if let Err(err) = self.notify.dispatch_health(&event).await {
                 tracing::warn!(instance = %event.instance, error = %err, "health notify failed");
             }
@@ -222,7 +227,11 @@ impl Poller {
             }
         };
 
-        // Paginate until an empty page or totalRecords is reached.
+        // Paginate until a short/empty page or totalRecords is reached.
+        // A page-ignoring server always returns a full page; cap pages
+        // and fail with a typed error without advancing the cursor.
+        const PAGE_SIZE: u32 = 100;
+        const MAX_PAGES: u32 = 1000;
         let mut records: Vec<HistoryRecord> = Vec::new();
         let mut cumulative: usize = 0;
         let mut page: u32 = 1;
@@ -230,17 +239,26 @@ impl Poller {
             let query = HistoryQuery {
                 since: Some(since.clone()),
                 page,
-                page_size: 100,
+                page_size: PAGE_SIZE,
                 download_id: None,
             };
             match client.history(&query).await {
                 Ok(found) => {
-                    let empty = found.records.is_empty();
-                    cumulative += found.records.len();
+                    let count = found.records.len();
+                    cumulative += count;
                     let total = found.total_records as usize;
                     records.extend(found.records);
-                    if empty || (total > 0 && cumulative >= total) {
+                    if count < PAGE_SIZE as usize {
                         break;
+                    }
+                    if total > 0 && total != u32::MAX as usize && cumulative >= total {
+                        break;
+                    }
+                    if page >= MAX_PAGES {
+                        return Err(PollerError::Invalid(format!(
+                            "history pagination exceeded {MAX_PAGES} pages for instance {}",
+                            instance.name
+                        )));
                     }
                     page = page.saturating_add(1);
                 }

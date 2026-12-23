@@ -381,3 +381,13 @@ fn derivation_fixture_set_covers_profile_and_custom_format_cases() {
     .unwrap();
     assert_eq!(numeric.original_language, Some(LanguageRef::Id(5)));
 }
+
+#[test]
+fn history_page_missing_total_records_uses_unknown_sentinel() {
+    let page: HistoryPage = serde_json::from_str(
+        r#"{"page":1,"pageSize":100,"records":[{"id":1,"date":"2026-12-22T03:00:00Z","eventType":"download","sourceTitle":"X"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.total_records, u32::MAX);
+}

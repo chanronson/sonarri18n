@@ -570,8 +570,10 @@ fn history_page_from_value(value: &Value) -> HistoryPage {
                 }
                 _ => Vec::new(),
             };
+            // Missing total must not truncate full pages: sentinel MAX
+            // means unknown; callers break on short/empty pages.
             let total_records = get_i64(map, &["totalRecords", "total_records"])
-                .unwrap_or(records.len() as i64) as u32;
+                .unwrap_or(i64::from(u32::MAX)) as u32;
             HistoryPage {
                 page,
                 page_size,

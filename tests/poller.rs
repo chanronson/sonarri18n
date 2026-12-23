@@ -56,6 +56,8 @@ fn err(kind: ArrErrorKind, status: u16) -> ArrError {
 
 #[derive(Default)]
 struct ClientState {
+    languages_fail: bool,
+    always_full_page: Option<HistoryPage>,
     history_pages: HashMap<u32, HistoryPage>,
     history_calls: Vec<HistoryQuery>,
     episode_files: HashMap<i64, Result<EpisodeFile, ArrError>>,
@@ -72,6 +74,14 @@ struct TestClient {
 }
 
 impl TestClient {
+    fn set_languages_fail(&self, fail: bool) {
+        self.state.lock().unwrap().languages_fail = fail;
+    }
+
+    fn set_always_full_page(&self, page: HistoryPage) {
+        self.state.lock().unwrap().always_full_page = Some(page);
+    }
+
     fn set_history_page(&self, page: HistoryPage) {
         let mut state = self.state.lock().unwrap();
         let page_no = page.page;
@@ -144,7 +154,11 @@ impl ArrClient for TestClient {
         Ok(SystemStatus::default())
     }
     async fn languages(&self) -> Result<Vec<ArrLanguage>, ArrError> {
-        Ok(Vec::new())
+        if self.state.lock().unwrap().languages_fail {
+            Err(err(ArrErrorKind::Http5xx, 500))
+        } else {
+            Ok(Vec::new())
+        }
     }
     async fn quality_profiles(&self) -> Result<Vec<QualityProfile>, ArrError> {
         Ok(Vec::new())
@@ -189,6 +203,11 @@ impl ArrClient for TestClient {
     async fn history(&self, query: &HistoryQuery) -> Result<HistoryPage, ArrError> {
         let mut state = self.state.lock().unwrap();
         state.history_calls.push(query.clone());
+        if let Some(page) = &state.always_full_page {
+            let mut page = page.clone();
+            page.page = query.page;
+            return Ok(page);
+        }
         Ok(state
             .history_pages
             .get(&query.page)
@@ -551,18 +570,21 @@ async fn sweep_paginates_oldest_first_and_advances_cursor_after_ingest() {
     });
     let mut grab = sonarr_record(12, "2023-11-14T02:00:00Z", "dl-grab");
     grab.event_type = "grab".to_string();
-    // Page 1 intentionally out of order; page 2 carries the newest record.
-    env.client.set_history_page(history_page(
-        1,
-        3,
-        vec![
-            grab,
-            sonarr_record(11, "2023-11-14T01:00:00Z", "dl-sonarr-1"),
-        ],
-    ));
+    // Page 1 intentionally out of order and full (100 records: the two
+    // real records plus skipped padding grabs); page 2 carries the newest.
+    let mut page1 = vec![
+        grab,
+        sonarr_record(11, "2023-11-14T01:00:00Z", "dl-sonarr-1"),
+    ];
+    for id in 100..198 {
+        let mut pad = sonarr_record(id, "2023-11-14T01:30:00Z", "dl-pad");
+        pad.event_type = "grab".to_string();
+        page1.push(pad);
+    }
+    env.client.set_history_page(history_page(1, 101, page1));
     env.client.set_history_page(history_page(
         2,
-        3,
+        101,
         vec![radarr_record(13, "2023-11-14T03:00:00Z", "dl-radarr-1")],
     ));
 
@@ -636,12 +658,29 @@ async fn sweep_paginates_history_page_fixture_over_http() {
         .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
         .mount(&server)
         .await;
+    // Page 1 is full (100 records: one download plus padding grabs) so
+    // pagination continues to page 2 under short-page break semantics.
+    let mut page1_records = vec![serde_json::json!({
+        "id": 11, "downloadId": "dl-sonarr-1", "date": "2023-11-14T01:00:00Z",
+        "eventType": "download", "sourceTitle": "Test.Show.S01E01E02.1080p",
+        "seriesId": 7, "episodeId": 3, "episodeFileId": 42
+    })];
+    for id in 100..199 {
+        page1_records.push(serde_json::json!({
+            "id": id, "downloadId": "dl-pad", "date": "2023-11-14T02:30:00Z",
+            "eventType": "grab", "sourceTitle": "Other"
+        }));
+    }
+    let page1_body = serde_json::json!({
+        "page": 1, "pageSize": 100, "totalRecords": 101, "records": page1_records
+    })
+    .to_string();
     v3_stub(
         "GET",
         "/api/v3/history?since=2023-11-13T22:13:20Z&page=1&pageSize=100",
         API_KEY,
     )
-    .respond_with(common::fixture_response("history_page.json"))
+    .respond_with(ResponseTemplate::new(200).set_body_string(page1_body))
     .mount(&server)
     .await;
     v3_stub(
@@ -650,7 +689,7 @@ async fn sweep_paginates_history_page_fixture_over_http() {
         API_KEY,
     )
     .respond_with(ResponseTemplate::new(200).set_body_string(
-        r#"{"page":2,"pageSize":100,"totalRecords":3,"records":[{"id":14,"downloadId":"dl-grab-2","date":"2023-11-14T04:00:00Z","eventType":"grab","sourceTitle":"Other"}]}"#,
+        r#"{"page":2,"pageSize":100,"totalRecords":101,"records":[{"id":14,"downloadId":"dl-grab-2","date":"2023-11-14T04:00:00Z","eventType":"grab","sourceTitle":"Other"}]}"#,
     ))
     .mount(&server)
     .await;
@@ -1203,4 +1242,75 @@ async fn radarr_moviefile_absent_eligible_row_becomes_done_gone() {
     env.poller.sweep_once(NOW).await.unwrap();
     assert_eq!(env.item(&key).await.state, ItemState::DoneGone);
     assert_eq!(env.notify_bodies().await.len(), 0);
+}
+
+fn grab_record(id: i64) -> HistoryRecord {
+    let mut record = sonarr_record(id, "2023-11-14T22:13:20Z", "dl-x");
+    record.event_type = "grab".to_string();
+    record
+}
+
+#[tokio::test]
+async fn poller_page_ignoring_server_hits_cap_without_advancing_cursor() {
+    let env = Env::new(ENG_AUDIO, false, vec![sonarr_instance()]).await;
+    let records: Vec<HistoryRecord> = (1..=100).map(grab_record).collect();
+    env.client
+        .set_always_full_page(history_page(1, 999_999, records));
+    let result = env.poller.sweep_once(NOW).await;
+    assert!(result.is_err(), "expected typed pagination error");
+    assert_eq!(env.client.history_calls().len(), 1000);
+    assert!(
+        env.store
+            .get_meta("last_poll_cursor.sonarr-main")
+            .await
+            .unwrap()
+            .is_none(),
+        "cursor must not advance on pagination cap"
+    );
+}
+
+#[tokio::test]
+async fn poller_missing_total_ingests_full_pages_until_short_page() {
+    let env = Env::new(ENG_AUDIO, false, vec![sonarr_instance()]).await;
+    for page in 1..=2u32 {
+        let base = ((page - 1) * 100) as i64;
+        let records: Vec<HistoryRecord> = (1..=100).map(|i| grab_record(base + i)).collect();
+        env.client
+            .set_history_page(history_page(page, u32::MAX, records));
+    }
+    env.client.set_history_page(history_page(
+        3,
+        u32::MAX,
+        vec![grab_record(201), grab_record(202)],
+    ));
+    env.poller.sweep_once(NOW).await.unwrap();
+    let pages: Vec<u32> = env.client.history_calls().iter().map(|q| q.page).collect();
+    assert_eq!(pages, vec![1, 2, 3]);
+    let cursor = env
+        .store
+        .get_meta("last_poll_cursor.sonarr-main")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cursor.contains("\"id\":202"), "cursor: {cursor}");
+}
+
+#[tokio::test]
+async fn poller_recovery_event_refreshes_engine_cache() {
+    let env = Env::new(ENG_AUDIO, false, vec![sonarr_instance()]).await;
+    env.client.set_history_page(history_page(1, 0, vec![]));
+    env.client.set_languages_fail(true);
+    assert!(!env.engine.refresh_instance_cache("sonarr-main").await);
+    assert!(!env.engine.cache_complete("sonarr-main"));
+    env.client.set_languages_fail(false);
+    for _ in 0..3 {
+        env.health
+            .record_failure("sonarr-main", "http_5xx".to_string(), NOW);
+    }
+    env.health.record_success("sonarr-main");
+    env.poller.sweep_once(NOW + 60_000).await.unwrap();
+    assert!(
+        env.engine.cache_complete("sonarr-main"),
+        "instance_recovered flush must refresh the cache"
+    );
 }
