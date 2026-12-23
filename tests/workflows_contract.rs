@@ -139,6 +139,18 @@ fn ci_workflow_pins_permissions_and_builds() {
         .collect();
     assert!(run_commands.contains(&"cargo fmt --check"));
     assert!(run_commands.contains(&"cargo clippy -- -D warnings"));
+    let ffmpeg_idx = run_commands
+        .iter()
+        .position(|cmd| cmd.contains("apt-get") && cmd.contains("ffmpeg"))
+        .expect("ci job must install ffmpeg for the probe integration test");
+    let test_idx = run_commands
+        .iter()
+        .position(|cmd| *cmd == "cargo test")
+        .expect("ci job must run cargo test");
+    assert!(
+        ffmpeg_idx < test_idx,
+        "ffmpeg install must run before cargo test"
+    );
     assert!(run_commands.contains(&"cargo test"));
     assert!(run_commands.contains(&"cargo build --release"));
     assert!(
