@@ -88,11 +88,16 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             let path = path
                 .or(positional_path)
                 .ok_or_else(|| CliError::Usage("check requires --path <FILE>".to_string()))?;
-            let expected = expected
+            let expected: Vec<String> = expected
                 .split(',')
                 .map(|item| item.trim().to_string())
                 .filter(|item| !item.is_empty())
                 .collect();
+            if expected.is_empty() {
+                return Err(CliError::Usage(
+                    "check requires --expected <LANGS>".to_string(),
+                ));
+            }
             Ok(CliCommand::Check {
                 path,
                 expected,

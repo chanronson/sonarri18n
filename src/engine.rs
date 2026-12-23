@@ -11,6 +11,7 @@ use crate::config::{
 use crate::evidence::{
     CheckMode, EvidenceSource, ExpectedLanguages, RawMediaInfo, ReasonCode, Verdict,
 };
+use crate::health::HealthRegistry;
 use crate::lang::{
     language_map_from_entries, normalise_language, ChineseFamily, LangCode, LanguageMap,
 };
@@ -567,6 +568,24 @@ fn stat_fields(_meta: &std::fs::Metadata) -> (i64, u64, i64) {
     (0, 0, 0)
 }
 
+/// Formats `(season, episode)` webhook pairs as sorted, deduplicated
+/// `SxxExx` labels joined by `","`. Empty input (Radarr) returns `None`.
+pub fn format_episode_label(episodes: &[(i64, i64)]) -> Option<String> {
+    if episodes.is_empty() {
+        return None;
+    }
+    let mut pairs: Vec<(i64, i64)> = episodes.to_vec();
+    pairs.sort_unstable();
+    pairs.dedup();
+    Some(
+        pairs
+            .iter()
+            .map(|(season, episode)| format!("S{season:02}E{episode:02}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
 pub struct Engine {
     store: Arc<Store>,
     config: Arc<Config>,
@@ -575,9 +594,21 @@ pub struct Engine {
     language_maps: HashMap<String, LanguageMap>,
     quality_profiles: HashMap<String, Vec<QualityProfile>>,
     custom_formats: HashMap<String, Vec<CustomFormat>>,
+    health_registry: Option<Arc<HealthRegistry>>,
 }
 
 impl Engine {
+    /// Attaches the shared instance health registry (T10 startup step 7;
+    /// mirrors the Task 15 `with_hydra` pattern).
+    pub fn with_health_registry(mut self, registry: Arc<HealthRegistry>) -> Self {
+        self.health_registry = Some(registry);
+        self
+    }
+
+    pub fn health_registry(&self) -> Option<&Arc<HealthRegistry>> {
+        self.health_registry.as_ref()
+    }
+
     /// Boots the engine and caches each instance's language map, quality
     /// profiles, and custom formats until restart (§7). Per-instance read
     /// failures log and leave that cache empty instead of failing startup.
@@ -655,6 +686,7 @@ impl Engine {
             language_maps,
             quality_profiles,
             custom_formats,
+            health_registry: None,
         })
     }
 

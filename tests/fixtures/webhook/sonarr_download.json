@@ -1,0 +1,31 @@
+{
+  "eventType": "Download",
+  "downloadId": "sonarr-dl-1",
+  "instanceName": "payload-instance-must-be-ignored",
+  "series": {
+    "id": 7,
+    "title": "Test Show",
+    "tvdbId": 12345,
+    "qualityProfileId": 1
+  },
+  "episodeFile": {
+    "id": 42,
+    "path": "/tv/test-show/Season 01/Test.Show.S01E01.S01E03.mkv",
+    "size": 123456,
+    "mtime": 1700000000,
+    "languages": [
+      {"id": 1, "name": "English"}
+    ],
+    "mediaInfo": {
+      "audioLanguages": ["eng"],
+      "subtitles": []
+    },
+    "episodes": [
+      {"id": 3, "seasonNumber": 1, "episodeNumber": 3},
+      {"id": 1, "seasonNumber": 1, "episodeNumber": 1}
+    ]
+  },
+  "release": {
+    "releaseTitle": "Test.Show.S01E01.S01E03.1080p.WEB-DL"
+  }
+}
