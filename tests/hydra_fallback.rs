@@ -763,6 +763,181 @@ async fn release_push_client_posts_camel_case_and_maps_pascal_case_validation() 
 }
 
 #[tokio::test]
+async fn release_push_error_paths_redact_echoed_download_url() {
+    let secret_url = "https://hydra.example/get/alpha.nzb?apikey=SECRET";
+    let echo_body = format!("{} {} tail", "x".repeat(150), secret_url);
+    let push = ReleasePush::new(
+        "Show S01E01 1080p ENGLISH",
+        secret_url,
+        "2025-01-01T12:00:00Z",
+        1_073_741_824,
+        "IndexerOne",
+    );
+    for (status, expected_kind) in [
+        (500u16, ArrErrorKind::Http5xx),
+        (422u16, ArrErrorKind::Rejected),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v3/release/push"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(echo_body.clone()))
+            .mount(&server)
+            .await;
+        let instance = InstanceConfig {
+            kind: InstanceKind::Sonarr,
+            name: "sonarr-main".to_string(),
+            base_url: server.uri(),
+            url_base: String::new(),
+            api_key_env: "SONARR_API_KEY".to_string(),
+            default_languages: None,
+            check_mode: None,
+        };
+        let client =
+            HttpArrClient::new(&instance, "arr-secret".to_string(), reqwest::Client::new());
+        let error = client.release_push(&push).await.unwrap_err();
+        assert_eq!(error.kind, expected_kind, "status {status}");
+        assert_eq!(error.status, Some(status));
+        for text in [error.to_string(), error.message.clone()] {
+            assert!(!text.contains("SECRET"), "status {status}: {text}");
+            assert!(!text.contains("apikey="), "status {status}: {text}");
+            assert!(!text.contains("alpha.nzb"), "status {status}: {text}");
+            assert!(!text.contains("hydra.example"), "status {status}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn hydra_push_5xx_echo_redacts_stored_action_detail() {
+    let secret_url = "https://hydra.example/get/alpha.nzb?apikey=SECRET";
+    let echo_body = format!("{} {} tail", "x".repeat(150), secret_url);
+
+    // Wiremock *arr server serving the reads needed before release/push and a
+    // 500 error body echoing the full downloadUrl.
+    let arr_server = MockServer::start().await;
+    for (read_path, body) in [
+        ("/api/v3/language", "[]"),
+        ("/api/v3/qualityprofile", "[]"),
+        ("/api/v3/customformat", "[]"),
+        ("/api/v3/queue", "[]"),
+        (
+            "/api/v3/series/7",
+            r#"{"id":7,"title":"Test Show","tvdbId":123456}"#,
+        ),
+        (
+            "/api/v3/episode/3",
+            r#"{"id":3,"seriesId":7,"seasonNumber":1,"episodeNumber":1}"#,
+        ),
+        (
+            "/api/v3/episode/4",
+            r#"{"id":4,"seriesId":7,"seasonNumber":1,"episodeNumber":2}"#,
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(read_path))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&arr_server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/v3/release/push"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(echo_body))
+        .mount(&arr_server)
+        .await;
+
+    let hydra_item = item_json(
+        "Show S01E01 1080p ENGLISH",
+        "guid-alpha",
+        "90",
+        "en",
+        secret_url,
+        1_073_741_824,
+        "Wed, 01 Jan 2025 12:00:00 +0000",
+        "IndexerOne",
+    );
+    let hydra_server = hydra_server(&results_json(vec![hydra_item])).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let media_dir = dir.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::write(media_dir.join("show.mkv"), b"fake-mkv").unwrap();
+    let mut cfg = Config::default();
+    cfg.engine.mode = EngineMode::Enforce;
+    cfg.remediation.mark_failed = false;
+    cfg.remediation.delete_wrong_file = false;
+    cfg.remediation.arr_search = false;
+    cfg.remediation.hydra_fallback = true;
+    cfg.hydra = Some(hydra_config(&hydra_server.uri()));
+    cfg.path_map.insert(
+        "/media".to_string(),
+        media_dir.to_string_lossy().into_owned(),
+    );
+    let instance = InstanceConfig {
+        kind: InstanceKind::Sonarr,
+        name: "sonarr-main".to_string(),
+        base_url: arr_server.uri(),
+        url_base: String::new(),
+        api_key_env: "SONARR_API_KEY".to_string(),
+        default_languages: None,
+        check_mode: None,
+    };
+    cfg.instances.push(instance.clone());
+    let script = write_ffprobe_script(dir.path(), &ffprobe_json_body(JPN_AUDIO));
+    let probe = Arc::new(
+        ProbeService::new(&cfg.probe, &cfg.language, &cfg.path_map, Some(script)).unwrap(),
+    );
+    let store = Arc::new(Store::open(&dir.path().join("ledger.db")).await.unwrap());
+    let http_arr = Arc::new(HttpArrClient::new(
+        &instance,
+        "arr-secret".to_string(),
+        reqwest::Client::new(),
+    ));
+    let mut clients: HashMap<String, Arc<dyn ArrClient>> = HashMap::new();
+    clients.insert("sonarr-main".to_string(), http_arr);
+    let mut env = HashMap::new();
+    env.insert("NZBHYDRA_API_KEY".to_string(), "secret".to_string());
+    let hydra_client = hydra_client_from_config(&cfg, &env).unwrap();
+    let engine = Engine::new(store.clone(), Arc::new(cfg), probe, clients)
+        .await
+        .unwrap()
+        .with_hydra(hydra_client);
+    let payload = DownloadPayload {
+        kind: InstanceKind::Sonarr,
+        instance: "sonarr-main".to_string(),
+        item_key: make_item_key("sonarr-main", InstanceKind::Sonarr, 7, &[3, 4]),
+        media_id: 7,
+        title: "Test Show".to_string(),
+        episode_label: Some("S01E01E02".to_string()),
+        episode_ids: vec![3, 4],
+        download_id: Some("dl-1".to_string()),
+        file_id: Some(42),
+        path: Some("/media/show.mkv".to_string()),
+        size: Some(8),
+        mtime: Some(1_700_000_000),
+        languages: Vec::new(),
+        media_info: None,
+        quality_profile_id: None,
+        original_language: None,
+    };
+    engine.accept_download(&payload, NOW).await.unwrap();
+    let row = store.get_item(&payload.item_key).await.unwrap().unwrap();
+    let actions = store.list_actions(row.pk).await.unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].step, "hydra_push");
+    assert_eq!(actions[0].outcome, ActionOutcome::Error);
+    let detail = &actions[0].detail_json;
+    assert!(!detail.contains("SECRET"), "detail leaked secret: {detail}");
+    assert!(
+        !detail.contains("apikey="),
+        "detail leaked apikey key: {detail}"
+    );
+    assert!(!detail.contains("alpha.nzb"), "detail leaked URL: {detail}");
+    assert!(
+        !detail.contains("hydra.example"),
+        "detail leaked URL: {detail}"
+    );
+}
+
+#[tokio::test]
 async fn hydra_fallback_queries_per_episode_and_pushes_one_best() {
     // Multi-episode: one tvsearch per episode, global best pushed once; the
     // winning candidate comes from episode 2.

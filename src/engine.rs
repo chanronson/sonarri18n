@@ -3,6 +3,7 @@
 //! evaluation itself stays in `evidence::evaluate_verdict`, called with
 //! `config.language.chinese_family` at every verdict call site.
 
+use crate::arr::client::redact_download_url_text;
 use crate::arr::{
     ArrClient, ArrError, ArrErrorKind, CustomFormat, DeleteOutcome, Episode, HistoryQuery,
     HistoryRecord, LanguageRef, QualityProfile, QueueItem, SearchCommand,
@@ -770,15 +771,6 @@ fn is_absolute_http_url(raw: &str) -> bool {
     reqwest::Url::parse(raw.trim())
         .ok()
         .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-}
-
-fn redact_literal(message: &str, secret: &str) -> String {
-    let secret = secret.trim();
-    if secret.is_empty() {
-        message.to_string()
-    } else {
-        message.replace(secret, "REDACTED")
-    }
 }
 
 pub struct Engine {
@@ -1977,7 +1969,7 @@ impl Engine {
                     "title": candidate.title,
                     "guid": candidate.guid,
                     "status": error.status,
-                    "message": redact_literal(&error.message, &download_url),
+                    "message": redact_download_url_text(&error.message, &download_url),
                 });
                 self.insert_enforce_action(
                     item,
@@ -2007,7 +1999,7 @@ impl Engine {
                     "guid": candidate.guid,
                     "status": error.status,
                     "kind": error.kind.to_string(),
-                    "message": redact_literal(&error.message, &download_url),
+                    "message": redact_download_url_text(&error.message, &download_url),
                 });
                 self.insert_enforce_action(
                     item,

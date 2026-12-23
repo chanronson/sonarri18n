@@ -448,11 +448,7 @@ impl ArrClient for HttpArrClient {
         let body = response.text().await.unwrap_or_default();
         let code = status.as_u16();
         let push_sanitize = |text: &str| -> String {
-            let text = if push.download_url.trim().is_empty() {
-                text.to_string()
-            } else {
-                text.replace(push.download_url.trim(), "REDACTED")
-            };
+            let text = redact_download_url_text(text, &push.download_url);
             self.sanitize(text)
         };
         if (400..500).contains(&code) {
@@ -480,8 +476,54 @@ impl ArrClient for HttpArrClient {
                 ));
             }
         }
-        Err(self.map_status_error(code, &body))
+        // Sanitize the full body BEFORE map_status_error truncates it to 200
+        // chars, so a truncated URL cannot leak the download URL or apikey.
+        let safe_body = push_sanitize(&body);
+        Err(self.map_status_error(code, &safe_body))
     }
+}
+
+fn redact_query_key(input: &str, key: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut result = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while let Some(relative) = lower[search..].find(key) {
+        let start = search + relative;
+        if start < cursor {
+            search = start + key.len();
+            continue;
+        }
+        result.push_str(&input[cursor..start]);
+        let value_start = start + key.len();
+        let mut end = value_start;
+        for (offset, ch) in input[value_start..].char_indices() {
+            if ch.is_whitespace() || matches!(ch, '&' | '"' | '\'' | '<' | '>' | ')' | ']' | '}') {
+                break;
+            }
+            end = value_start + offset + ch.len_utf8();
+        }
+        result.push_str("REDACTED");
+        cursor = end;
+        search = end;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+/// Defense-in-depth redaction for release-push error text: replaces the full
+/// live download URL and removes any query credential parameter/value pair.
+pub(crate) fn redact_download_url_text(input: &str, download_url: &str) -> String {
+    let download_url = download_url.trim();
+    let mut out = if download_url.is_empty() {
+        input.to_string()
+    } else {
+        input.replace(download_url, "REDACTED")
+    };
+    for key in ["apikey=", "api_key=", "token=", "key="] {
+        out = redact_query_key(&out, key);
+    }
+    out
 }
 
 fn map_push_field_label(field: &str) -> String {
