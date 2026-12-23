@@ -380,6 +380,7 @@ async fn all_trigger_rows_share_exact_payload_schema_and_health_events_skip_noti
         state: ItemState::InProgress,
         next_action_at: None,
         annotation: None,
+        cache_incomplete: false,
     };
     let item = store.upsert_item(&seed, 1_000).await.unwrap();
 
@@ -534,6 +535,7 @@ async fn engine_log_only_events_never_dispatch_and_final_retries_do() {
                 state: ItemState::Pending,
                 next_action_at: None,
                 annotation: None,
+                cache_incomplete: false,
             },
             1_000,
         )
@@ -638,6 +640,7 @@ async fn engine_log_only_events_never_dispatch_and_final_retries_do() {
                 state: ItemState::Pending,
                 next_action_at: None,
                 annotation: None,
+                cache_incomplete: false,
             },
             1_000,
         )

@@ -331,6 +331,7 @@ async fn notify_payload_schema_and_dispatch_ownership() {
         state: ItemState::InProgress,
         next_action_at: None,
         annotation: None,
+        cache_incomplete: false,
     };
     let mut item = store.upsert_item(&seed, 1_000).await.unwrap();
     item.remediation_attempts = 2;
@@ -524,6 +525,7 @@ async fn notify_payload_schema_and_dispatch_ownership() {
         state: ItemState::Pending,
         next_action_at: None,
         annotation: None,
+        cache_incomplete: false,
     };
     store.upsert_item(&manual_seed, 1_000).await.unwrap();
     let result = engine.process_item(manual_key, 1_000).await.unwrap();

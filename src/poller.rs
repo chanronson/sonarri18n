@@ -157,28 +157,36 @@ impl Poller {
                     .refresh_instance_cache_at(&instance.name, now_ms)
                     .await;
             }
-            let outcome = async {
-                let (ingested, processed_ingest) =
-                    self.ingest_instance(instance, client, now_ms).await?;
-                let reconciled = self.reconcile_instance(instance, client, now_ms).await?;
-                let processed_due = self.process_due(&instance.name, now_ms).await?;
-                Ok::<(usize, usize, usize), PollerError>((
-                    ingested,
-                    processed_ingest + processed_due,
-                    reconciled,
-                ))
-            }
-            .await;
-            match outcome {
-                Ok((ingested, processed, reconciled)) => {
+            // Staged phases: counts from a completed phase are merged into
+            // the report immediately, so a later-phase failure retains the
+            // instance's ingest counts while still recording the error.
+            let record_failure = |report: &mut SweepReport, error: &PollerError| {
+                tracing::warn!(instance = %instance.name, error = %error, "poll sweep failed for instance; continuing");
+                report.errors.push(format!("{}: {error}", instance.name));
+                report.failed_instances.push(instance.name.clone());
+            };
+            match self.ingest_instance(instance, client, now_ms).await {
+                Ok((ingested, processed_ingest)) => {
                     report.ingested += ingested;
-                    report.processed += processed;
-                    report.reconciled += reconciled;
+                    report.processed += processed_ingest;
                 }
                 Err(error) => {
-                    tracing::warn!(instance = %instance.name, error = %error, "poll sweep failed for instance; continuing");
-                    report.errors.push(format!("{}: {error}", instance.name));
-                    report.failed_instances.push(instance.name.clone());
+                    record_failure(&mut report, &error);
+                    continue;
+                }
+            }
+            match self.reconcile_instance(instance, client, now_ms).await {
+                Ok(reconciled) => report.reconciled += reconciled,
+                Err(error) => {
+                    record_failure(&mut report, &error);
+                    continue;
+                }
+            }
+            match self.process_due(&instance.name, now_ms).await {
+                Ok(processed_due) => report.processed += processed_due,
+                Err(error) => {
+                    record_failure(&mut report, &error);
+                    continue;
                 }
             }
         }
@@ -587,10 +595,7 @@ impl Poller {
         };
         let desired = lookup_failed.then_some("episodefile_lookup_failed".to_string());
         let mut changed = false;
-        // Never clobber the engine's cache_incomplete revival marker.
-        if row.annotation.as_deref() != Some(crate::engine::CACHE_INCOMPLETE_ANNOTATION)
-            && row.annotation != desired
-        {
+        if row.annotation != desired {
             row.annotation = desired;
             changed = true;
         }

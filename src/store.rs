@@ -355,6 +355,10 @@ pub struct ItemRow {
     pub arr_search_issued_at: Option<i64>,
     pub round_started_at: Option<i64>,
     pub annotation: Option<String>,
+    /// Set when derivation ran against an incomplete boot cache (or the
+    /// real quality profile could not be resolved at revival); terminal
+    /// Unknowns carrying it are revived once derivation can complete.
+    pub cache_incomplete: bool,
     pub lease_owner: Option<String>,
     pub lease_expires_at: Option<i64>,
     pub first_seen_at: i64,
@@ -392,6 +396,7 @@ pub struct ItemSeed {
     pub state: ItemState,
     pub next_action_at: Option<i64>,
     pub annotation: Option<String>,
+    pub cache_incomplete: bool,
 }
 
 /// Complete current-file identity for `apply_new_file_identity`.
@@ -461,7 +466,7 @@ const ITEM_COLUMNS: &str = "pk, item_key, instance, kind, media_id, title, episo
     file_fingerprint, expected_json, check_mode, verdict, reason, evidence_source, \
     corroboration_json, state, probe_retries, remediation_attempts, guard_stops, next_action_at, \
     current_step, recheck_next_step, arr_command_id, arr_search_issued_at, round_started_at, \
-    annotation, lease_owner, lease_expires_at, first_seen_at, updated_at";
+    annotation, cache_incomplete, lease_owner, lease_expires_at, first_seen_at, updated_at";
 
 fn enum_text<T: Serialize>(value: &Option<T>) -> Option<String> {
     value.as_ref().map(|v| {
@@ -556,6 +561,7 @@ fn item_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ItemRow, StoreError> {
         arr_search_issued_at: row.try_get("arr_search_issued_at")?,
         round_started_at: row.try_get("round_started_at")?,
         annotation: row.try_get("annotation")?,
+        cache_incomplete: row.try_get::<i64, _>("cache_incomplete")? != 0,
         lease_owner: row.try_get("lease_owner")?,
         lease_expires_at: row.try_get("lease_expires_at")?,
         first_seen_at: row.try_get("first_seen_at")?,
@@ -582,6 +588,17 @@ impl Store {
         sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
             .execute(&pool)
             .await?;
+        // Migration 0002 (cache_incomplete): ALTER TABLE is not repeatable,
+        // so apply it only when the column is absent (pre-0002 ledgers).
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('items')")
+                .fetch_all(&pool)
+                .await?;
+        if !columns.iter().any(|name| name == "cache_incomplete") {
+            sqlx::raw_sql(include_str!("../migrations/0002_cache_incomplete.sql"))
+                .execute(&pool)
+                .await?;
+        }
         Ok(Store { pool })
     }
 
@@ -639,9 +656,9 @@ impl Store {
             "INSERT INTO items (item_key, instance, kind, media_id, title, episode_label, \
              episode_ids_json, file_id, download_id, history_id, path, size, mtime_ns, inode, \
              ctime_ns, file_fingerprint, expected_json, check_mode, verdict, reason, \
-             evidence_source, corroboration_json, state, next_action_at, annotation, \
+             evidence_source, corroboration_json, state, next_action_at, annotation, cache_incomplete, \
              first_seen_at, updated_at) \
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
              ON CONFLICT(item_key) DO UPDATE SET \
              instance=excluded.instance, kind=excluded.kind, media_id=excluded.media_id, \
              title=excluded.title, episode_label=excluded.episode_label, \
@@ -650,7 +667,7 @@ impl Store {
              path=excluded.path, size=excluded.size, mtime_ns=excluded.mtime_ns, \
              inode=excluded.inode, ctime_ns=excluded.ctime_ns, \
              file_fingerprint=excluded.file_fingerprint, expected_json=excluded.expected_json, \
-             check_mode=excluded.check_mode, annotation=excluded.annotation, \
+             check_mode=excluded.check_mode, annotation=excluded.annotation, cache_incomplete=excluded.cache_incomplete, \
              updated_at=excluded.updated_at",
         )
         .bind(&seed.item_key)
@@ -678,6 +695,7 @@ impl Store {
         .bind(seed.state.as_str())
         .bind(seed.next_action_at)
         .bind(&seed.annotation)
+        .bind(seed.cache_incomplete as i64)
         .bind(now_ms)
         .bind(now_ms)
         .execute(&self.pool)
@@ -750,6 +768,7 @@ impl Store {
             .bind(item.arr_search_issued_at)
             .bind(item.round_started_at)
             .bind(&item.annotation)
+            .bind(item.cache_incomplete as i64)
             .bind(&item.lease_owner)
             .bind(item.lease_expires_at)
             .bind(now_ms)
@@ -772,7 +791,7 @@ impl Store {
                  corroboration_json=?, state=?, probe_retries=?, remediation_attempts=?, \
                  guard_stops=?, next_action_at=?, current_step=?, recheck_next_step=?, \
                  arr_command_id=?, arr_search_issued_at=?, round_started_at=?, annotation=?, \
-                 lease_owner=?, lease_expires_at=?, updated_at=? WHERE pk=?",
+                 cache_incomplete=?, lease_owner=?, lease_expires_at=?, updated_at=? WHERE pk=?",
             ),
             item,
             now_ms,
@@ -907,43 +926,46 @@ impl Store {
             .ok_or_else(|| invalid(format!("item pk {pk} missing after update")))
     }
 
-    /// Revives terminal `DoneUnknown(no_expected_language)` items carrying
-    /// the given annotation (set when derivation ran against an incomplete
-    /// boot cache): back to `Pending`, annotation cleared, `probe_retries`
-    /// reset, resume/step/command and lease fields cleared, due at
-    /// `now_ms`. `remediation_attempts` and `guard_stops` are kept.
-    /// Returns the revived item keys in pk order.
-    pub async fn revive_cache_incomplete_unknowns(
+    /// Item keys of terminal `DoneUnknown(no_expected_language)` rows
+    /// flagged `cache_incomplete=1` for one instance, in pk order.
+    pub async fn list_cache_incomplete_unknown_keys(
         &self,
         instance: &str,
-        annotation: &str,
-        now_ms: i64,
     ) -> Result<Vec<String>, StoreError> {
         let keys: Vec<String> = sqlx::query_scalar(
             "SELECT item_key FROM items WHERE instance=? AND state='DoneUnknown' \
-             AND reason='no_expected_language' AND annotation=? ORDER BY pk",
+             AND reason='no_expected_language' AND cache_incomplete=1 ORDER BY pk",
         )
         .bind(instance)
-        .bind(annotation)
         .fetch_all(&self.pool)
         .await?;
-        if !keys.is_empty() {
-            sqlx::query(
-                "UPDATE items SET state='Pending', annotation=NULL, probe_retries=0, \
-                 next_action_at=?, current_step=NULL, recheck_next_step=NULL, \
-                 arr_command_id=NULL, arr_search_issued_at=NULL, round_started_at=NULL, \
-                 lease_owner=NULL, lease_expires_at=NULL, updated_at=? \
-                 WHERE instance=? AND state='DoneUnknown' \
-                 AND reason='no_expected_language' AND annotation=?",
-            )
-            .bind(now_ms)
-            .bind(now_ms)
-            .bind(instance)
-            .bind(annotation)
-            .execute(&self.pool)
-            .await?;
-        }
         Ok(keys)
+    }
+
+    /// Revives one flagged terminal Unknown: back to `Pending`, flag
+    /// cleared, `probe_retries` reset, resume/step/command and lease
+    /// fields cleared, due at `now_ms`; `annotation`,
+    /// `remediation_attempts`, and `guard_stops` are kept. Returns
+    /// whether the row was flipped.
+    pub async fn revive_cache_incomplete_unknown(
+        &self,
+        item_key: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE items SET state='Pending', cache_incomplete=0, probe_retries=0, \
+             next_action_at=?, current_step=NULL, recheck_next_step=NULL, \
+             arr_command_id=NULL, arr_search_issued_at=NULL, round_started_at=NULL, \
+             lease_owner=NULL, lease_expires_at=NULL, updated_at=? \
+             WHERE item_key=? AND state='DoneUnknown' \
+             AND reason='no_expected_language' AND cache_incomplete=1",
+        )
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(item_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn record_file_check(&self, check: &FileCheckRow) -> Result<(), StoreError> {

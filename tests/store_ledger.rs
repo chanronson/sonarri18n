@@ -36,6 +36,7 @@ fn seed(item_key: &str, media_id: i64, state: ItemState) -> ItemSeed {
         state,
         next_action_at: None,
         annotation: None,
+        cache_incomplete: false,
     }
 }
 
@@ -673,18 +674,22 @@ async fn concurrent_claims_exactly_one_wins_without_busy() {
 }
 
 #[tokio::test]
-async fn revive_cache_incomplete_unknowns_only_flips_marked_rows() {
+async fn revive_cache_incomplete_flag_flips_only_flagged_rows() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("ledger.db")).await.unwrap();
     let now = 1_700_000_000_000;
 
+    // Flagged row ALSO carrying the episodefile annotation: revival must
+    // flip it by flag while leaving the annotation lifecycle untouched.
     let mut marked = seed("marked", 1, ItemState::DoneUnknown);
     marked.expected_json = "[]".to_string();
     marked.reason = Some(ReasonCode::NoExpectedLanguage);
     marked.verdict = Some(Verdict::Unknown);
-    marked.annotation = Some("cache_incomplete".to_string());
+    marked.annotation = Some("episodefile_lookup_failed".to_string());
+    marked.cache_incomplete = true;
     store.upsert_item(&marked, now).await.unwrap();
     let mut row = store.get_item("marked").await.unwrap().unwrap();
+    assert!(row.cache_incomplete);
     row.probe_retries = 4;
     row.remediation_attempts = 2;
     row.current_step = Some(RemediationStep::MarkFailed);
@@ -697,18 +702,32 @@ async fn revive_cache_incomplete_unknowns_only_flips_marked_rows() {
     let mut other = seed("other-instance", 3, ItemState::DoneUnknown);
     other.instance = "radarr-main".to_string();
     other.reason = Some(ReasonCode::NoExpectedLanguage);
-    other.annotation = Some("cache_incomplete".to_string());
+    other.cache_incomplete = true;
     store.upsert_item(&other, now).await.unwrap();
 
-    let revived = store
-        .revive_cache_incomplete_unknowns("sonarr-main", "cache_incomplete", now + 1_000)
+    let keys = store
+        .list_cache_incomplete_unknown_keys("sonarr-main")
         .await
         .unwrap();
-    assert_eq!(revived, vec!["marked".to_string()]);
+    assert_eq!(keys, vec!["marked".to_string()]);
+    assert!(store
+        .revive_cache_incomplete_unknown("marked", now + 1_000)
+        .await
+        .unwrap());
+    // Second flip is a no-op (flag already cleared).
+    assert!(!store
+        .revive_cache_incomplete_unknown("marked", now + 2_000)
+        .await
+        .unwrap());
 
     let row = store.get_item("marked").await.unwrap().unwrap();
     assert_eq!(row.state, ItemState::Pending);
-    assert_eq!(row.annotation, None);
+    assert!(!row.cache_incomplete);
+    assert_eq!(
+        row.annotation.as_deref(),
+        Some("episodefile_lookup_failed"),
+        "annotation is independent of the revival flag"
+    );
     assert_eq!(row.probe_retries, 0);
     assert_eq!(row.remediation_attempts, 2, "attempts are kept");
     assert_eq!(row.next_action_at, Some(now + 1_000));
@@ -719,5 +738,60 @@ async fn revive_cache_incomplete_unknowns_only_flips_marked_rows() {
     assert_eq!(row.state, ItemState::DoneUnknown);
     let row = store.get_item("other-instance").await.unwrap().unwrap();
     assert_eq!(row.state, ItemState::DoneUnknown);
-    assert_eq!(row.annotation.as_deref(), Some("cache_incomplete"));
+    assert!(row.cache_incomplete);
+}
+
+#[tokio::test]
+async fn cache_incomplete_column_survives_reopen_and_migrates_old_ledger() {
+    let now = 1_700_000_000_000;
+    // Fresh ledger: flag round-trips across reopen.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.db");
+    {
+        let store = Store::open(&path).await.unwrap();
+        let mut flagged = seed("flagged", 1, ItemState::DoneUnknown);
+        flagged.cache_incomplete = true;
+        flagged.reason = Some(ReasonCode::NoExpectedLanguage);
+        store.upsert_item(&flagged, now).await.unwrap();
+    }
+    let store = Store::open(&path).await.unwrap();
+    let row = store.get_item("flagged").await.unwrap().unwrap();
+    assert!(row.cache_incomplete, "flag preserved across reopen");
+
+    // Pre-0002 ledger (items table without the column): open migrates it.
+    let dir2 = tempfile::tempdir().unwrap();
+    let path2 = dir2.path().join("old.db");
+    let old_ddl = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/migrations/0001_init.sql"
+    ))
+    .unwrap()
+    .replace("    cache_incomplete INTEGER NOT NULL DEFAULT 0,\n", "");
+    assert!(!old_ddl.contains("cache_incomplete"));
+    std::fs::write(&path2, b"").unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path2.display()))
+        .await
+        .unwrap();
+    let items_ddl = old_ddl
+        .split("CREATE TABLE IF NOT EXISTS file_checks")
+        .next()
+        .unwrap();
+    sqlx::raw_sql(items_ddl).execute(&pool).await.unwrap();
+    drop(pool);
+    let migrated = Store::open(&path2).await.unwrap();
+    let mut flagged = seed("flagged-old", 1, ItemState::DoneUnknown);
+    flagged.cache_incomplete = true;
+    migrated.upsert_item(&flagged, now).await.unwrap();
+    let row = migrated.get_item("flagged-old").await.unwrap().unwrap();
+    assert!(row.cache_incomplete, "migrated ledger carries the flag");
+    // Reopen again: migration is idempotent (no duplicate-column error).
+    let reopened = Store::open(&path2).await.unwrap();
+    assert!(
+        reopened
+            .get_item("flagged-old")
+            .await
+            .unwrap()
+            .unwrap()
+            .cache_incomplete
+    );
 }

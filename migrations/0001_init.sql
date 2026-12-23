@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS items (
     arr_search_issued_at INTEGER,
     round_started_at INTEGER,
     annotation TEXT,
+    cache_incomplete INTEGER NOT NULL DEFAULT 0,
     lease_owner TEXT,
     lease_expires_at INTEGER,
     first_seen_at INTEGER NOT NULL,

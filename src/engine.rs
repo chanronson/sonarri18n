@@ -36,10 +36,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
-/// Annotation marking items whose derivation ran against an incomplete
-/// boot cache; cleared on normal derivation and on revival.
-pub const CACHE_INCOMPLETE_ANNOTATION: &str = "cache_incomplete";
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct DerivationInput {
     pub kind: InstanceKind,
@@ -1041,10 +1037,11 @@ impl Engine {
         complete
     }
 
-    /// Revives terminal cache-caused Unknowns for one instance and
-    /// re-derives their expected languages from the stored row fields
-    /// (the quality profile id is not persisted, so profile-rank
-    /// derivation is unavailable here; overrides/defaults still apply).
+    /// Revives terminal cache-caused Unknowns for one instance. Each
+    /// candidate is re-derived with its REAL quality profile (fetched
+    /// from *arr, resolved against the cached profile list) before it
+    /// flips to Pending; a fetch/resolution failure leaves the row
+    /// terminal Unknown with `cache_incomplete=1` and mutates nothing.
     pub async fn revive_cache_incomplete_unknowns(
         &self,
         instance: &str,
@@ -1052,35 +1049,81 @@ impl Engine {
     ) -> Result<usize, EngineError> {
         let keys = self
             .store
-            .revive_cache_incomplete_unknowns(instance, CACHE_INCOMPLETE_ANNOTATION, now_ms)
+            .list_cache_incomplete_unknown_keys(instance)
             .await?;
+        let mut revived = 0usize;
         for key in &keys {
-            if let Some(mut row) = self.store.get_item(key).await? {
-                let derivation = self.rederive_from_stored(&row);
-                row.expected_json = expected_to_json(derivation.expected.as_ref());
-                row.check_mode = derivation.check_mode;
-                self.store.save_item(&row, now_ms).await?;
+            let Some(mut row) = self.store.get_item(key).await? else {
+                continue;
+            };
+            match self.rederive_for_item(&row).await {
+                Ok(derivation) => {
+                    row.expected_json = expected_to_json(derivation.expected.as_ref());
+                    row.check_mode = derivation.check_mode;
+                    row.cache_incomplete = false;
+                    row.state = ItemState::Pending;
+                    row.probe_retries = 0;
+                    row.next_action_at = Some(now_ms);
+                    clear_resume(&mut row);
+                    clear_lease(&mut row);
+                    self.store.save_item(&row, now_ms).await?;
+                    revived += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        instance = %instance,
+                        item = %key,
+                        error = %error,
+                        "cache revival deferred: re-derivation incomplete"
+                    );
+                }
             }
         }
-        Ok(keys.len())
+        Ok(revived)
     }
 
-    fn rederive_from_stored(&self, item: &ItemRow) -> DerivationResult {
-        let fallback = DerivationResult {
-            expected: None,
-            check_mode: item.check_mode,
-        };
-        let Some(instance) = self.config.instance_by_name(&item.instance) else {
-            return fallback;
-        };
+    /// Re-derives expected languages for a stored item using its real
+    /// derivation identity: series/movie fetched from *arr for the
+    /// item's media id (quality profile id + original language), the
+    /// profile resolved from the cached profile list, custom formats
+    /// from cache (Sonarr). Any fetch failure, incomplete cache, or
+    /// unresolved profile id is an error — never a profile-less guess.
+    async fn rederive_for_item(&self, item: &ItemRow) -> Result<DerivationResult, EngineError> {
+        let instance = self
+            .config
+            .instance_by_name(&item.instance)
+            .ok_or_else(|| EngineError::UnknownInstance(item.instance.clone()))?;
         if !self.cache_complete(&item.instance) {
-            return fallback;
+            return Err(EngineError::Invalid(format!(
+                "cache incomplete for instance {:?}",
+                item.instance
+            )));
         }
-        let (language_map, formats) = {
+        let client = self.arr_client(&item.instance)?;
+        let (profile_id, original_language) = match item.kind {
+            InstanceKind::Sonarr => {
+                let series = client.series(item.media_id).await.map_err(|error| {
+                    EngineError::Invalid(format!("series fetch failed: {error}"))
+                })?;
+                (series.quality_profile_id, series.original_language)
+            }
+            InstanceKind::Radarr => {
+                let movie = client.movie(item.media_id).await.map_err(|error| {
+                    EngineError::Invalid(format!("movie fetch failed: {error}"))
+                })?;
+                (movie.quality_profile_id, movie.original_language)
+            }
+        };
+        let (language_map, profiles, formats) = {
             let guard = self.caches.lock().unwrap();
             (
                 guard
                     .language_maps
+                    .get(&item.instance)
+                    .cloned()
+                    .unwrap_or_default(),
+                guard
+                    .quality_profiles
                     .get(&item.instance)
                     .cloned()
                     .unwrap_or_default(),
@@ -1091,22 +1134,37 @@ impl Engine {
                     .unwrap_or_default(),
             )
         };
+        let profile = match profile_id {
+            None => None,
+            Some(id) => Some(
+                profiles
+                    .iter()
+                    .find(|profile| profile.id == id)
+                    .ok_or_else(|| {
+                        EngineError::Invalid(format!(
+                            "quality profile {id} unresolved in cache for instance {:?}",
+                            item.instance
+                        ))
+                    })?
+                    .clone(),
+            ),
+        };
         let input = DerivationInput {
             kind: item.kind,
             media_id: item.media_id,
             tvdb_id: (item.kind == InstanceKind::Sonarr).then_some(item.media_id),
             tmdb_id: (item.kind == InstanceKind::Radarr).then_some(item.media_id),
             title: item.title.clone(),
-            original_language: None,
+            original_language,
         };
-        derive_languages(
+        Ok(derive_languages(
             &input,
-            None,
+            profile.as_ref(),
             &formats,
             &language_map,
             &self.config,
             instance,
-        )
+        ))
     }
 
     async fn file_identity(&self, payload: &DownloadPayload) -> FileIdentity {
@@ -1205,6 +1263,7 @@ impl Engine {
         identity: &FileIdentity,
         expected_json: String,
         check_mode: CheckMode,
+        cache_incomplete: bool,
     ) -> ItemSeed {
         ItemSeed {
             item_key: payload.item_key.clone(),
@@ -1232,13 +1291,8 @@ impl Engine {
             corroboration_json: None,
             state: ItemState::Pending,
             next_action_at: None,
-            // Incomplete cache at derivation: mark so a later refresh can
-            // revive the resulting Unknown; clear on normal derivation.
-            annotation: if self.cache_complete(&payload.instance) {
-                None
-            } else {
-                Some(CACHE_INCOMPLETE_ANNOTATION.to_string())
-            },
+            annotation: None,
+            cache_incomplete,
         }
     }
 
@@ -1253,6 +1307,12 @@ impl Engine {
             .ok_or_else(|| EngineError::UnknownInstance(payload.instance.clone()))?;
         if !self.arr_clients.contains_key(&payload.instance) {
             return Err(EngineError::MissingArrClient(payload.instance.clone()));
+        }
+        // Webhook-only deployments get no sweep-start refresh: retry an
+        // incomplete cache synchronously at entry (failure stays incomplete).
+        if !self.cache_complete(&payload.instance) {
+            self.refresh_instance_cache_at(&payload.instance, now_ms)
+                .await;
         }
         let (language_map, profiles, formats, cache_complete) = {
             let guard = self.caches.lock().unwrap();
@@ -1278,6 +1338,8 @@ impl Engine {
         let profile = payload
             .quality_profile_id
             .and_then(|id| profiles.iter().find(|profile| profile.id == id));
+        let profile_unresolved =
+            cache_complete && payload.quality_profile_id.is_some() && profile.is_none();
         let input = DerivationInput {
             kind: payload.kind,
             media_id: payload.media_id,
@@ -1286,9 +1348,11 @@ impl Engine {
             title: payload.title.clone(),
             original_language: payload.original_language.clone(),
         };
-        // Incomplete cache: never fall back to config defaults (AG1).
-        // expected=None flows to Unknown(no_expected_language).
-        let derivation = if cache_complete {
+        // Incomplete cache (or unresolved profile id): never fall back to
+        // config defaults (AG1). expected=None + cache_incomplete flag
+        // flows to a revivable Unknown(no_expected_language).
+        let cache_incomplete = !cache_complete || profile_unresolved;
+        let derivation = if cache_complete && !profile_unresolved {
             derive_languages(
                 &input,
                 profile,
@@ -1306,7 +1370,13 @@ impl Engine {
         let expected_json = expected_to_json(derivation.expected.as_ref());
         let identity = self.file_identity(payload).await;
         let fingerprint = identity.file_fingerprint.clone().unwrap_or_default();
-        let seed = self.item_seed(payload, &identity, expected_json, derivation.check_mode);
+        let seed = self.item_seed(
+            payload,
+            &identity,
+            expected_json,
+            derivation.check_mode,
+            cache_incomplete,
+        );
 
         let item = match self.store.get_item(&payload.item_key).await? {
             Some(existing) => {
@@ -1377,11 +1447,22 @@ impl Engine {
         item_key: &str,
         now_ms: i64,
     ) -> Result<ProcessResult, EngineError> {
-        let existing = self
+        let mut existing = self
             .store
             .get_item(item_key)
             .await?
             .ok_or_else(|| EngineError::ItemNotFound(item_key.to_string()))?;
+        // Polling-independent entry refresh (see accept_download). A
+        // successful refresh may revive this very item; reload after it.
+        if !self.cache_complete(&existing.instance) {
+            self.refresh_instance_cache_at(&existing.instance.clone(), now_ms)
+                .await;
+            existing = self
+                .store
+                .get_item(item_key)
+                .await?
+                .ok_or_else(|| EngineError::ItemNotFound(item_key.to_string()))?;
+        }
         if is_terminal(existing.state) {
             return Ok(ProcessResult::default());
         }
@@ -1420,22 +1501,6 @@ impl Engine {
         now_ms: i64,
     ) -> Result<ProcessResult, EngineError> {
         let mut expected = expected_from_json(&item.expected_json)?;
-        // Cache-incomplete marker: re-derive now that the cache is complete
-        // (covers items stamped while incomplete but not yet terminal when
-        // the refresh happened); clear the marker on normal derivation.
-        if item.annotation.as_deref() == Some(CACHE_INCOMPLETE_ANNOTATION) {
-            if expected.codes.is_empty() && self.cache_complete(&item.instance) {
-                let derivation = self.rederive_from_stored(&item);
-                item.annotation = None;
-                if let Some(rederived) = derivation.expected {
-                    item.expected_json = expected_to_json(Some(&rederived));
-                    item.check_mode = derivation.check_mode;
-                    expected = rederived;
-                }
-            } else if !expected.codes.is_empty() {
-                item.annotation = None;
-            }
-        }
 
         // Manual-import guard: no downloadId => SkippedManual, log-only.
         if item
@@ -1466,6 +1531,37 @@ impl Engine {
                 "manual import skipped"
             );
             return Ok(ProcessResult::default());
+        }
+
+        // Cache-incomplete flag: re-derive with the real profile now that
+        // the cache is complete (covers items flagged while incomplete
+        // but not yet terminal when the refresh happened). A failed or
+        // unresolved profile fetch keeps the flag and the empty expected
+        // set, so the rank-9 exit below stays Unknown with zero mutations.
+        // A successful derivation always clears the flag.
+        if item.cache_incomplete {
+            if !expected.codes.is_empty() {
+                item.cache_incomplete = false;
+            } else if self.cache_complete(&item.instance) {
+                match self.rederive_for_item(&item).await {
+                    Ok(derivation) => {
+                        item.cache_incomplete = false;
+                        if let Some(rederived) = derivation.expected {
+                            item.expected_json = expected_to_json(Some(&rederived));
+                            item.check_mode = derivation.check_mode;
+                            expected = rederived;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            instance = %item.instance,
+                            item = %item.item_key,
+                            error = %error,
+                            "re-derivation incomplete; keeping cache_incomplete flag"
+                        );
+                    }
+                }
+            }
         }
 
         // Derivation rank 9: no expected language exits immediately.

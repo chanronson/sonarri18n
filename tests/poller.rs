@@ -346,6 +346,7 @@ struct SeedSpec {
     lease_owner: Option<String>,
     lease_expires_at: Option<i64>,
     annotation: Option<String>,
+    cache_incomplete: bool,
 }
 
 fn seed_spec(item_key: String, kind: InstanceKind) -> SeedSpec {
@@ -375,6 +376,7 @@ fn seed_spec(item_key: String, kind: InstanceKind) -> SeedSpec {
         lease_owner: None,
         lease_expires_at: None,
         annotation: None,
+        cache_incomplete: false,
     }
 }
 
@@ -405,6 +407,7 @@ async fn seed_item(store: &Store, spec: SeedSpec, now_ms: i64) -> sonarri18n::st
         state: spec.state,
         next_action_at: spec.next_action_at,
         annotation: spec.annotation.clone(),
+        cache_incomplete: spec.cache_incomplete,
     };
     let row = store.upsert_item(&seed, now_ms).await.unwrap();
     let mut row = row;
@@ -1366,7 +1369,7 @@ async fn poller_silent_degraded_recovery_refreshes_at_sweep_start_and_revives_un
     env.engine.accept_download(&payload, NOW).await.unwrap();
     let row = env.item(&key).await;
     assert_eq!(row.state, ItemState::DoneUnknown);
-    assert_eq!(row.annotation.as_deref(), Some("cache_incomplete"));
+    assert!(row.cache_incomplete);
 
     // Endpoint recovers below the notify threshold: health was never
     // notified (no events queued) and the snapshot is Healthy.
@@ -1445,4 +1448,42 @@ async fn poller_pagination_cap_failure_is_isolated_per_instance() {
         .unwrap()
         .unwrap();
     assert!(cursor.contains("\"id\":13"), "radarr cursor: {cursor}");
+}
+
+#[tokio::test]
+async fn poller_due_work_failure_retains_ingested_count_in_report() {
+    let env = Env::new(ENG_AUDIO, false, vec![sonarr_instance()]).await;
+    env.client.set_episode_file(sonarr_file(
+        42,
+        "/media/show.mkv",
+        100,
+        1_700_000_000,
+        &[(3, 1, 1)],
+    ));
+    env.client.set_history_page(history_page(
+        1,
+        1,
+        vec![sonarr_record(11, "2023-11-14T01:00:00Z", "dl-sonarr-1")],
+    ));
+    // Due item whose stored expected_json is corrupt: process_item fails
+    // in the due-work phase, after ingest already succeeded.
+    let bad_key = make_item_key("sonarr-main", InstanceKind::Sonarr, 99, &[1]);
+    let spec = seed_spec(bad_key.clone(), InstanceKind::Sonarr);
+    seed_item(&env.store, spec, NOW).await;
+    let mut bad = env.item(&bad_key).await;
+    bad.expected_json = "!!not-json".to_string();
+    env.store.save_item(&bad, NOW).await.unwrap();
+
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert_eq!(
+        report.ingested, 1,
+        "ingest count retained despite due-work failure"
+    );
+    assert_eq!(report.failed_instances, vec!["sonarr-main".to_string()]);
+    assert_eq!(report.errors.len(), 1);
+    assert!(
+        report.errors[0].contains("sonarr-main"),
+        "{}",
+        report.errors[0]
+    );
 }

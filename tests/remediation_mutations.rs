@@ -9,7 +9,8 @@ use serde_json::Value;
 use sonarri18n::arr::{
     ApiVersionInfo, ArrClient, ArrError, ArrErrorKind, ArrLanguage, CommandState, CommandStatus,
     CustomFormat, DeleteOutcome, Episode, EpisodeFile, HistoryPage, HistoryQuery, HistoryRecord,
-    Movie, MovieFile, QualityProfile, QueueItem, ReleasePush, SearchCommand, Series, SystemStatus,
+    LanguageRef, Movie, MovieFile, QualityProfile, QueueItem, ReleasePush, SearchCommand, Series,
+    SystemStatus,
 };
 use sonarri18n::config::{Config, EngineMode, HydraConfig, InstanceConfig, InstanceKind};
 use sonarri18n::engine::{DownloadPayload, Engine, ItemNotifyEvent};
@@ -101,6 +102,8 @@ struct Observer {
 
 struct StubState {
     languages_result: Option<Result<Vec<ArrLanguage>, ArrError>>,
+    profiles_result: Option<Result<Vec<QualityProfile>, ArrError>>,
+    movie_profile_id: Option<i64>,
     queue: Vec<QueueItem>,
     history_exact: Option<Result<HistoryPage, ArrError>>,
     history_pages: HashMap<u32, HistoryPage>,
@@ -123,6 +126,8 @@ impl Default for StubState {
     fn default() -> Self {
         StubState {
             languages_result: None,
+            profiles_result: None,
+            movie_profile_id: None,
             queue: Vec::new(),
             history_exact: None,
             history_pages: HashMap::new(),
@@ -186,6 +191,10 @@ impl StubArrClient {
         self.state.lock().unwrap().languages_result = result;
     }
 
+    fn set_profiles_result(&self, result: Option<Result<Vec<QualityProfile>, ArrError>>) {
+        self.state.lock().unwrap().profiles_result = result;
+    }
+
     fn reset_calls(&self) {
         let mut state = self.state.lock().unwrap();
         state.history_calls.clear();
@@ -245,7 +254,10 @@ impl ArrClient for StubArrClient {
     }
 
     async fn quality_profiles(&self) -> Result<Vec<QualityProfile>, ArrError> {
-        Ok(Vec::new())
+        match &self.state.lock().unwrap().profiles_result {
+            Some(result) => result.clone(),
+            None => Ok(Vec::new()),
+        }
     }
 
     async fn custom_formats(&self) -> Result<Vec<CustomFormat>, ArrError> {
@@ -257,7 +269,10 @@ impl ArrClient for StubArrClient {
     }
 
     async fn movie(&self, _id: i64) -> Result<Movie, ArrError> {
-        Ok(Movie::default())
+        Ok(Movie {
+            quality_profile_id: self.state.lock().unwrap().movie_profile_id,
+            ..Movie::default()
+        })
     }
 
     async fn episode(&self, _id: i64) -> Result<Episode, ArrError> {
@@ -1308,7 +1323,13 @@ async fn refresh_revives_cache_incomplete_unknown_and_rederives() {
     env.accept(&p, NOW).await;
     let row = env.item(&p.item_key).await;
     assert_eq!(row.state, ItemState::DoneUnknown);
-    assert_eq!(row.annotation.as_deref(), Some("cache_incomplete"));
+    assert!(row.cache_incomplete);
+    assert_eq!(row.annotation, None);
+    // Both markers at once: the lookup annotation must neither suppress
+    // nor be consumed by revival (flag and annotation are independent).
+    let mut row = env.item(&p.item_key).await;
+    row.annotation = Some("episodefile_lookup_failed".to_string());
+    env.store.save_item(&row, NOW).await.unwrap();
 
     env.stub.set_languages_result(Some(Ok(Vec::new())));
     assert!(
@@ -1318,7 +1339,12 @@ async fn refresh_revives_cache_incomplete_unknown_and_rederives() {
     );
     let row = env.item(&p.item_key).await;
     assert_eq!(row.state, ItemState::Pending);
-    assert_eq!(row.annotation, None);
+    assert!(!row.cache_incomplete);
+    assert_eq!(
+        row.annotation.as_deref(),
+        Some("episodefile_lookup_failed"),
+        "annotation preserved across revival"
+    );
     assert_eq!(row.expected_json, "[\"en\"]");
     assert_eq!(row.probe_retries, 0);
 
@@ -1346,10 +1372,7 @@ async fn boot_load_revives_cache_incomplete_unknown_from_previous_run() {
     .await;
     let p = sonarr_payload();
     env.accept(&p, NOW).await;
-    assert_eq!(
-        env.item(&p.item_key).await.annotation.as_deref(),
-        Some("cache_incomplete")
-    );
+    assert!(env.item(&p.item_key).await.cache_incomplete);
 
     // "Restart" over the same DB with the languages endpoint healthy:
     // Engine::new loads the cache and revives the terminal item at boot.
@@ -1376,6 +1399,127 @@ async fn boot_load_revives_cache_incomplete_unknown_from_previous_run() {
     assert!(engine2.cache_complete("sonarr-main"));
     let row = env.item(&p.item_key).await;
     assert_eq!(row.state, ItemState::Pending);
-    assert_eq!(row.annotation, None);
+    assert!(!row.cache_incomplete);
     assert_eq!(row.expected_json, "[\"en\"]");
+}
+
+fn ja_profile() -> QualityProfile {
+    QualityProfile {
+        id: 1,
+        name: "Japanese".to_string(),
+        language: Some(LanguageRef::Name("Japanese".to_string())),
+        format_items: Vec::new(),
+    }
+}
+
+fn languages_500(state: &mut StubState) {
+    state.languages_result = Some(Err(ArrError::new(
+        ArrErrorKind::Http5xx,
+        Some(500),
+        "HTTP 500",
+    )));
+    state.movie_profile_id = Some(1);
+}
+
+#[tokio::test]
+async fn revival_rederives_real_radarr_profile_language_not_english_default() {
+    let env = TestEnv::new(
+        EngineMode::Enforce,
+        InstanceKind::Radarr,
+        |_| {},
+        languages_500,
+    )
+    .await;
+    let mut p = radarr_payload();
+    p.quality_profile_id = Some(1);
+    env.accept(&p, NOW).await;
+    let row = env.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::DoneUnknown);
+    assert!(row.cache_incomplete);
+    assert_eq!(row.expected_json, "[]");
+    assert!(env.stub.delete_calls().is_empty());
+    assert!(env.stub.search_movies_calls().is_empty());
+
+    // Cache completes with the real ja profile; revival must re-derive
+    // ja from the fetched movie's profile, never the English default.
+    env.stub.set_languages_result(Some(Ok(Vec::new())));
+    env.stub.set_profiles_result(Some(Ok(vec![ja_profile()])));
+    assert!(
+        env.engine
+            .refresh_instance_cache_at("radarr-main", NOW)
+            .await
+    );
+    let row = env.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::Pending);
+    assert!(!row.cache_incomplete);
+    assert_eq!(row.expected_json, "[\"ja\"]");
+
+    env.process(&p.item_key, NOW).await;
+    let row = env.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::DonePass, "ja file passes ja profile");
+    assert_eq!(env.stub.delete_calls().len(), 0);
+    assert_eq!(env.stub.search_movies_calls().len(), 0);
+    assert!(env.stub.mark_failed_calls().is_empty());
+}
+
+#[tokio::test]
+async fn revival_with_unresolved_profile_stays_unknown_with_zero_mutations() {
+    let env = TestEnv::new(
+        EngineMode::Enforce,
+        InstanceKind::Radarr,
+        |_| {},
+        languages_500,
+    )
+    .await;
+    let mut p = radarr_payload();
+    p.quality_profile_id = Some(1);
+    env.accept(&p, NOW).await;
+    assert_eq!(env.item(&p.item_key).await.state, ItemState::DoneUnknown);
+
+    // Cache loads "complete" but profile 1 is absent: revival must not
+    // fall through to the English default.
+    env.stub.set_languages_result(Some(Ok(Vec::new())));
+    env.stub.set_profiles_result(Some(Ok(Vec::new())));
+    assert!(
+        env.engine
+            .refresh_instance_cache_at("radarr-main", NOW)
+            .await
+    );
+    let row = env.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::DoneUnknown);
+    assert!(row.cache_incomplete);
+    assert_eq!(row.expected_json, "[]");
+    env.process(&p.item_key, NOW).await;
+    assert_eq!(env.item(&p.item_key).await.state, ItemState::DoneUnknown);
+    assert_eq!(env.stub.delete_calls().len(), 0);
+    assert_eq!(env.stub.search_movies_calls().len(), 0);
+    assert!(env.stub.mark_failed_calls().is_empty());
+}
+
+#[tokio::test]
+async fn webhook_entry_refresh_derives_real_profile_without_polling() {
+    // Polling disabled (webhook-only deployment): accept_download itself
+    // must refresh an incomplete cache before deriving.
+    let env = TestEnv::new(
+        EngineMode::Enforce,
+        InstanceKind::Radarr,
+        |cfg| cfg.polling.enabled = false,
+        languages_500,
+    )
+    .await;
+    assert!(!env.engine.cache_complete("radarr-main"));
+    env.stub.set_languages_result(Some(Ok(Vec::new())));
+    env.stub.set_profiles_result(Some(Ok(vec![ja_profile()])));
+    let mut p = radarr_payload();
+    p.quality_profile_id = Some(1);
+    env.accept(&p, NOW).await;
+    let row = env.item(&p.item_key).await;
+    assert_eq!(
+        row.expected_json, "[\"ja\"]",
+        "real profile, no English fallback"
+    );
+    assert_eq!(row.state, ItemState::DonePass);
+    assert!(!row.cache_incomplete);
+    assert_eq!(env.stub.delete_calls().len(), 0);
+    assert_eq!(env.stub.search_movies_calls().len(), 0);
 }
