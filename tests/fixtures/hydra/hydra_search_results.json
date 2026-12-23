@@ -1,0 +1,56 @@
+{
+  "channel": {
+    "item": [
+      {
+        "title": "Show S01E01 1080p ENGLISH AAC",
+        "size": 1073741824,
+        "pubDate": "Wed, 01 Jan 2025 12:00:00 +0000",
+        "link": "https://hydra.example/get/alpha.nzb",
+        "guid": "guid-alpha",
+        "enclosure": {
+          "@attributes": {
+            "url": "https://hydra.example/get/alpha-enclosure.nzb",
+            "type": "application/x-nzb"
+          }
+        },
+        "newznab:attr": [
+          { "name": "language", "value": "en" },
+          { "name": "hydraIndexerScore", "value": "50" },
+          { "name": "hydraIndexerName", "value": "IndexerOne" }
+        ]
+      },
+      {
+        "title": "Show S01E01 720p",
+        "size": "734003200",
+        "pubDate": "2025-01-02T13:30:00+02:00",
+        "guid": "guid-beta",
+        "enclosure": {
+          "@attributes": {
+            "url": "/get/beta.nzb",
+            "type": "application/x-nzb"
+          }
+        },
+        "newznab:attr": {
+          "language": "English",
+          "hydraIndexerScore": "80",
+          "hydraIndexerName": "IndexerTwo"
+        }
+      },
+      {
+        "title": "Show S01E01 FRENCH 1080p",
+        "size": 2147483648,
+        "pubDate": "Thu, 02 Jan 2025 09:00:00 +0000",
+        "link": "https://hydra.example/get/gamma.nzb",
+        "guid": "guid-gamma",
+        "newznab:attr": [
+          {
+            "@attributes": { "name": "Language", "value": "fre" }
+          },
+          {
+            "@attributes": { "name": "HYDRAINDEXERSCORE", "value": 95 }
+          }
+        ]
+      }
+    ]
+  }
+}
