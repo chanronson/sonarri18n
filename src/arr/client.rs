@@ -89,6 +89,16 @@ impl HttpArrClient {
         ArrError::new(kind, None, self.sanitize(format!("{operation}: {error}")))
     }
 
+    fn status_message(&self, status: u16, body: &str) -> String {
+        let snippet: String = body.chars().take(200).collect();
+        let message = if snippet.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {snippet}")
+        };
+        self.sanitize(message)
+    }
+
     fn map_status_error(&self, status: u16, body: &str) -> ArrError {
         let kind = match status {
             401 | 403 => ArrErrorKind::Unauthorized,
@@ -96,13 +106,7 @@ impl HttpArrClient {
             500..=599 => ArrErrorKind::Http5xx,
             _ => ArrErrorKind::Rejected,
         };
-        let snippet: String = body.chars().take(200).collect();
-        let message = if snippet.is_empty() {
-            format!("HTTP {status}")
-        } else {
-            format!("HTTP {status}: {snippet}")
-        };
-        ArrError::new(kind, Some(status), self.sanitize(message))
+        ArrError::new(kind, Some(status), self.status_message(status, body))
     }
 
     fn bad_payload(&self, operation: &str, error: impl std::fmt::Display) -> ArrError {
@@ -188,6 +192,52 @@ impl HttpArrClient {
                 .map_err(|err| self.bad_payload(operation, err)),
             Value::Null => Ok(Vec::new()),
             _ => Err(self.bad_payload(operation, "expected array or object")),
+        }
+    }
+
+    async fn post_no_body(&self, path: &str, operation: &str) -> Result<(), ArrError> {
+        let url = format!("{}{}", self.v3_base, path);
+        let response = self
+            .http
+            .post(url)
+            .header("X-Api-Key", &self.api_key)
+            .send()
+            .await
+            .map_err(|err| self.map_reqwest_error(err, operation))?;
+        let status = response.status();
+        if status.is_success() {
+            let _ = response.bytes().await;
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(self.map_status_error(status.as_u16(), &body))
+    }
+
+    async fn post_json_mutation<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        operation: &str,
+        body: &Value,
+    ) -> Result<T, ArrError> {
+        let url = format!("{}{}", self.v3_base, path);
+        let response = self
+            .http
+            .post(url)
+            .header("X-Api-Key", &self.api_key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| self.map_reqwest_error(err, operation))?;
+        let status = response.status();
+        if status.is_success() {
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|err| self.map_reqwest_error(err, operation))?;
+            serde_json::from_slice(&bytes).map_err(|err| self.bad_payload(operation, err))
+        } else {
+            let body = response.text().await.unwrap_or_default();
+            Err(self.map_status_error(status.as_u16(), &body))
         }
     }
 }
@@ -311,29 +361,73 @@ impl ArrClient for HttpArrClient {
         serde_json::from_value(items).map_err(|err| self.bad_payload("GET /queue", err))
     }
 
-    // Tasks 12 and 15 add mutating calls.
-    async fn mark_failed(&self, _history_id: i64) -> Result<(), ArrError> {
-        Err(ArrError::unsupported("mark_failed"))
+    // Task 15 adds release_push; Task 12 implements the enforce mutations.
+    async fn mark_failed(&self, history_id: i64) -> Result<(), ArrError> {
+        self.post_no_body(
+            &format!("/history/failed/{history_id}"),
+            "POST /history/failed/{id}",
+        )
+        .await
     }
 
     async fn delete_file(
         &self,
-        _kind: InstanceKind,
-        _file_id: i64,
+        kind: InstanceKind,
+        file_id: i64,
     ) -> Result<DeleteOutcome, ArrError> {
-        Err(ArrError::unsupported("delete_file"))
+        let (path, operation) = match kind {
+            InstanceKind::Sonarr => (
+                format!("/episodefile/{file_id}"),
+                "DELETE /episodefile/{id}",
+            ),
+            InstanceKind::Radarr => (format!("/moviefile/{file_id}"), "DELETE /moviefile/{id}"),
+        };
+        let url = format!("{}{}", self.v3_base, path);
+        let response = self
+            .http
+            .delete(url)
+            .header("X-Api-Key", &self.api_key)
+            .send()
+            .await
+            .map_err(|err| self.map_reqwest_error(err, operation))?;
+        let status = response.status().as_u16();
+        if response.status().is_success() {
+            let _ = response.bytes().await;
+            return Ok(DeleteOutcome::Deleted);
+        }
+        let body = response.text().await.unwrap_or_default();
+        match status {
+            404 => Ok(DeleteOutcome::AlreadyGone),
+            401 | 403 => Err(self.map_status_error(status, &body)),
+            400..=499 => Ok(DeleteOutcome::Rejected {
+                status,
+                message: self.status_message(status, &body),
+            }),
+            _ => Err(self.map_status_error(status, &body)),
+        }
     }
 
-    async fn search_episodes(&self, _episode_ids: &[i64]) -> Result<SearchCommand, ArrError> {
-        Err(ArrError::unsupported("search_episodes"))
+    async fn search_episodes(&self, episode_ids: &[i64]) -> Result<SearchCommand, ArrError> {
+        let body = serde_json::json!({
+            "name": "EpisodeSearch",
+            "episodeIds": episode_ids,
+        });
+        self.post_json_mutation("/command", "POST /command", &body)
+            .await
     }
 
-    async fn search_movies(&self, _movie_ids: &[i64]) -> Result<SearchCommand, ArrError> {
-        Err(ArrError::unsupported("search_movies"))
+    async fn search_movies(&self, movie_ids: &[i64]) -> Result<SearchCommand, ArrError> {
+        let body = serde_json::json!({
+            "name": "MoviesSearch",
+            "movieIds": movie_ids,
+        });
+        self.post_json_mutation("/command", "POST /command", &body)
+            .await
     }
 
-    async fn command_status(&self, _command_id: i64) -> Result<CommandStatus, ArrError> {
-        Err(ArrError::unsupported("command_status"))
+    async fn command_status(&self, command_id: i64) -> Result<CommandStatus, ArrError> {
+        self.get_json(&format!("/command/{command_id}"), "GET /command/{id}")
+            .await
     }
 
     async fn release_push(&self, _push: &ReleasePush) -> Result<(), ArrError> {

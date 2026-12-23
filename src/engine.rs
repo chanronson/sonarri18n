@@ -3,7 +3,10 @@
 //! evaluation itself stays in `evidence::evaluate_verdict`, called with
 //! `config.language.chinese_family` at every verdict call site.
 
-use crate::arr::{ArrClient, CustomFormat, LanguageRef, QualityProfile, QueueItem};
+use crate::arr::{
+    ArrClient, ArrError, ArrErrorKind, CustomFormat, DeleteOutcome, HistoryQuery, HistoryRecord,
+    LanguageRef, QualityProfile, QueueItem, SearchCommand,
+};
 use crate::config::{
     map_media_path, Config, DerivationStrategy, EngineMode, InstanceConfig, InstanceKind,
     InstanceOverrides, OverridesConfig,
@@ -18,10 +21,12 @@ use crate::lang::{
 use crate::probe::{title_language_tokens, ProbeCache, ProbeService};
 use crate::store::{
     arr_fingerprint, local_fingerprint, ActionOutcome, FileCheckRow, FileIdentity, ItemRow,
-    ItemSeed, ItemState, NewAction, NotifyDedup, Store, StoreError,
+    ItemSeed, ItemState, NewAction, NotifyDedup, RecheckNextStep, RemediationStep, Store,
+    StoreError,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -555,6 +560,58 @@ fn clear_resume(item: &mut ItemRow) {
     item.round_started_at = None;
 }
 
+const QUEUE_GUARD_MAX_STOPS: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepResult {
+    Continue,
+    EndRound,
+}
+
+fn is_rejected_arr_error(error: &ArrError) -> bool {
+    matches!(error.kind, ArrErrorKind::Rejected | ArrErrorKind::NotFound)
+}
+
+fn history_record_ms(date: &str) -> Option<i64> {
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(date) {
+        return Some(parsed.timestamp_millis());
+    }
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc2822(date) {
+        return Some(parsed.timestamp_millis());
+    }
+    None
+}
+
+fn compare_history(a: &HistoryRecord, b: &HistoryRecord) -> std::cmp::Ordering {
+    (history_record_ms(&a.date), a.date.as_str(), a.id).cmp(&(
+        history_record_ms(&b.date),
+        b.date.as_str(),
+        b.id,
+    ))
+}
+
+fn latest_download_record(records: Vec<HistoryRecord>, download_id: &str) -> Option<HistoryRecord> {
+    records
+        .into_iter()
+        .filter(|record| record.event_type.eq_ignore_ascii_case("download"))
+        .filter(|record| record.download_id.as_deref() == Some(download_id))
+        .max_by(compare_history)
+}
+
+fn history_grab_after(records: Vec<HistoryRecord>, started_ms: i64) -> Option<String> {
+    records
+        .into_iter()
+        .find(|record| {
+            record.event_type.eq_ignore_ascii_case("grab")
+                && history_record_ms(&record.date).is_some_and(|ms| ms >= started_ms)
+        })
+        .map(|record| {
+            record
+                .download_id
+                .unwrap_or_else(|| "history_grab".to_string())
+        })
+}
+
 #[cfg(unix)]
 fn stat_fields(meta: &std::fs::Metadata) -> (i64, u64, i64) {
     use std::os::unix::fs::MetadataExt;
@@ -1038,6 +1095,14 @@ impl Engine {
             });
         }
 
+        if self.config.engine.mode == EngineMode::Enforce {
+            if let Some(step) = item.current_step {
+                if step != RemediationStep::FinalRecheck {
+                    return self.resume_enforce_item(item, now_ms).await;
+                }
+            }
+        }
+
         let path = item.path.clone().unwrap_or_default();
         let language_map = self.language_maps.get(&item.instance);
         let cache: Arc<dyn ProbeCache> = self.store.clone();
@@ -1090,25 +1155,30 @@ impl Engine {
                     clear_resume(&mut item);
                     self.log_non_pass(&item, "would_remediate");
                     self.record_dry_run_intents(&item, now_ms).await?;
-                    let trigger = self
-                        .save_and_notify(
-                            &mut item,
-                            ItemNotifyEvent::WouldRemediate,
-                            "WouldRemediate",
-                            &reason_str,
-                            now_ms,
-                        )
+                    let dedup = NotifyDedup {
+                        item_key: item.item_key.clone(),
+                        state: "WouldRemediate".to_string(),
+                        reason: reason_str.clone(),
+                    };
+                    let inserted = self
+                        .store
+                        .save_item_and_notify(&mut item, Some(&dedup), now_ms)
                         .await?;
-                    Ok(ProcessResult {
-                        notifications: trigger.into_iter().collect(),
-                    })
+                    let notifications = if inserted {
+                        vec![NotifyTrigger {
+                            event: ItemNotifyEvent::WouldRemediate,
+                            item_key: item.item_key.clone(),
+                            state: "WouldRemediate".to_string(),
+                            reason: reason_str,
+                            actions: Vec::new(),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(ProcessResult { notifications })
                 } else {
-                    item.state = ItemState::WaitingAction;
-                    item.next_action_at = None;
-                    clear_lease(&mut item);
-                    clear_resume(&mut item);
                     self.log_non_pass(&item, "fail");
-                    let trigger = self
+                    let mut notifications: Vec<NotifyTrigger> = self
                         .save_and_notify(
                             &mut item,
                             ItemNotifyEvent::Fail,
@@ -1116,10 +1186,12 @@ impl Engine {
                             &reason_str,
                             now_ms,
                         )
-                        .await?;
-                    Ok(ProcessResult {
-                        notifications: trigger.into_iter().collect(),
-                    })
+                        .await?
+                        .into_iter()
+                        .collect();
+                    let round = self.enforce_round(item, &expected, now_ms).await?;
+                    notifications.extend(round.notifications);
+                    Ok(ProcessResult { notifications })
                 }
             }
             Verdict::Unknown => {
@@ -1303,6 +1375,859 @@ impl Engine {
             );
         }
         Ok(())
+    }
+
+    fn arr_client(&self, instance: &str) -> Result<Arc<dyn ArrClient>, EngineError> {
+        self.arr_clients
+            .get(instance)
+            .cloned()
+            .ok_or_else(|| EngineError::MissingArrClient(instance.to_string()))
+    }
+
+    fn hydra_active(&self) -> bool {
+        self.config.hydra.is_some() && self.config.remediation.hydra_fallback
+    }
+
+    fn next_after_mark_failed(&self) -> Option<RecheckNextStep> {
+        if self.config.remediation.arr_search {
+            Some(RecheckNextStep::ArrSearch)
+        } else if self.hydra_active() {
+            Some(RecheckNextStep::HydraPush)
+        } else {
+            None
+        }
+    }
+
+    fn next_after_arr_search(&self) -> Option<RecheckNextStep> {
+        if self.hydra_active() {
+            Some(RecheckNextStep::HydraPush)
+        } else {
+            None
+        }
+    }
+
+    async fn insert_enforce_action(
+        &self,
+        item: &ItemRow,
+        step: &str,
+        outcome: ActionOutcome,
+        detail: serde_json::Value,
+        now_ms: i64,
+    ) -> Result<(), EngineError> {
+        self.store
+            .insert_action(&NewAction {
+                item_pk: item.pk,
+                attempt_no: item.remediation_attempts,
+                step: step.to_string(),
+                outcome,
+                detail_json: detail.to_string(),
+                at: now_ms,
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn enforce_round(
+        &self,
+        mut item: ItemRow,
+        expected: &ExpectedLanguages,
+        now_ms: i64,
+    ) -> Result<ProcessResult, EngineError> {
+        let mut notifications = Vec::new();
+        let client = self.arr_client(&item.instance)?;
+        let queue = match client.queue().await {
+            Ok(queue) => queue,
+            Err(error) => {
+                tracing::warn!(
+                    instance = %item.instance,
+                    item = %item.item_key,
+                    error = %error,
+                    "queue guard read failed; continuing without guard stop"
+                );
+                Vec::new()
+            }
+        };
+        let family = self.config.language.chinese_family;
+        let language_map = self.language_maps.get(&item.instance);
+        if queue_guard_hit(
+            &queue,
+            item.download_id.as_deref(),
+            expected,
+            family,
+            language_map,
+        ) {
+            item.guard_stops = item.guard_stops.saturating_add(1);
+            let detail = serde_json::json!({
+                "marker": "queue_guard_stop",
+                "download_id": item.download_id.clone(),
+                "guard_stops": item.guard_stops,
+            });
+            self.insert_enforce_action(
+                &item,
+                "queue_guard_stop",
+                ActionOutcome::NoOp,
+                detail,
+                now_ms,
+            )
+            .await?;
+            if item.guard_stops >= QUEUE_GUARD_MAX_STOPS {
+                notifications.extend(
+                    self.finish_exhausted(&mut item, "queue_guard_persistent", now_ms)
+                        .await?,
+                );
+            } else {
+                item.state = ItemState::WaitingAction;
+                item.next_action_at = Some(now_ms.saturating_add(
+                    (self.config.engine.attempt_cooldown_secs as i64).saturating_mul(1000),
+                ));
+                clear_lease(&mut item);
+                self.store.save_item(&item, now_ms).await?;
+            }
+            return Ok(ProcessResult { notifications });
+        }
+
+        if item.remediation_attempts >= self.config.engine.max_attempts {
+            notifications.extend(
+                self.finish_exhausted(&mut item, "attempts_exhausted", now_ms)
+                    .await?,
+            );
+            return Ok(ProcessResult { notifications });
+        }
+        item.remediation_attempts = item.remediation_attempts.saturating_add(1);
+        item.round_started_at = Some(now_ms);
+        item.current_step = None;
+        item.recheck_next_step = None;
+        item.arr_command_id = None;
+        item.arr_search_issued_at = None;
+        self.store.save_item(&item, now_ms).await?;
+        self.run_enforce_ladder(&mut item, now_ms, &mut notifications)
+            .await?;
+        Ok(ProcessResult { notifications })
+    }
+
+    async fn resume_enforce_item(
+        &self,
+        mut item: ItemRow,
+        now_ms: i64,
+    ) -> Result<ProcessResult, EngineError> {
+        let mut notifications = Vec::new();
+        match item.current_step {
+            Some(RemediationStep::MarkFailed) => {
+                self.run_mark_failed_path(&mut item, now_ms, &mut notifications)
+                    .await?;
+            }
+            Some(RemediationStep::DeleteFile) => {
+                let result = self.delete_file_step(&mut item, now_ms).await?;
+                if result == StepResult::EndRound {
+                    notifications.extend(self.end_round(&mut item, now_ms).await?);
+                } else if self.config.remediation.mark_failed {
+                    let delay = (self.config.engine.post_failure_search_delay_secs as i64)
+                        .saturating_mul(1000);
+                    let next = self.next_after_mark_failed();
+                    item.arr_command_id = None;
+                    item.arr_search_issued_at = None;
+                    self.write_final_recheck_wait(
+                        &mut item,
+                        next,
+                        now_ms.saturating_add(delay),
+                        now_ms,
+                    )
+                    .await?;
+                } else if self.config.remediation.arr_search {
+                    notifications.extend(self.arr_search_step(&mut item, now_ms).await?);
+                } else {
+                    notifications.extend(self.end_round(&mut item, now_ms).await?);
+                }
+            }
+            Some(RemediationStep::ArrSearch) => {
+                notifications.extend(self.arr_search_step(&mut item, now_ms).await?);
+            }
+            Some(RemediationStep::HydraPush) | Some(RemediationStep::FinalRecheck) | None => {
+                // Hydra push arrives in Task 15; final_recheck wake transitions
+                // arrive in Task 13.
+                notifications.extend(self.end_round(&mut item, now_ms).await?);
+            }
+        }
+        Ok(ProcessResult { notifications })
+    }
+
+    async fn run_enforce_ladder(
+        &self,
+        item: &mut ItemRow,
+        now_ms: i64,
+        notifications: &mut Vec<NotifyTrigger>,
+    ) -> Result<(), EngineError> {
+        if self.config.remediation.mark_failed {
+            return self.run_mark_failed_path(item, now_ms, notifications).await;
+        }
+        if self.config.remediation.delete_wrong_file {
+            let result = self.delete_file_step(item, now_ms).await?;
+            if result == StepResult::EndRound {
+                notifications.extend(self.end_round(item, now_ms).await?);
+                return Ok(());
+            }
+        }
+        if self.config.remediation.arr_search {
+            notifications.extend(self.arr_search_step(item, now_ms).await?);
+            return Ok(());
+        }
+        if self.hydra_active() {
+            notifications.extend(self.end_round(item, now_ms).await?);
+            return Ok(());
+        }
+        if !self.config.remediation.mark_failed
+            && !self.config.remediation.delete_wrong_file
+            && !self.config.remediation.arr_search
+        {
+            let detail = serde_json::json!({"marker": "no_mutating_steps"});
+            self.insert_enforce_action(
+                item,
+                "no_mutating_steps",
+                ActionOutcome::NoOp,
+                detail,
+                now_ms,
+            )
+            .await?;
+            notifications.extend(
+                self.finish_exhausted(item, "no_mutating_steps", now_ms)
+                    .await?,
+            );
+            return Ok(());
+        }
+        notifications.extend(self.end_round(item, now_ms).await?);
+        Ok(())
+    }
+
+    async fn run_mark_failed_path(
+        &self,
+        item: &mut ItemRow,
+        now_ms: i64,
+        notifications: &mut Vec<NotifyTrigger>,
+    ) -> Result<(), EngineError> {
+        let result = self.mark_failed_step(item, now_ms).await?;
+        if result == StepResult::EndRound {
+            notifications.extend(self.end_round(item, now_ms).await?);
+            return Ok(());
+        }
+        if self.config.remediation.delete_wrong_file {
+            let delete = self.delete_file_step(item, now_ms).await?;
+            if delete == StepResult::EndRound {
+                notifications.extend(self.end_round(item, now_ms).await?);
+                return Ok(());
+            }
+        }
+        let delay = (self.config.engine.post_failure_search_delay_secs as i64).saturating_mul(1000);
+        let next = self.next_after_mark_failed();
+        item.arr_command_id = None;
+        item.arr_search_issued_at = None;
+        self.write_final_recheck_wait(item, next, now_ms.saturating_add(delay), now_ms)
+            .await?;
+        Ok(())
+    }
+
+    async fn mark_failed_step(
+        &self,
+        item: &mut ItemRow,
+        now_ms: i64,
+    ) -> Result<StepResult, EngineError> {
+        let attempt_no = item.remediation_attempts;
+        if self
+            .store
+            .has_success_action(item.pk, attempt_no, "mark_failed")
+            .await?
+        {
+            return Ok(StepResult::Continue);
+        }
+        let client = self.arr_client(&item.instance)?;
+        item.current_step = Some(RemediationStep::MarkFailed);
+        self.store.save_item(item, now_ms).await?;
+        let lookup = self
+            .lookup_latest_download_history(item, client.as_ref())
+            .await;
+        match lookup {
+            Ok(Some(record)) => {
+                let history_id = record.id;
+                item.history_id = Some(history_id);
+                self.store.save_item(item, now_ms).await?;
+                match client.mark_failed(history_id).await {
+                    Ok(()) => {
+                        let detail = serde_json::json!({
+                            "history_id": history_id,
+                            "download_id": item.download_id.clone(),
+                            "result": "marked_failed",
+                        });
+                        self.insert_enforce_action(
+                            item,
+                            "mark_failed",
+                            ActionOutcome::Success,
+                            detail,
+                            now_ms,
+                        )
+                        .await?;
+                        Ok(StepResult::Continue)
+                    }
+                    Err(error) if is_rejected_arr_error(&error) => {
+                        let detail = serde_json::json!({
+                            "history_id": history_id,
+                            "download_id": item.download_id.clone(),
+                            "status": error.status,
+                            "message": error.message,
+                        });
+                        self.insert_enforce_action(
+                            item,
+                            "mark_failed",
+                            ActionOutcome::Rejected,
+                            detail,
+                            now_ms,
+                        )
+                        .await?;
+                        Ok(StepResult::Continue)
+                    }
+                    Err(error) => {
+                        let detail = serde_json::json!({
+                            "history_id": history_id,
+                            "download_id": item.download_id.clone(),
+                            "status": error.status,
+                            "message": error.message,
+                        });
+                        self.insert_enforce_action(
+                            item,
+                            "mark_failed",
+                            ActionOutcome::Error,
+                            detail,
+                            now_ms,
+                        )
+                        .await?;
+                        Ok(StepResult::EndRound)
+                    }
+                }
+            }
+            Ok(None) => {
+                let detail = serde_json::json!({
+                    "history_id": serde_json::Value::Null,
+                    "download_id": item.download_id.clone(),
+                    "result": "no_history_record",
+                });
+                self.insert_enforce_action(
+                    item,
+                    "mark_failed",
+                    ActionOutcome::NoOp,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                Ok(StepResult::Continue)
+            }
+            Err(error) if is_rejected_arr_error(&error) => {
+                let detail = serde_json::json!({
+                    "download_id": item.download_id.clone(),
+                    "status": error.status,
+                    "message": error.message,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "mark_failed",
+                    ActionOutcome::Rejected,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                Ok(StepResult::Continue)
+            }
+            Err(error) => {
+                let detail = serde_json::json!({
+                    "download_id": item.download_id.clone(),
+                    "status": error.status,
+                    "message": error.message,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "mark_failed",
+                    ActionOutcome::Error,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                Ok(StepResult::EndRound)
+            }
+        }
+    }
+
+    async fn lookup_latest_download_history(
+        &self,
+        item: &ItemRow,
+        client: &dyn ArrClient,
+    ) -> Result<Option<HistoryRecord>, ArrError> {
+        let Some(download_id) = item.download_id.clone() else {
+            return Ok(None);
+        };
+        let exact_query = HistoryQuery {
+            since: None,
+            page: 1,
+            page_size: 100,
+            download_id: Some(download_id.clone()),
+        };
+        match client.history(&exact_query).await {
+            Ok(page) => {
+                if let Some(record) = latest_download_record(page.records, &download_id) {
+                    return Ok(Some(record));
+                }
+            }
+            Err(error) if is_rejected_arr_error(&error) => {}
+            Err(error) => return Err(error),
+        }
+        for page_no in 1..=5u32 {
+            let query = HistoryQuery {
+                since: None,
+                page: page_no,
+                page_size: 100,
+                download_id: None,
+            };
+            let page = match client.history(&query).await {
+                Ok(page) => page,
+                Err(error) if is_rejected_arr_error(&error) => break,
+                Err(error) => return Err(error),
+            };
+            if page.records.is_empty() {
+                break;
+            }
+            if let Some(record) = latest_download_record(page.records, &download_id) {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn delete_file_step(
+        &self,
+        item: &mut ItemRow,
+        now_ms: i64,
+    ) -> Result<StepResult, EngineError> {
+        let attempt_no = item.remediation_attempts;
+        if self
+            .store
+            .has_success_action(item.pk, attempt_no, "delete_file")
+            .await?
+        {
+            return Ok(StepResult::Continue);
+        }
+        let client = self.arr_client(&item.instance)?;
+        item.current_step = Some(RemediationStep::DeleteFile);
+        self.store.save_item(item, now_ms).await?;
+        let Some(file_id) = item.file_id else {
+            let detail = serde_json::json!({
+                "kind": kind_text(item.kind),
+                "file_id": serde_json::Value::Null,
+                "result": "no_file_id",
+            });
+            self.insert_enforce_action(item, "delete_file", ActionOutcome::NoOp, detail, now_ms)
+                .await?;
+            return Ok(StepResult::Continue);
+        };
+        match client.delete_file(item.kind, file_id).await {
+            Ok(DeleteOutcome::Deleted) => {
+                let detail = serde_json::json!({
+                    "kind": kind_text(item.kind),
+                    "file_id": file_id,
+                    "result": "deleted",
+                });
+                self.insert_enforce_action(
+                    item,
+                    "delete_file",
+                    ActionOutcome::Success,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                Ok(StepResult::Continue)
+            }
+            Ok(DeleteOutcome::AlreadyGone) => {
+                let detail = serde_json::json!({
+                    "kind": kind_text(item.kind),
+                    "file_id": file_id,
+                    "result": "already_gone",
+                });
+                self.insert_enforce_action(
+                    item,
+                    "delete_file",
+                    ActionOutcome::Success,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                Ok(StepResult::Continue)
+            }
+            Ok(DeleteOutcome::Rejected { status, message }) => {
+                let detail = serde_json::json!({
+                    "kind": kind_text(item.kind),
+                    "file_id": file_id,
+                    "status": status,
+                    "message": message,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "delete_file",
+                    ActionOutcome::Rejected,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                Ok(StepResult::Continue)
+            }
+            Err(error) if error.kind == ArrErrorKind::NotFound => {
+                let detail = serde_json::json!({
+                    "kind": kind_text(item.kind),
+                    "file_id": file_id,
+                    "result": "already_gone",
+                });
+                self.insert_enforce_action(
+                    item,
+                    "delete_file",
+                    ActionOutcome::Success,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                Ok(StepResult::Continue)
+            }
+            Err(error) => {
+                let detail = serde_json::json!({
+                    "kind": kind_text(item.kind),
+                    "file_id": file_id,
+                    "status": error.status,
+                    "message": error.message,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "delete_file",
+                    ActionOutcome::Error,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                Ok(StepResult::EndRound)
+            }
+        }
+    }
+
+    async fn arr_search_step(
+        &self,
+        item: &mut ItemRow,
+        now_ms: i64,
+    ) -> Result<Vec<NotifyTrigger>, EngineError> {
+        let client = self.arr_client(&item.instance)?;
+        let attempt_no = item.remediation_attempts;
+        if let Some(command_id) = item.arr_command_id {
+            if item.current_step != Some(RemediationStep::ArrSearch) {
+                item.current_step = Some(RemediationStep::ArrSearch);
+                self.store.save_item(item, now_ms).await?;
+            }
+            if !self
+                .store
+                .has_success_action(item.pk, attempt_no, "arr_search")
+                .await?
+            {
+                let detail = serde_json::json!({
+                    "command_id": command_id,
+                    "resumed": true,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "arr_search",
+                    ActionOutcome::Success,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+            }
+            return self
+                .poll_command_and_wait(item, client.as_ref(), command_id, now_ms)
+                .await;
+        }
+        if self
+            .store
+            .has_success_action(item.pk, attempt_no, "arr_search")
+            .await?
+        {
+            let delay = (self.config.engine.search_grab_delay_secs as i64).saturating_mul(1000);
+            let next_action_at = match item.arr_search_issued_at {
+                Some(issued) => now_ms.max(issued.saturating_add(delay)),
+                None => now_ms.saturating_add(delay),
+            };
+            item.arr_command_id = None;
+            item.arr_search_issued_at = None;
+            let next = self.next_after_arr_search();
+            self.write_final_recheck_wait(item, next, next_action_at, now_ms)
+                .await?;
+            return Ok(Vec::new());
+        }
+        if item.current_step == Some(RemediationStep::ArrSearch) {
+            if let Some(marker) = self.detect_grab_after(item, client.as_ref()).await {
+                let detail = serde_json::json!({
+                    "grab_detected": true,
+                    "marker": marker,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "arr_search",
+                    ActionOutcome::Success,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                let delay = (self.config.engine.search_grab_delay_secs as i64).saturating_mul(1000);
+                let started = item.round_started_at.unwrap_or(now_ms);
+                let next_action_at = now_ms.max(started.saturating_add(delay));
+                item.arr_command_id = None;
+                item.arr_search_issued_at = None;
+                let next = self.next_after_arr_search();
+                self.write_final_recheck_wait(item, next, next_action_at, now_ms)
+                    .await?;
+                return Ok(Vec::new());
+            }
+        }
+
+        item.current_step = Some(RemediationStep::ArrSearch);
+        item.recheck_next_step = None;
+        self.store.save_item(item, now_ms).await?;
+        let (search_result, request_detail) = match item.kind {
+            InstanceKind::Sonarr => {
+                let ids: Vec<i64> =
+                    serde_json::from_str(&item.episode_ids_json).unwrap_or_default();
+                let result: Result<SearchCommand, ArrError> = client.search_episodes(&ids).await;
+                (
+                    result,
+                    serde_json::json!({
+                        "kind": "sonarr",
+                        "episode_ids": ids,
+                    }),
+                )
+            }
+            InstanceKind::Radarr => {
+                let result: Result<SearchCommand, ArrError> =
+                    client.search_movies(&[item.media_id]).await;
+                (
+                    result,
+                    serde_json::json!({
+                        "kind": "radarr",
+                        "movie_ids": [item.media_id],
+                    }),
+                )
+            }
+        };
+        match search_result {
+            Ok(command) => {
+                let command_id = command.id;
+                item.arr_command_id = Some(command_id);
+                item.arr_search_issued_at = Some(now_ms);
+                self.store.save_item(item, now_ms).await?;
+                let mut detail = request_detail;
+                if let Some(map) = detail.as_object_mut() {
+                    map.insert(
+                        "command_id".to_string(),
+                        serde_json::Value::from(command_id),
+                    );
+                }
+                self.insert_enforce_action(
+                    item,
+                    "arr_search",
+                    ActionOutcome::Success,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                self.poll_command_and_wait(item, client.as_ref(), command_id, now_ms)
+                    .await
+            }
+            Err(error) if is_rejected_arr_error(&error) => {
+                let detail = serde_json::json!({
+                    "kind": kind_text(item.kind),
+                    "status": error.status,
+                    "message": error.message,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "arr_search",
+                    ActionOutcome::Rejected,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                item.arr_command_id = None;
+                item.arr_search_issued_at = None;
+                self.end_round(item, now_ms).await
+            }
+            Err(error) => {
+                let detail = serde_json::json!({
+                    "kind": kind_text(item.kind),
+                    "status": error.status,
+                    "message": error.message,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "arr_search",
+                    ActionOutcome::Error,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                item.arr_command_id = None;
+                item.arr_search_issued_at = None;
+                self.end_round(item, now_ms).await
+            }
+        }
+    }
+
+    async fn poll_command_and_wait(
+        &self,
+        item: &mut ItemRow,
+        client: &dyn ArrClient,
+        command_id: i64,
+        now_ms: i64,
+    ) -> Result<Vec<NotifyTrigger>, EngineError> {
+        let max_attempts = self.config.engine.command_poll_max_attempts.max(1);
+        let interval = Duration::from_secs(self.config.engine.command_poll_interval_secs);
+        for attempt in 0..max_attempts {
+            match client.command_status(command_id).await {
+                Ok(status) => {
+                    if status.status.is_terminal() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind == ArrErrorKind::NotFound => {
+                    break;
+                }
+                Err(error) => {
+                    let detail = serde_json::json!({
+                        "command_id": command_id,
+                        "poll_error": true,
+                        "status": error.status,
+                        "message": error.message,
+                    });
+                    self.insert_enforce_action(
+                        item,
+                        "arr_search",
+                        ActionOutcome::Error,
+                        detail,
+                        now_ms,
+                    )
+                    .await?;
+                    item.arr_command_id = None;
+                    item.arr_search_issued_at = None;
+                    return self.end_round(item, now_ms).await;
+                }
+            }
+            if attempt + 1 < max_attempts {
+                if interval.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(interval).await;
+                }
+            }
+        }
+        let delay = (self.config.engine.search_grab_delay_secs as i64).saturating_mul(1000);
+        let issued_at = item.arr_search_issued_at.unwrap_or(now_ms);
+        let next_action_at = now_ms.max(issued_at.saturating_add(delay));
+        item.arr_command_id = None;
+        item.arr_search_issued_at = None;
+        let next = self.next_after_arr_search();
+        self.write_final_recheck_wait(item, next, next_action_at, now_ms)
+            .await?;
+        Ok(Vec::new())
+    }
+
+    async fn detect_grab_after(&self, item: &ItemRow, client: &dyn ArrClient) -> Option<String> {
+        if let Ok(queue) = client.queue().await {
+            for entry in queue {
+                if let Some(download_id) = entry.download_id {
+                    if Some(download_id.as_str()) != item.download_id.as_deref() {
+                        return Some(format!("queue:{download_id}"));
+                    }
+                }
+            }
+        }
+        let started = item.round_started_at.unwrap_or(0);
+        for page_no in 1..=3u32 {
+            let query = HistoryQuery {
+                since: None,
+                page: page_no,
+                page_size: 100,
+                download_id: None,
+            };
+            let page = match client.history(&query).await {
+                Ok(page) => page,
+                Err(_) => break,
+            };
+            if page.records.is_empty() {
+                break;
+            }
+            if let Some(download_id) = history_grab_after(page.records.clone(), started) {
+                return Some(download_id);
+            }
+            if page.records.len() < query.page_size as usize {
+                break;
+            }
+        }
+        None
+    }
+
+    async fn write_final_recheck_wait(
+        &self,
+        item: &mut ItemRow,
+        next: Option<RecheckNextStep>,
+        next_action_at: i64,
+        now_ms: i64,
+    ) -> Result<(), EngineError> {
+        item.current_step = Some(RemediationStep::FinalRecheck);
+        item.recheck_next_step = next;
+        item.state = ItemState::WaitingAction;
+        item.next_action_at = Some(next_action_at);
+        clear_lease(item);
+        self.store.save_item(item, now_ms).await?;
+        Ok(())
+    }
+
+    async fn end_round(
+        &self,
+        item: &mut ItemRow,
+        now_ms: i64,
+    ) -> Result<Vec<NotifyTrigger>, EngineError> {
+        clear_resume(item);
+        if item.remediation_attempts >= self.config.engine.max_attempts {
+            return self
+                .finish_exhausted(item, "attempts_exhausted", now_ms)
+                .await;
+        }
+        item.state = ItemState::WaitingAction;
+        item.next_action_at = Some(now_ms.saturating_add(
+            (self.config.engine.attempt_cooldown_secs as i64).saturating_mul(1000),
+        ));
+        clear_lease(item);
+        self.store.save_item(item, now_ms).await?;
+        Ok(Vec::new())
+    }
+
+    async fn finish_exhausted(
+        &self,
+        item: &mut ItemRow,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Vec<NotifyTrigger>, EngineError> {
+        item.state = ItemState::DoneExhausted;
+        item.next_action_at = None;
+        clear_lease(item);
+        clear_resume(item);
+        self.log_non_pass(item, "remediation_exhausted");
+        let trigger = self
+            .save_and_notify(
+                item,
+                ItemNotifyEvent::RemediationExhausted,
+                "DoneExhausted",
+                reason,
+                now_ms,
+            )
+            .await?;
+        Ok(trigger.into_iter().collect())
     }
 
     async fn enforce_action_names(&self, item_pk: i64) -> Result<Vec<String>, EngineError> {

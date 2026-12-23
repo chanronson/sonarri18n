@@ -3,7 +3,7 @@ mod common;
 use common::{arr_fixture, assert_v3_request, fixture_response, v3_stub};
 use sonarri18n::arr::{
     ArrClient, ArrErrorKind, CustomFormat, HttpArrClient, LanguageRef, Movie, QualityProfile,
-    Series,
+    ReleasePush, Series,
 };
 use sonarri18n::config::{InstanceConfig, InstanceKind};
 use std::time::Duration;
@@ -140,35 +140,22 @@ async fn sends_v3_requests_with_api_key_and_maps_statuses() {
     assert_eq!(version.current, "");
     assert!(version.deprecated.is_empty());
 
-    // Mutating methods stay Unsupported until Tasks 12 and 15 and make
-    // no HTTP calls. File/history/queue reads are implemented in Task 7.
+    // release_push stays Unsupported until Task 15 and makes no HTTP call;
+    // the Task 12 mutations are covered by remediation_mutations.
     let server = MockServer::start().await;
     let client = client_for(&server, "");
-    for result in [
-        client.mark_failed(1).await.map(|_| ()).map_err(|e| e.kind),
-        client
-            .delete_file(InstanceKind::Sonarr, 1)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.kind),
-        client
-            .search_episodes(&[1])
-            .await
-            .map(|_| ())
-            .map_err(|e| e.kind),
-        client
-            .search_movies(&[1])
-            .await
-            .map(|_| ())
-            .map_err(|e| e.kind),
-        client
-            .command_status(1)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.kind),
-    ] {
-        assert_eq!(result.unwrap_err(), ArrErrorKind::Unsupported);
-    }
+    let result = client
+        .release_push(&ReleasePush::new(
+            "title",
+            "http://x",
+            "2026-12-22T00:00:00Z",
+            1,
+            "idx",
+        ))
+        .await
+        .map(|_| ())
+        .map_err(|e| e.kind);
+    assert_eq!(result.unwrap_err(), ArrErrorKind::Unsupported);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
