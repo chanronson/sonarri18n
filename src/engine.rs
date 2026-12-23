@@ -3,13 +3,25 @@
 //! evaluation itself stays in `evidence::evaluate_verdict`, called with
 //! `config.language.chinese_family` at every verdict call site.
 
-use crate::arr::{CustomFormat, LanguageRef, QualityProfile};
+use crate::arr::{ArrClient, CustomFormat, LanguageRef, QualityProfile, QueueItem};
 use crate::config::{
-    Config, DerivationStrategy, InstanceConfig, InstanceKind, InstanceOverrides, OverridesConfig,
+    map_media_path, Config, DerivationStrategy, EngineMode, InstanceConfig, InstanceKind,
+    InstanceOverrides, OverridesConfig,
 };
-use crate::evidence::{CheckMode, ExpectedLanguages};
-use crate::lang::{normalise_language, ChineseFamily, LangCode, LanguageMap};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::evidence::{
+    CheckMode, EvidenceSource, ExpectedLanguages, RawMediaInfo, ReasonCode, Verdict,
+};
+use crate::lang::{
+    language_map_from_entries, normalise_language, ChineseFamily, LangCode, LanguageMap,
+};
+use crate::probe::{title_language_tokens, ProbeCache, ProbeService};
+use crate::store::{
+    arr_fingerprint, local_fingerprint, ActionOutcome, FileCheckRow, FileIdentity, ItemRow,
+    ItemSeed, ItemState, NewAction, NotifyDedup, Store, StoreError,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DerivationInput {
@@ -336,5 +348,935 @@ pub fn derive_languages(
     DerivationResult {
         expected: None,
         check_mode,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine state machine, guards, retries, dry-run, and notifications (T9)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("unknown instance {0:?}")]
+    UnknownInstance(String),
+    #[error("missing arr client for instance {0:?}")]
+    MissingArrClient(String),
+    #[error("item not found: {0}")]
+    ItemNotFound(String),
+    #[error("invalid engine state: {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemNotifyEvent {
+    Fail,
+    UnknownFinal,
+    RemediationExhausted,
+    WouldRemediate,
+    HydraSkipped,
+}
+
+impl ItemNotifyEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ItemNotifyEvent::Fail => "fail",
+            ItemNotifyEvent::UnknownFinal => "unknown_final",
+            ItemNotifyEvent::RemediationExhausted => "remediation_exhausted",
+            ItemNotifyEvent::WouldRemediate => "would_remediate",
+            ItemNotifyEvent::HydraSkipped => "hydra_skipped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyTrigger {
+    pub event: ItemNotifyEvent,
+    pub item_key: String,
+    pub state: String,
+    pub reason: String,
+    pub actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessResult {
+    pub notifications: Vec<NotifyTrigger>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadPayload {
+    pub kind: InstanceKind,
+    pub instance: String,
+    pub item_key: String,
+    pub media_id: i64,
+    pub title: String,
+    pub episode_label: Option<String>,
+    pub episode_ids: Vec<i64>,
+    pub download_id: Option<String>,
+    pub file_id: Option<i64>,
+    pub path: Option<String>,
+    pub size: Option<i64>,
+    pub mtime: Option<i64>,
+    pub languages: Vec<LanguageRef>,
+    pub media_info: Option<RawMediaInfo>,
+    pub quality_profile_id: Option<i64>,
+    pub original_language: Option<LanguageRef>,
+}
+
+fn resolve_language_ref_opt(
+    reference: &LanguageRef,
+    family: ChineseFamily,
+    map: Option<&LanguageMap>,
+) -> Option<LangCode> {
+    match reference {
+        LanguageRef::Id(id) => map
+            .and_then(|m| m.name_for_id(*id))
+            .and_then(|name| normalise_language(name, family, map)),
+        LanguageRef::Name(name) => normalise_language(name, family, map),
+        LanguageRef::Object { id, name } => match id {
+            Some(id) => map
+                .and_then(|m| m.name_for_id(*id))
+                .and_then(|name| normalise_language(name, family, map)),
+            None => name
+                .as_deref()
+                .and_then(|name| normalise_language(name, family, map)),
+        },
+    }
+}
+
+/// Already-correct queue guard (§9.4): excludes the failed item's own
+/// `downloadId`, scans the entire queue title with whole `[A-Za-z]+`
+/// segments, normalises queue `languages` via §8.6, and hits iff any
+/// remaining queue item has a guard language in `expected`.
+pub fn queue_guard_hit(
+    items: &[QueueItem],
+    exclude_download_id: Option<&str>,
+    expected: &ExpectedLanguages,
+    family: ChineseFamily,
+    map: Option<&LanguageMap>,
+) -> bool {
+    for item in items {
+        if let (Some(exclude), Some(download_id)) =
+            (exclude_download_id, item.download_id.as_deref())
+        {
+            if exclude == download_id {
+                continue;
+            }
+        }
+        let mut guard = title_language_tokens(&item.title, family);
+        for language in &item.languages {
+            if let Some(code) = resolve_language_ref_opt(language, family, map) {
+                guard.insert(code);
+            }
+        }
+        if guard.iter().any(|code| expected.codes.contains(code)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn reason_code_text(reason: ReasonCode) -> String {
+    serde_json::to_value(reason)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn evidence_text(source: EvidenceSource) -> String {
+    serde_json::to_value(source)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn kind_text(kind: InstanceKind) -> &'static str {
+    match kind {
+        InstanceKind::Sonarr => "sonarr",
+        InstanceKind::Radarr => "radarr",
+    }
+}
+
+fn expected_to_json(expected: Option<&ExpectedLanguages>) -> String {
+    let codes: Vec<String> = expected
+        .map(|expected| expected.codes.iter().cloned().collect())
+        .unwrap_or_default();
+    serde_json::to_string(&codes).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn expected_from_json(json: &str) -> Result<ExpectedLanguages, EngineError> {
+    if json.trim().is_empty() {
+        return Ok(ExpectedLanguages {
+            codes: BTreeSet::new(),
+        });
+    }
+    let codes: Vec<LangCode> = serde_json::from_str(json)
+        .map_err(|err| EngineError::Invalid(format!("invalid expected_json: {err}")))?;
+    Ok(ExpectedLanguages {
+        codes: codes.into_iter().collect(),
+    })
+}
+
+fn probe_retry_reason(reason: ReasonCode) -> bool {
+    matches!(
+        reason,
+        ReasonCode::ProbeTimeout
+            | ReasonCode::ProbeFailed
+            | ReasonCode::DownloadInProgress
+            | ReasonCode::PathUnreachable
+    )
+}
+
+fn is_terminal(state: ItemState) -> bool {
+    matches!(
+        state,
+        ItemState::DonePass
+            | ItemState::DoneUnknown
+            | ItemState::DoneExhausted
+            | ItemState::DoneManual
+            | ItemState::DoneGone
+            | ItemState::WouldRemediate
+    )
+}
+
+fn clear_lease(item: &mut ItemRow) {
+    item.lease_owner = None;
+    item.lease_expires_at = None;
+}
+
+fn clear_resume(item: &mut ItemRow) {
+    item.current_step = None;
+    item.recheck_next_step = None;
+    item.arr_command_id = None;
+    item.arr_search_issued_at = None;
+    item.round_started_at = None;
+}
+
+#[cfg(unix)]
+fn stat_fields(meta: &std::fs::Metadata) -> (i64, u64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    let mtime_ns = meta.mtime().saturating_mul(1_000_000_000) + meta.mtime_nsec();
+    let ctime_ns = meta.ctime().saturating_mul(1_000_000_000) + meta.ctime_nsec();
+    (mtime_ns, meta.ino(), ctime_ns)
+}
+
+#[cfg(not(unix))]
+fn stat_fields(_meta: &std::fs::Metadata) -> (i64, u64, i64) {
+    (0, 0, 0)
+}
+
+pub struct Engine {
+    store: Arc<Store>,
+    config: Arc<Config>,
+    probe: Arc<ProbeService>,
+    arr_clients: HashMap<String, Arc<dyn ArrClient>>,
+    language_maps: HashMap<String, LanguageMap>,
+    quality_profiles: HashMap<String, Vec<QualityProfile>>,
+    custom_formats: HashMap<String, Vec<CustomFormat>>,
+}
+
+impl Engine {
+    /// Boots the engine and caches each instance's language map, quality
+    /// profiles, and custom formats until restart (§7). Per-instance read
+    /// failures log and leave that cache empty instead of failing startup.
+    pub async fn new(
+        store: Arc<Store>,
+        config: Arc<Config>,
+        probe: Arc<ProbeService>,
+        arr_clients: HashMap<String, Arc<dyn ArrClient>>,
+    ) -> Result<Self, EngineError> {
+        let family = config.language.chinese_family;
+        let mut language_maps = HashMap::new();
+        let mut quality_profiles = HashMap::new();
+        let mut custom_formats = HashMap::new();
+
+        for instance in &config.instances {
+            let Some(client) = arr_clients.get(&instance.name) else {
+                tracing::warn!(
+                    instance = %instance.name,
+                    "no arr client configured; using empty derivation cache"
+                );
+                continue;
+            };
+            let languages = match client.languages().await {
+                Ok(languages) => languages,
+                Err(error) => {
+                    tracing::warn!(
+                        instance = %instance.name,
+                        error = %error,
+                        "failed to load language map; using empty cache"
+                    );
+                    Vec::new()
+                }
+            };
+            let entries: Vec<(i64, String)> = languages
+                .into_iter()
+                .map(|language| (language.id, language.name))
+                .collect();
+            language_maps.insert(
+                instance.name.clone(),
+                language_map_from_entries(&entries, family),
+            );
+
+            let profiles = match client.quality_profiles().await {
+                Ok(profiles) => profiles,
+                Err(error) => {
+                    tracing::warn!(
+                        instance = %instance.name,
+                        error = %error,
+                        "failed to load quality profiles; using empty cache"
+                    );
+                    Vec::new()
+                }
+            };
+            quality_profiles.insert(instance.name.clone(), profiles);
+
+            let formats = match client.custom_formats().await {
+                Ok(formats) => formats,
+                Err(error) => {
+                    tracing::warn!(
+                        instance = %instance.name,
+                        error = %error,
+                        "failed to load custom formats; using empty cache"
+                    );
+                    Vec::new()
+                }
+            };
+            custom_formats.insert(instance.name.clone(), formats);
+        }
+
+        Ok(Engine {
+            store,
+            config,
+            probe,
+            arr_clients,
+            language_maps,
+            quality_profiles,
+            custom_formats,
+        })
+    }
+
+    async fn file_identity(&self, payload: &DownloadPayload) -> FileIdentity {
+        let file_id = payload.file_id.unwrap_or(0);
+        let arr_path = payload.path.as_deref().unwrap_or("");
+        if let Some(mapped) = map_media_path(&self.config.path_map, arr_path) {
+            if let Ok(meta) = tokio::fs::metadata(&mapped).await {
+                if meta.is_file() {
+                    let (mtime_ns, inode, ctime_ns) = stat_fields(&meta);
+                    let size = meta.len() as i64;
+                    let fingerprint = local_fingerprint(
+                        &payload.instance,
+                        payload.kind,
+                        file_id,
+                        arr_path,
+                        size,
+                        mtime_ns,
+                        inode as i64,
+                        ctime_ns,
+                    );
+                    return FileIdentity {
+                        file_id: payload.file_id,
+                        download_id: payload.download_id.clone(),
+                        history_id: None,
+                        path: payload.path.clone(),
+                        size: Some(size),
+                        mtime_ns: Some(mtime_ns),
+                        inode: Some(inode as i64),
+                        ctime_ns: Some(ctime_ns),
+                        file_fingerprint: Some(fingerprint),
+                    };
+                }
+            }
+        }
+        let fingerprint = arr_fingerprint(
+            &payload.instance,
+            payload.kind,
+            file_id,
+            arr_path,
+            payload.size,
+            payload.mtime,
+        );
+        FileIdentity {
+            file_id: payload.file_id,
+            download_id: payload.download_id.clone(),
+            history_id: None,
+            path: payload.path.clone(),
+            size: payload.size,
+            mtime_ns: payload.mtime,
+            inode: None,
+            ctime_ns: None,
+            file_fingerprint: Some(fingerprint),
+        }
+    }
+
+    fn item_seed(
+        &self,
+        payload: &DownloadPayload,
+        identity: &FileIdentity,
+        expected_json: String,
+        check_mode: CheckMode,
+    ) -> ItemSeed {
+        ItemSeed {
+            item_key: payload.item_key.clone(),
+            instance: payload.instance.clone(),
+            kind: payload.kind,
+            media_id: payload.media_id,
+            title: payload.title.clone(),
+            episode_label: payload.episode_label.clone(),
+            episode_ids_json: serde_json::to_string(&payload.episode_ids)
+                .unwrap_or_else(|_| "[]".to_string()),
+            file_id: identity.file_id,
+            download_id: identity.download_id.clone(),
+            history_id: identity.history_id,
+            path: identity.path.clone(),
+            size: identity.size,
+            mtime_ns: identity.mtime_ns,
+            inode: identity.inode,
+            ctime_ns: identity.ctime_ns,
+            file_fingerprint: identity.file_fingerprint.clone(),
+            expected_json,
+            check_mode,
+            verdict: None,
+            reason: None,
+            evidence_source: None,
+            corroboration_json: None,
+            state: ItemState::Pending,
+            next_action_at: None,
+            annotation: None,
+        }
+    }
+
+    pub async fn accept_download(
+        &self,
+        payload: &DownloadPayload,
+        now_ms: i64,
+    ) -> Result<ProcessResult, EngineError> {
+        let instance = self
+            .config
+            .instance_by_name(&payload.instance)
+            .ok_or_else(|| EngineError::UnknownInstance(payload.instance.clone()))?;
+        if !self.arr_clients.contains_key(&payload.instance) {
+            return Err(EngineError::MissingArrClient(payload.instance.clone()));
+        }
+        let empty_map = LanguageMap::default();
+        let language_map = self
+            .language_maps
+            .get(&payload.instance)
+            .unwrap_or(&empty_map);
+        let profiles = self
+            .quality_profiles
+            .get(&payload.instance)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let formats = self
+            .custom_formats
+            .get(&payload.instance)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let profile = payload
+            .quality_profile_id
+            .and_then(|id| profiles.iter().find(|profile| profile.id == id));
+        let input = DerivationInput {
+            kind: payload.kind,
+            media_id: payload.media_id,
+            tvdb_id: (payload.kind == InstanceKind::Sonarr).then_some(payload.media_id),
+            tmdb_id: (payload.kind == InstanceKind::Radarr).then_some(payload.media_id),
+            title: payload.title.clone(),
+            original_language: payload.original_language.clone(),
+        };
+        let derivation = derive_languages(
+            &input,
+            profile,
+            formats,
+            language_map,
+            &self.config,
+            instance,
+        );
+        let expected_json = expected_to_json(derivation.expected.as_ref());
+        let identity = self.file_identity(payload).await;
+        let fingerprint = identity.file_fingerprint.clone().unwrap_or_default();
+        let seed = self.item_seed(payload, &identity, expected_json, derivation.check_mode);
+
+        let item = match self.store.get_item(&payload.item_key).await? {
+            Some(existing) => {
+                let same_fingerprint =
+                    existing.file_fingerprint.as_deref() == Some(fingerprint.as_str());
+                let new_download_id = payload
+                    .download_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_some();
+                let manual_revival = existing.state == ItemState::DoneManual
+                    && new_download_id
+                    && existing.download_id != payload.download_id;
+                if same_fingerprint && !manual_revival {
+                    if existing.state == ItemState::Pending {
+                        self.store.upsert_item(&seed, now_ms).await?
+                    } else {
+                        return Ok(ProcessResult::default());
+                    }
+                } else {
+                    if existing.state == ItemState::InProgress
+                        && existing
+                            .lease_expires_at
+                            .is_some_and(|expires| expires >= now_ms)
+                    {
+                        return Ok(ProcessResult::default());
+                    }
+                    self.store.upsert_item(&seed, now_ms).await?;
+                    let mut row = self
+                        .store
+                        .apply_new_file_identity(existing.pk, &identity, now_ms)
+                        .await?;
+                    row.verdict = None;
+                    row.reason = None;
+                    row.evidence_source = None;
+                    row.corroboration_json = None;
+                    row
+                }
+            }
+            None => self.store.upsert_item(&seed, now_ms).await?,
+        };
+
+        let lease_owner = format!("engine:{}", std::process::id());
+        let claimed = self
+            .store
+            .claim_item(
+                &item.item_key,
+                &lease_owner,
+                now_ms,
+                self.config.engine.lease_secs as i64,
+            )
+            .await?;
+        if !claimed {
+            return Ok(ProcessResult::default());
+        }
+        let item = self
+            .store
+            .get_item(&item.item_key)
+            .await?
+            .ok_or_else(|| EngineError::Invalid("item missing after claim".to_string()))?;
+        self.process_claimed(item, payload.media_info.as_ref(), now_ms)
+            .await
+    }
+
+    pub async fn process_item(
+        &self,
+        item_key: &str,
+        now_ms: i64,
+    ) -> Result<ProcessResult, EngineError> {
+        let existing = self
+            .store
+            .get_item(item_key)
+            .await?
+            .ok_or_else(|| EngineError::ItemNotFound(item_key.to_string()))?;
+        if is_terminal(existing.state) {
+            return Ok(ProcessResult::default());
+        }
+        if existing.state == ItemState::WaitingAction
+            && existing
+                .next_action_at
+                .is_none_or(|next_action_at| next_action_at > now_ms)
+        {
+            return Ok(ProcessResult::default());
+        }
+        let lease_owner = format!("engine:{}", std::process::id());
+        let claimed = self
+            .store
+            .claim_item(
+                item_key,
+                &lease_owner,
+                now_ms,
+                self.config.engine.lease_secs as i64,
+            )
+            .await?;
+        if !claimed {
+            return Ok(ProcessResult::default());
+        }
+        let item = self
+            .store
+            .get_item(item_key)
+            .await?
+            .ok_or_else(|| EngineError::Invalid("item missing after claim".to_string()))?;
+        self.process_claimed(item, None, now_ms).await
+    }
+
+    async fn process_claimed(
+        &self,
+        mut item: ItemRow,
+        media_info: Option<&RawMediaInfo>,
+        now_ms: i64,
+    ) -> Result<ProcessResult, EngineError> {
+        let expected = expected_from_json(&item.expected_json)?;
+
+        // Manual-import guard: no downloadId => SkippedManual, log-only.
+        if item
+            .download_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_none()
+        {
+            item.verdict = Some(Verdict::SkippedManual);
+            item.reason = Some(ReasonCode::ManualImport);
+            item.evidence_source = Some(EvidenceSource::None);
+            item.corroboration_json = None;
+            item.state = ItemState::DoneManual;
+            item.next_action_at = None;
+            clear_lease(&mut item);
+            clear_resume(&mut item);
+            self.record_check(&item, now_ms).await?;
+            self.store.save_item(&item, now_ms).await?;
+            tracing::info!(
+                instance = %item.instance,
+                item = %item.item_key,
+                verdict = "SkippedManual",
+                reason = "manual_import",
+                evidence = "none",
+                action = "skipped_manual",
+                attempt = item.remediation_attempts,
+                "manual import skipped"
+            );
+            return Ok(ProcessResult::default());
+        }
+
+        // Derivation rank 9: no expected language exits immediately.
+        if expected.codes.is_empty() {
+            item.verdict = Some(Verdict::Unknown);
+            item.reason = Some(ReasonCode::NoExpectedLanguage);
+            item.evidence_source = Some(EvidenceSource::None);
+            item.corroboration_json = None;
+            item.state = ItemState::DoneUnknown;
+            item.next_action_at = None;
+            clear_lease(&mut item);
+            clear_resume(&mut item);
+            self.record_check(&item, now_ms).await?;
+            self.log_non_pass(&item, "unknown_final");
+            let trigger = self
+                .save_and_notify(
+                    &mut item,
+                    ItemNotifyEvent::UnknownFinal,
+                    "DoneUnknown",
+                    "no_expected_language",
+                    now_ms,
+                )
+                .await?;
+            return Ok(ProcessResult {
+                notifications: trigger.into_iter().collect(),
+            });
+        }
+
+        let path = item.path.clone().unwrap_or_default();
+        let language_map = self.language_maps.get(&item.instance);
+        let cache: Arc<dyn ProbeCache> = self.store.clone();
+        let outcome = self
+            .probe
+            .inspect(
+                Some(cache),
+                &path,
+                media_info,
+                &expected,
+                item.check_mode,
+                language_map,
+            )
+            .await;
+
+        item.verdict = Some(outcome.verdict);
+        item.reason = Some(outcome.reason);
+        item.evidence_source = Some(outcome.evidence_source);
+        item.corroboration_json = outcome
+            .corroboration
+            .as_ref()
+            .map(|corroboration| serde_json::to_string(corroboration).unwrap_or_default());
+        self.record_check(&item, now_ms).await?;
+        let reason_str = reason_code_text(outcome.reason);
+
+        match outcome.verdict {
+            Verdict::Pass => {
+                item.state = ItemState::DonePass;
+                item.next_action_at = None;
+                clear_lease(&mut item);
+                clear_resume(&mut item);
+                self.store.save_item(&item, now_ms).await?;
+                tracing::debug!(
+                    instance = %item.instance,
+                    item = %item.item_key,
+                    verdict = "Pass",
+                    reason = %reason_str,
+                    evidence = %evidence_text(outcome.evidence_source),
+                    action = "pass",
+                    attempt = item.remediation_attempts,
+                    "verdict pass"
+                );
+                Ok(ProcessResult::default())
+            }
+            Verdict::Fail => {
+                if self.config.engine.mode == EngineMode::DryRun {
+                    item.state = ItemState::WouldRemediate;
+                    item.next_action_at = None;
+                    clear_lease(&mut item);
+                    clear_resume(&mut item);
+                    self.log_non_pass(&item, "would_remediate");
+                    self.record_dry_run_intents(&item, now_ms).await?;
+                    let trigger = self
+                        .save_and_notify(
+                            &mut item,
+                            ItemNotifyEvent::WouldRemediate,
+                            "WouldRemediate",
+                            &reason_str,
+                            now_ms,
+                        )
+                        .await?;
+                    Ok(ProcessResult {
+                        notifications: trigger.into_iter().collect(),
+                    })
+                } else {
+                    item.state = ItemState::WaitingAction;
+                    item.next_action_at = None;
+                    clear_lease(&mut item);
+                    clear_resume(&mut item);
+                    self.log_non_pass(&item, "fail");
+                    let trigger = self
+                        .save_and_notify(
+                            &mut item,
+                            ItemNotifyEvent::Fail,
+                            "Fail",
+                            &reason_str,
+                            now_ms,
+                        )
+                        .await?;
+                    Ok(ProcessResult {
+                        notifications: trigger.into_iter().collect(),
+                    })
+                }
+            }
+            Verdict::Unknown => {
+                if probe_retry_reason(outcome.reason) {
+                    item.probe_retries = item.probe_retries.saturating_add(1);
+                    if item.probe_retries >= self.config.engine.unknown_retries {
+                        item.state = ItemState::DoneUnknown;
+                        item.next_action_at = None;
+                        clear_lease(&mut item);
+                        clear_resume(&mut item);
+                        self.log_non_pass(&item, "unknown_final");
+                        let trigger = self
+                            .save_and_notify(
+                                &mut item,
+                                ItemNotifyEvent::UnknownFinal,
+                                "DoneUnknown",
+                                "probe_retry_exhausted",
+                                now_ms,
+                            )
+                            .await?;
+                        Ok(ProcessResult {
+                            notifications: trigger.into_iter().collect(),
+                        })
+                    } else {
+                        item.state = ItemState::WaitingAction;
+                        item.next_action_at = Some(now_ms.saturating_add(
+                            (self.config.engine.probe_retry_delay_secs as i64).saturating_mul(1000),
+                        ));
+                        clear_lease(&mut item);
+                        self.store.save_item(&item, now_ms).await?;
+                        tracing::info!(
+                            instance = %item.instance,
+                            item = %item.item_key,
+                            verdict = "Unknown",
+                            reason = %reason_str,
+                            evidence = %evidence_text(outcome.evidence_source),
+                            action = "probe_retry",
+                            attempt = item.remediation_attempts,
+                            "probe retry scheduled"
+                        );
+                        Ok(ProcessResult::default())
+                    }
+                } else {
+                    item.state = ItemState::DoneUnknown;
+                    item.next_action_at = None;
+                    clear_lease(&mut item);
+                    clear_resume(&mut item);
+                    self.log_non_pass(&item, "unknown_final");
+                    let trigger = self
+                        .save_and_notify(
+                            &mut item,
+                            ItemNotifyEvent::UnknownFinal,
+                            "DoneUnknown",
+                            &reason_str,
+                            now_ms,
+                        )
+                        .await?;
+                    Ok(ProcessResult {
+                        notifications: trigger.into_iter().collect(),
+                    })
+                }
+            }
+            Verdict::SkippedManual => {
+                item.state = ItemState::DoneManual;
+                item.next_action_at = None;
+                clear_lease(&mut item);
+                clear_resume(&mut item);
+                self.store.save_item(&item, now_ms).await?;
+                Ok(ProcessResult::default())
+            }
+        }
+    }
+
+    async fn record_check(&self, item: &ItemRow, now_ms: i64) -> Result<(), EngineError> {
+        if let Some(fingerprint) = &item.file_fingerprint {
+            let check = FileCheckRow {
+                file_fingerprint: fingerprint.clone(),
+                item_pk: item.pk,
+                verdict: item.verdict,
+                reason: item.reason,
+                evidence_source: item.evidence_source,
+                corroboration_json: item.corroboration_json.clone(),
+                at: now_ms,
+            };
+            self.store.record_file_check(&check).await?;
+        }
+        Ok(())
+    }
+
+    fn log_non_pass(&self, item: &ItemRow, action: &str) {
+        let reason = item.reason.map(reason_code_text).unwrap_or_default();
+        let evidence = item.evidence_source.map(evidence_text).unwrap_or_default();
+        let verdict = item
+            .verdict
+            .and_then(|verdict| serde_json::to_value(verdict).ok())
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default();
+        tracing::info!(
+            instance = %item.instance,
+            item = %item.item_key,
+            verdict = %verdict,
+            reason = %reason,
+            evidence = %evidence,
+            action = %action,
+            attempt = item.remediation_attempts,
+            "verdict"
+        );
+    }
+
+    async fn record_dry_run_intents(&self, item: &ItemRow, now_ms: i64) -> Result<(), EngineError> {
+        let attempt_no = item.remediation_attempts;
+        let reason = item.reason.map(reason_code_text).unwrap_or_default();
+        let evidence = item.evidence_source.map(evidence_text).unwrap_or_default();
+
+        let mut steps: Vec<(&'static str, String)> = Vec::new();
+        if self.config.remediation.mark_failed {
+            let detail = serde_json::json!({
+                "would_mark_failed": true,
+                "history_id": item.history_id,
+                "download_id": item.download_id,
+            })
+            .to_string();
+            steps.push(("mark_failed", detail));
+        }
+        if self.config.remediation.delete_wrong_file {
+            let detail = serde_json::json!({
+                "would_delete_file": true,
+                "kind": kind_text(item.kind),
+                "file_id": item.file_id,
+            })
+            .to_string();
+            steps.push(("delete_file", detail));
+        }
+        if self.config.remediation.arr_search {
+            let detail = match item.kind {
+                InstanceKind::Sonarr => {
+                    let episode_ids: Vec<i64> =
+                        serde_json::from_str(&item.episode_ids_json).unwrap_or_default();
+                    serde_json::json!({
+                        "would_search": true,
+                        "kind": "sonarr",
+                        "episode_ids": episode_ids,
+                    })
+                }
+                InstanceKind::Radarr => serde_json::json!({
+                    "would_search": true,
+                    "kind": "radarr",
+                    "movie_ids": [item.media_id],
+                }),
+            }
+            .to_string();
+            steps.push(("arr_search", detail));
+        }
+        if self.config.hydra.is_some() && self.config.remediation.hydra_fallback {
+            steps.push((
+                "hydra_push",
+                r#"{"would_search_hydra":true,"dry_run":true}"#.to_string(),
+            ));
+        }
+
+        for (step, detail_json) in steps {
+            self.store
+                .insert_action(&NewAction {
+                    item_pk: item.pk,
+                    attempt_no,
+                    step: step.to_string(),
+                    outcome: ActionOutcome::Intent,
+                    detail_json,
+                    at: now_ms,
+                })
+                .await?;
+            tracing::info!(
+                instance = %item.instance,
+                item = %item.item_key,
+                verdict = "Fail",
+                reason = %reason,
+                evidence = %evidence,
+                action = %step,
+                attempt = attempt_no,
+                "dry-run would-be action"
+            );
+        }
+        Ok(())
+    }
+
+    async fn enforce_action_names(&self, item_pk: i64) -> Result<Vec<String>, EngineError> {
+        let rows = self.store.list_actions(item_pk).await?;
+        let mut names = Vec::new();
+        for row in rows {
+            if row.outcome == ActionOutcome::Intent {
+                continue;
+            }
+            if !names.contains(&row.step) {
+                names.push(row.step);
+            }
+        }
+        Ok(names)
+    }
+
+    async fn save_and_notify(
+        &self,
+        item: &mut ItemRow,
+        event: ItemNotifyEvent,
+        state: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<Option<NotifyTrigger>, EngineError> {
+        let dedup = NotifyDedup {
+            item_key: item.item_key.clone(),
+            state: state.to_string(),
+            reason: reason.to_string(),
+        };
+        let inserted = self
+            .store
+            .save_item_and_notify(item, Some(&dedup), now_ms)
+            .await?;
+        if !inserted {
+            return Ok(None);
+        }
+        let actions = self.enforce_action_names(item.pk).await?;
+        Ok(Some(NotifyTrigger {
+            event,
+            item_key: item.item_key.clone(),
+            state: state.to_string(),
+            reason: reason.to_string(),
+            actions,
+        }))
     }
 }
