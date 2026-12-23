@@ -140,23 +140,28 @@ async fn sends_v3_requests_with_api_key_and_maps_statuses() {
     assert_eq!(version.current, "");
     assert!(version.deprecated.is_empty());
 
-    // release_push stays Unsupported until Task 15 and makes no HTTP call;
-    // the Task 12 mutations are covered by remediation_mutations.
+    // release_push posts camelCase JSON to /api/v3/release/push (Task 15).
     let server = MockServer::start().await;
+    v3_stub("POST", "/api/v3/release/push", API_KEY)
+        .respond_with(ResponseTemplate::new(201))
+        .mount(&server)
+        .await;
     let client = client_for(&server, "");
-    let result = client
+    client
         .release_push(&ReleasePush::new(
             "title",
-            "http://x",
+            "http://x/get.nzb",
             "2026-12-22T00:00:00Z",
             1,
             "idx",
         ))
         .await
-        .map(|_| ())
-        .map_err(|e| e.kind);
-    assert_eq!(result.unwrap_err(), ArrErrorKind::Unsupported);
-    assert!(server.received_requests().await.unwrap().is_empty());
+        .unwrap();
+    assert_v3_request(&server, "POST", "/api/v3/release/push", API_KEY).await;
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["downloadUrl"], "http://x/get.nzb");
+    assert_eq!(body["publishDate"], "2026-12-22T00:00:00Z");
 }
 
 #[tokio::test]

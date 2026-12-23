@@ -40,6 +40,8 @@ enum AppError {
     #[error(transparent)]
     Engine(#[from] sonarri18n::engine::EngineError),
     #[error(transparent)]
+    Hydra(#[from] sonarri18n::hydra::HydraError),
+    #[error(transparent)]
     Server(#[from] ServerError),
     #[error(transparent)]
     Notify(#[from] sonarri18n::notify::NotifyError),
@@ -161,21 +163,21 @@ async fn run_service(
         }
     }
 
-    // 7. Engine -> NotifyService -> AppState. Engine::new probes each
-    // instance's derivation metadata through the health-wrapped clients,
+    // 7. Engine -> with_hydra -> NotifyService -> AppState. Engine::new probes
+    // each instance's derivation metadata through the health-wrapped clients,
     // which now queue edge transitions into the shared registry. Drain and
     // DROP those boot-era events before re-seeding health from the step-4
     // status outcome, so no boot notify is ever dispatched (§14).
-    let engine = Arc::new(
-        Engine::new(
-            store.clone(),
-            config.clone(),
-            probe.clone(),
-            arr_clients.clone(),
-        )
-        .await?
-        .with_health_registry(health.clone()),
-    );
+    let engine = Engine::new(
+        store.clone(),
+        config.clone(),
+        probe.clone(),
+        arr_clients.clone(),
+    )
+    .await?
+    .with_health_registry(health.clone());
+    let hydra = sonarri18n::hydra::hydra_client_from_config(&config, env)?;
+    let engine = Arc::new(engine.with_hydra(hydra));
     let _ = health.drain_health_events();
     for instance in &config.instances {
         match boot_outcomes.get(&instance.name).cloned().unwrap_or(Ok(())) {

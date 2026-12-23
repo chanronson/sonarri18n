@@ -361,7 +361,7 @@ impl ArrClient for HttpArrClient {
         serde_json::from_value(items).map_err(|err| self.bad_payload("GET /queue", err))
     }
 
-    // Task 15 adds release_push; Task 12 implements the enforce mutations.
+    // Task 12 implements the enforce mutations.
     async fn mark_failed(&self, history_id: i64) -> Result<(), ArrError> {
         self.post_no_body(
             &format!("/history/failed/{history_id}"),
@@ -430,7 +430,135 @@ impl ArrClient for HttpArrClient {
             .await
     }
 
-    async fn release_push(&self, _push: &ReleasePush) -> Result<(), ArrError> {
-        Err(ArrError::unsupported("release_push"))
+    async fn release_push(&self, push: &ReleasePush) -> Result<(), ArrError> {
+        let url = format!("{}/release/push", self.v3_base);
+        let response = self
+            .http
+            .post(url)
+            .header("X-Api-Key", &self.api_key)
+            .json(push)
+            .send()
+            .await
+            .map_err(|err| self.map_reqwest_error(err, "POST /release/push"))?;
+        let status = response.status();
+        if status.is_success() {
+            let _ = response.bytes().await;
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        let code = status.as_u16();
+        let push_sanitize = |text: &str| -> String {
+            let text = if push.download_url.trim().is_empty() {
+                text.to_string()
+            } else {
+                text.replace(push.download_url.trim(), "REDACTED")
+            };
+            self.sanitize(text)
+        };
+        if (400..500).contains(&code) {
+            let validations = parse_push_validation(&body);
+            for (field, message) in &validations {
+                let label = map_push_field_label(field);
+                tracing::warn!(
+                    operation = "POST /release/push",
+                    status = code,
+                    field = %label,
+                    message = %push_sanitize(message),
+                    "arr validation error"
+                );
+            }
+            if !validations.is_empty() {
+                let summary = validations
+                    .iter()
+                    .map(|(field, message)| format!("{}: {}", map_push_field_label(field), message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(ArrError::new(
+                    ArrErrorKind::Rejected,
+                    Some(code),
+                    push_sanitize(&format!("HTTP {code}: {summary}")),
+                ));
+            }
+        }
+        Err(self.map_status_error(code, &body))
     }
+}
+
+fn map_push_field_label(field: &str) -> String {
+    match field.trim() {
+        "Title" => "title".to_string(),
+        "DownloadUrl" => "downloadUrl".to_string(),
+        "Protocol" => "protocol".to_string(),
+        "PublishDate" => "publishDate".to_string(),
+        "Size" => "size".to_string(),
+        "Indexer" => "indexer".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn push_validation_pair(object: &serde_json::Map<String, Value>) -> Option<(String, String)> {
+    let field = [
+        "propertyName",
+        "PropertyName",
+        "field",
+        "Field",
+        "name",
+        "Name",
+    ]
+    .iter()
+    .find_map(|key| object.get(*key).and_then(Value::as_str))
+    .map(str::trim)
+    .filter(|s| !s.is_empty())?;
+    let message = [
+        "errorMessage",
+        "ErrorMessage",
+        "message",
+        "Message",
+        "error",
+        "Error",
+    ]
+    .iter()
+    .find_map(|key| object.get(*key).and_then(Value::as_str))
+    .unwrap_or("");
+    Some((field.to_string(), message.to_string()))
+}
+
+fn collect_push_validation(value: &Value, out: &mut Vec<(String, String)>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_push_validation(item, out);
+            }
+        }
+        Value::Object(object) => {
+            if let Some(pair) = push_validation_pair(object) {
+                out.push(pair);
+                return;
+            }
+            // Tolerant shape: `{ "Title": "message", ... }`.
+            let mut scalar_entries = Vec::new();
+            for (key, value) in object {
+                if let Value::String(message) = value {
+                    scalar_entries.push((key.clone(), message.clone()));
+                }
+            }
+            if !scalar_entries.is_empty() {
+                out.extend(scalar_entries);
+                return;
+            }
+            for value in object.values() {
+                collect_push_validation(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_push_validation(body: &str) -> Vec<(String, String)> {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_push_validation(&value, &mut out);
+    out
 }

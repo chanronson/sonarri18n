@@ -9,7 +9,8 @@
 //! [`HydraCandidate::link`] and [`HydraCandidate::enclosure_url`] are kept
 //! verbatim, so the push step can recompute the fallback.
 
-use crate::config::{HydraConfig, InstanceKind};
+use crate::arr::ReleasePush;
+use crate::config::{Config, HydraConfig, InstanceKind};
 use crate::evidence::ExpectedLanguages;
 use crate::lang::{
     language_matches, normalise_language, ChineseFamily, LangCode, LanguageMap, MatchClass,
@@ -17,7 +18,8 @@ use crate::lang::{
 use crate::probe::title_language_tokens;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -32,6 +34,8 @@ pub enum HydraError {
     Transport(String),
     #[error("hydra bad payload: {0}")]
     BadPayload(String),
+    #[error("hydra config error: {0}")]
+    Config(String),
 }
 
 /// The only v1 Hydra endpoint: the Usenet Newznab `/api`.
@@ -334,6 +338,78 @@ impl HydraClient {
         }
         Ok(all)
     }
+}
+
+/// Builds the configured Hydra client at `run` startup (§10.3, §11).
+///
+/// An absent `[hydra]` section returns `Ok(None)` and ignores any
+/// `NZBHYDRA_API_KEY` value. A present section resolves `api_key_env` from
+/// the single `env` map and fails with [`HydraError::Config`] when the value
+/// is missing or empty.
+pub fn hydra_client_from_config(
+    config: &Config,
+    env: &HashMap<String, String>,
+) -> Result<Option<Arc<HydraClient>>, HydraError> {
+    let Some(cfg) = config.hydra.as_ref() else {
+        return Ok(None);
+    };
+    let Some(api_key) = env.get(&cfg.api_key_env).filter(|value| !value.is_empty()) else {
+        return Err(HydraError::Config(format!(
+            "missing or empty environment variable {} for Hydra API key",
+            cfg.api_key_env
+        )));
+    };
+    Ok(Some(Arc::new(HydraClient::new(
+        cfg,
+        api_key.clone(),
+        config.language.chinese_family,
+        HYDRA_HTTP_TIMEOUT,
+    ))))
+}
+
+/// Maps a selected candidate to the exact camelCase `/api/v3/release/push`
+/// body (§10.3, §12). `downloadUrl` is absolute http(s); stored/logged
+/// fields never include it (the engine keeps the live URL in memory only).
+pub fn release_push_for(candidate: &HydraCandidate) -> ReleasePush {
+    let download_url = candidate
+        .download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| is_absolute_http(url))
+        .map(str::to_string)
+        .or_else(|| {
+            candidate
+                .link
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| is_absolute_http(url))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            candidate
+                .enclosure_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| is_absolute_http(url))
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let publish_date = parse_pub_date(&candidate.pub_date)
+        .map(|date| format_utc(&date))
+        .unwrap_or_else(|| candidate.pub_date.clone());
+    let indexer = candidate.indexer.trim();
+    let indexer = if indexer.is_empty() {
+        "NZBHydra2".to_string()
+    } else {
+        indexer.to_string()
+    };
+    ReleasePush::new(
+        candidate.title.clone(),
+        download_url,
+        publish_date,
+        candidate.size,
+        indexer,
+    )
 }
 
 // ---------------------------------------------------------------------------

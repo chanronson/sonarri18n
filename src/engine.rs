@@ -15,13 +15,17 @@ use crate::evidence::{
     CheckMode, EvidenceSource, ExpectedLanguages, RawMediaInfo, ReasonCode, Verdict,
 };
 use crate::health::HealthRegistry;
+use crate::hydra::{
+    release_push_for, select_candidate, ExcludedCandidates, HydraClient, HydraEndpoint, HydraError,
+    HydraQuery,
+};
 use crate::lang::{
     language_map_from_entries, normalise_language, ChineseFamily, LangCode, LanguageMap,
 };
 use crate::probe::{title_language_tokens, ProbeCache, ProbeService};
 use crate::store::{
-    arr_fingerprint, local_fingerprint, ActionOutcome, FileCheckRow, FileIdentity, ItemRow,
-    ItemSeed, ItemState, NewAction, NotifyDedup, RecheckNextStep, RemediationStep, Store,
+    arr_fingerprint, local_fingerprint, ActionOutcome, ActionRow, FileCheckRow, FileIdentity,
+    ItemRow, ItemSeed, ItemState, NewAction, NotifyDedup, RecheckNextStep, RemediationStep, Store,
     StoreError,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -611,6 +615,13 @@ fn is_rejected_arr_error(error: &ArrError) -> bool {
     matches!(error.kind, ArrErrorKind::Rejected | ArrErrorKind::NotFound)
 }
 
+fn is_push_rejected(error: &ArrError) -> bool {
+    matches!(error.kind, ArrErrorKind::Rejected | ArrErrorKind::NotFound)
+        || error
+            .status
+            .is_some_and(|status| (400..500).contains(&status))
+}
+
 fn history_record_ms(date: &str) -> Option<i64> {
     if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(date) {
         return Some(parsed.timestamp_millis());
@@ -682,6 +693,94 @@ pub fn format_episode_label(episodes: &[(i64, i64)]) -> Option<String> {
     )
 }
 
+enum HydraSource {
+    Sonarr {
+        title: String,
+        tvdb_id: Option<i64>,
+        episodes: Vec<(u32, u32)>,
+    },
+    Radarr {
+        title: String,
+        year: Option<u32>,
+        tmdb_id: Option<i64>,
+        imdb_id: Option<String>,
+    },
+}
+
+fn strip_imdb_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits = trimmed
+        .strip_prefix("tt")
+        .or_else(|| trimmed.strip_prefix("TT"))
+        .unwrap_or(trimmed)
+        .trim();
+    (!digits.is_empty()).then(|| digits.to_string())
+}
+
+fn normalize_title_key(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn build_excluded_candidates(actions: &[ActionRow]) -> ExcludedCandidates {
+    let mut excluded = ExcludedCandidates::default();
+    for action in actions {
+        if action.step != "hydra_push" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&action.detail_json) else {
+            continue;
+        };
+        let marker = value.get("marker").and_then(serde_json::Value::as_str);
+        if action.outcome != ActionOutcome::Rejected && marker != Some("hydra_candidate_rejected") {
+            continue;
+        }
+        let guid = value
+            .get("guid")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|guid| !guid.is_empty());
+        if let Some(guid) = guid {
+            excluded.guids.insert(guid.to_string());
+            continue;
+        }
+        let title = value
+            .get("title")
+            .or_else(|| value.get("release_title"))
+            .or_else(|| value.get("candidate_title"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        if let Some(title) = title {
+            excluded
+                .normalized_titles
+                .insert(normalize_title_key(title));
+        }
+    }
+    excluded
+}
+
+fn is_absolute_http_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim())
+        .ok()
+        .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
+fn redact_literal(message: &str, secret: &str) -> String {
+    let secret = secret.trim();
+    if secret.is_empty() {
+        message.to_string()
+    } else {
+        message.replace(secret, "REDACTED")
+    }
+}
+
 pub struct Engine {
     store: Arc<Store>,
     config: Arc<Config>,
@@ -691,6 +790,7 @@ pub struct Engine {
     quality_profiles: HashMap<String, Vec<QualityProfile>>,
     custom_formats: HashMap<String, Vec<CustomFormat>>,
     health_registry: Option<Arc<HealthRegistry>>,
+    hydra: Option<Arc<HydraClient>>,
 }
 
 impl Engine {
@@ -703,6 +803,17 @@ impl Engine {
 
     pub fn health_registry(&self) -> Option<&Arc<HealthRegistry>> {
         self.health_registry.as_ref()
+    }
+
+    /// Attaches the Hydra client when `[hydra]` is configured (§10.3).
+    pub fn with_hydra(mut self, hydra: Option<Arc<HydraClient>>) -> Self {
+        self.hydra = hydra;
+        self
+    }
+
+    /// True iff `with_hydra(Some(_))` was applied.
+    pub fn has_hydra(&self) -> bool {
+        self.hydra.is_some()
     }
 
     /// Boots the engine and caches each instance's language map, quality
@@ -783,6 +894,7 @@ impl Engine {
             quality_profiles,
             custom_formats,
             health_registry: None,
+            hydra: None,
         })
     }
 
@@ -1608,8 +1720,8 @@ impl Engine {
         })
     }
 
-    /// Checkpoint (b) before a Hydra push (§9.4, §10.2.1). Task 15 calls this
-    /// helper before `release_push`; a stop preserves `current_step=hydra_push`.
+    /// Checkpoint (b) before a Hydra push (§9.4, §10.2.1). A stop preserves
+    /// `current_step=hydra_push`.
     async fn guard_checkpoint_before_hydra_push(
         &self,
         item: &mut ItemRow,
@@ -1617,6 +1729,416 @@ impl Engine {
     ) -> Result<GuardDecision, EngineError> {
         self.guard_checkpoint(item, GuardCheckpoint::BeforeHydraPush, now_ms)
             .await
+    }
+
+    /// Persists the `hydra_push` intent, runs queue-guard checkpoint (b),
+    /// and executes the single Hydra search/push for this attempt round.
+    async fn hydra_push_with_guard(
+        &self,
+        item: &mut ItemRow,
+        now_ms: i64,
+        notifications: &mut Vec<NotifyTrigger>,
+    ) -> Result<(), EngineError> {
+        if item.current_step != Some(RemediationStep::HydraPush) {
+            item.current_step = Some(RemediationStep::HydraPush);
+            item.recheck_next_step = None;
+            self.store.save_item(item, now_ms).await?;
+        }
+        let guard = self
+            .guard_checkpoint_before_hydra_push(item, now_ms)
+            .await?;
+        notifications.extend(guard.notifications);
+        if guard.stopped {
+            return Ok(());
+        }
+        self.hydra_push_step(item, now_ms, notifications).await
+    }
+
+    async fn record_hydra_marker(
+        &self,
+        item: &ItemRow,
+        marker: &str,
+        now_ms: i64,
+    ) -> Result<(), EngineError> {
+        self.insert_enforce_action(
+            item,
+            "hydra_push",
+            ActionOutcome::NoOp,
+            serde_json::json!({ "marker": marker }),
+            now_ms,
+        )
+        .await
+    }
+
+    async fn hydra_push_step(
+        &self,
+        item: &mut ItemRow,
+        now_ms: i64,
+        notifications: &mut Vec<NotifyTrigger>,
+    ) -> Result<(), EngineError> {
+        let attempt_no = item.remediation_attempts;
+        if self
+            .store
+            .has_success_action(item.pk, attempt_no, "hydra_push")
+            .await?
+        {
+            let delay = (self.config.engine.search_grab_delay_secs as i64).saturating_mul(1000);
+            item.arr_command_id = None;
+            item.arr_search_issued_at = None;
+            self.write_final_recheck_wait(item, None, now_ms.saturating_add(delay), now_ms)
+                .await?;
+            return Ok(());
+        }
+        if item.current_step != Some(RemediationStep::HydraPush) {
+            item.current_step = Some(RemediationStep::HydraPush);
+            item.recheck_next_step = None;
+            self.store.save_item(item, now_ms).await?;
+        }
+        let Some(hydra_cfg) = self.config.hydra.clone() else {
+            let detail = serde_json::json!({
+                "stage": "config",
+                "error": "hydra section missing",
+            });
+            self.insert_enforce_action(item, "hydra_push", ActionOutcome::Error, detail, now_ms)
+                .await?;
+            notifications.extend(self.end_round(item, now_ms).await?);
+            return Ok(());
+        };
+        let Some(hydra) = self.hydra.clone() else {
+            let detail = serde_json::json!({
+                "stage": "client",
+                "error": "hydra client not configured",
+            });
+            self.insert_enforce_action(item, "hydra_push", ActionOutcome::Error, detail, now_ms)
+                .await?;
+            notifications.extend(self.end_round(item, now_ms).await?);
+            return Ok(());
+        };
+        let client = self.arr_client(&item.instance)?;
+        let source = match self.load_hydra_source(item, client.as_ref()).await {
+            Ok(source) => source,
+            Err(error) => {
+                let detail = serde_json::json!({
+                    "stage": "source",
+                    "status": error.status,
+                    "kind": error.kind.to_string(),
+                    "message": error.message,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "hydra_push",
+                    ActionOutcome::Error,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                notifications.extend(self.end_round(item, now_ms).await?);
+                return Ok(());
+            }
+        };
+        let queries: Vec<HydraQuery> = match source {
+            HydraSource::Sonarr {
+                title,
+                tvdb_id,
+                episodes,
+            } => {
+                if episodes.is_empty() {
+                    self.record_hydra_marker(item, "hydra_skipped_no_episode_numbers", now_ms)
+                        .await?;
+                    let trigger = self
+                        .save_and_notify(
+                            item,
+                            ItemNotifyEvent::HydraSkipped,
+                            "Fail",
+                            "hydra_skipped",
+                            now_ms,
+                        )
+                        .await?;
+                    if let Some(trigger) = trigger {
+                        notifications.push(trigger);
+                    }
+                    notifications.extend(self.end_round(item, now_ms).await?);
+                    return Ok(());
+                }
+                episodes
+                    .into_iter()
+                    .map(|(season, episode)| HydraQuery {
+                        kind: InstanceKind::Sonarr,
+                        title: title.clone(),
+                        year: None,
+                        tvdb_id,
+                        tmdb_id: None,
+                        imdb_id: None,
+                        season: Some(season),
+                        episode: Some(episode),
+                        text: None,
+                        categories: hydra_cfg.tv_categories.clone(),
+                        endpoint: HydraEndpoint::UsenetOnly,
+                    })
+                    .collect()
+            }
+            HydraSource::Radarr {
+                title,
+                year,
+                tmdb_id,
+                imdb_id,
+            } => vec![HydraQuery {
+                kind: InstanceKind::Radarr,
+                title,
+                year,
+                tvdb_id: None,
+                tmdb_id,
+                imdb_id,
+                season: None,
+                episode: None,
+                text: None,
+                categories: hydra_cfg.movie_categories.clone(),
+                endpoint: HydraEndpoint::UsenetOnly,
+            }],
+        };
+
+        let actions = self.store.list_actions(item.pk).await?;
+        let excluded = build_excluded_candidates(&actions);
+        let expected = expected_from_json(&item.expected_json)?;
+        let empty_map = LanguageMap::default();
+        let map = self.language_maps.get(&item.instance).unwrap_or(&empty_map);
+        let candidates = match hydra.search_many(&queries, Some(map)).await {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                let (status, message) = match &error {
+                    HydraError::Http { status, message } => (Some(*status), message.clone()),
+                    other => (None, other.to_string()),
+                };
+                let detail = serde_json::json!({
+                    "stage": "search",
+                    "status": status,
+                    "message": message,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "hydra_push",
+                    ActionOutcome::Error,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                notifications.extend(self.end_round(item, now_ms).await?);
+                return Ok(());
+            }
+        };
+        let Some(candidate) = select_candidate(
+            candidates,
+            &expected,
+            self.config.language.chinese_family,
+            &excluded,
+        ) else {
+            self.record_hydra_marker(item, "hydra_no_candidate", now_ms)
+                .await?;
+            notifications.extend(self.end_round(item, now_ms).await?);
+            return Ok(());
+        };
+        let push = release_push_for(&candidate);
+        if !is_absolute_http_url(&push.download_url) {
+            // Defensive re-check: never push a candidate without an absolute
+            // http(s) URL (link -> enclosure fallback already applied).
+            self.record_hydra_marker(item, "hydra_no_candidate", now_ms)
+                .await?;
+            notifications.extend(self.end_round(item, now_ms).await?);
+            return Ok(());
+        }
+        let download_url = push.download_url.clone();
+        match client.release_push(&push).await {
+            Ok(()) => {
+                let detail = serde_json::json!({
+                    "marker": "hydra_push_accepted",
+                    "title": candidate.title,
+                    "guid": candidate.guid,
+                    "indexer": push.indexer,
+                    "publish_date": push.publish_date,
+                    "size": push.size,
+                });
+                self.insert_enforce_action(
+                    item,
+                    "hydra_push",
+                    ActionOutcome::Success,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                item.arr_command_id = None;
+                item.arr_search_issued_at = None;
+                let delay = (self.config.engine.search_grab_delay_secs as i64).saturating_mul(1000);
+                self.write_final_recheck_wait(item, None, now_ms.saturating_add(delay), now_ms)
+                    .await?;
+            }
+            Err(error) if is_push_rejected(&error) => {
+                let detail = serde_json::json!({
+                    "marker": "hydra_candidate_rejected",
+                    "title": candidate.title,
+                    "guid": candidate.guid,
+                    "status": error.status,
+                    "message": redact_literal(&error.message, &download_url),
+                });
+                self.insert_enforce_action(
+                    item,
+                    "hydra_push",
+                    ActionOutcome::Rejected,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                tracing::warn!(
+                    instance = %item.instance,
+                    item = %item.item_key,
+                    action = "hydra_push",
+                    attempt = attempt_no,
+                    guid = %candidate.guid,
+                    status = ?error.status,
+                    "hydra candidate rejected by arr"
+                );
+                item.arr_command_id = None;
+                item.arr_search_issued_at = None;
+                notifications.extend(self.end_round(item, now_ms).await?);
+            }
+            Err(error) => {
+                let detail = serde_json::json!({
+                    "marker": "hydra_push_error",
+                    "title": candidate.title,
+                    "guid": candidate.guid,
+                    "status": error.status,
+                    "kind": error.kind.to_string(),
+                    "message": redact_literal(&error.message, &download_url),
+                });
+                self.insert_enforce_action(
+                    item,
+                    "hydra_push",
+                    ActionOutcome::Error,
+                    detail,
+                    now_ms,
+                )
+                .await?;
+                tracing::warn!(
+                    instance = %item.instance,
+                    item = %item.item_key,
+                    action = "hydra_push",
+                    attempt = attempt_no,
+                    guid = %candidate.guid,
+                    status = ?error.status,
+                    "hydra push failed"
+                );
+                item.arr_command_id = None;
+                item.arr_search_issued_at = None;
+                notifications.extend(self.end_round(item, now_ms).await?);
+            }
+        }
+        Ok(())
+    }
+
+    async fn load_hydra_source(
+        &self,
+        item: &ItemRow,
+        client: &dyn ArrClient,
+    ) -> Result<HydraSource, ArrError> {
+        match item.kind {
+            InstanceKind::Sonarr => {
+                let series = client.series(item.media_id).await?;
+                let title = if series.title.trim().is_empty() {
+                    item.title.clone()
+                } else {
+                    series.title.clone()
+                };
+                let ids: Vec<i64> =
+                    serde_json::from_str(&item.episode_ids_json).unwrap_or_default();
+                let mut numbers: HashMap<i64, (u32, u32)> = HashMap::new();
+                let mut first_error: Option<ArrError> = None;
+                let mut episode_ok = false;
+                for id in &ids {
+                    match client.episode(*id).await {
+                        Ok(episode) => {
+                            episode_ok = true;
+                            if let (Some(season), Some(number)) =
+                                (episode.season_number, episode.episode_number)
+                            {
+                                if let (Ok(season), Ok(number)) =
+                                    (u32::try_from(season), u32::try_from(number))
+                                {
+                                    numbers.insert(*id, (season, number));
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                if ids.iter().any(|id| !numbers.contains_key(id)) {
+                    match client.episodes_for_series(item.media_id).await {
+                        Ok(episodes) => {
+                            for episode in episodes {
+                                if !ids.contains(&episode.id) {
+                                    continue;
+                                }
+                                if numbers.contains_key(&episode.id) {
+                                    continue;
+                                }
+                                if let (Some(season), Some(number)) =
+                                    (episode.season_number, episode.episode_number)
+                                {
+                                    if let (Ok(season), Ok(number)) =
+                                        (u32::try_from(season), u32::try_from(number))
+                                    {
+                                        numbers.insert(episode.id, (season, number));
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                if numbers.is_empty() && !episode_ok {
+                    if let Some(error) = first_error {
+                        return Err(error);
+                    }
+                }
+                let episode_ids: BTreeSet<i64> = ids.iter().copied().collect();
+                let episodes: Vec<(u32, u32)> = if ids.iter().all(|id| numbers.contains_key(id))
+                    && numbers.len() >= episode_ids.len()
+                {
+                    ids.iter()
+                        .filter_map(|id| numbers.get(id).copied())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(HydraSource::Sonarr {
+                    title,
+                    tvdb_id: series.tvdb_id,
+                    episodes,
+                })
+            }
+            InstanceKind::Radarr => {
+                let movie = client.movie(item.media_id).await?;
+                let title = if movie.title.trim().is_empty() {
+                    item.title.clone()
+                } else {
+                    movie.title.clone()
+                };
+                let year = movie.year.and_then(|year| u32::try_from(year).ok());
+                let imdb_id = movie.imdb_id.as_deref().and_then(strip_imdb_prefix);
+                Ok(HydraSource::Radarr {
+                    title,
+                    year,
+                    tmdb_id: movie.tmdb_id,
+                    imdb_id,
+                })
+            }
+        }
     }
 
     async fn enforce_round(
@@ -1712,6 +2234,9 @@ impl Engine {
                     .await?;
                 } else if self.config.remediation.arr_search {
                     notifications.extend(self.arr_search_step(&mut item, now_ms).await?);
+                } else if self.hydra_active() {
+                    self.hydra_push_with_guard(&mut item, now_ms, &mut notifications)
+                        .await?;
                 } else {
                     notifications.extend(self.end_round(&mut item, now_ms).await?);
                 }
@@ -1721,14 +2246,9 @@ impl Engine {
             }
             Some(RemediationStep::HydraPush) => {
                 // Wake after a checkpoint (b) guard stop: re-run only that
-                // guard, then continue at hydra_push (Task 15 executes push).
-                let guard = self
-                    .guard_checkpoint_before_hydra_push(&mut item, now_ms)
+                // guard, then continue at hydra_push (same attempt).
+                self.hydra_push_with_guard(&mut item, now_ms, &mut notifications)
                     .await?;
-                notifications.extend(guard.notifications);
-                if !guard.stopped {
-                    notifications.extend(self.end_round(&mut item, now_ms).await?);
-                }
             }
             Some(RemediationStep::FinalRecheck) => {
                 return self.final_recheck_wake(item, now_ms).await;
@@ -1761,7 +2281,8 @@ impl Engine {
             return Ok(());
         }
         if self.hydra_active() {
-            notifications.extend(self.end_round(item, now_ms).await?);
+            self.hydra_push_with_guard(item, now_ms, notifications)
+                .await?;
             return Ok(());
         }
         notifications.extend(self.end_round(item, now_ms).await?);
@@ -2225,7 +2746,14 @@ impl Engine {
                 .await?;
                 item.arr_command_id = None;
                 item.arr_search_issued_at = None;
-                self.end_round(item, now_ms).await
+                if self.hydra_active() {
+                    let mut notifications = Vec::new();
+                    self.hydra_push_with_guard(item, now_ms, &mut notifications)
+                        .await?;
+                    Ok(notifications)
+                } else {
+                    self.end_round(item, now_ms).await
+                }
             }
             Err(error) => {
                 let detail = serde_json::json!({
@@ -2427,14 +2955,8 @@ impl Engine {
                         notifications.extend(self.arr_search_step(&mut item, now_ms).await?);
                     }
                     RecheckNextStep::HydraPush => {
-                        let guard = self
-                            .guard_checkpoint_before_hydra_push(&mut item, now_ms)
+                        self.hydra_push_with_guard(&mut item, now_ms, &mut notifications)
                             .await?;
-                        notifications.extend(guard.notifications);
-                        if !guard.stopped {
-                            // Hydra push executes in Task 15.
-                            notifications.extend(self.end_round(&mut item, now_ms).await?);
-                        }
                     }
                 }
             }
