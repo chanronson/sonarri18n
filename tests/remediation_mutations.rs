@@ -13,6 +13,7 @@ use sonarri18n::arr::{
 };
 use sonarri18n::config::{Config, EngineMode, HydraConfig, InstanceConfig, InstanceKind};
 use sonarri18n::engine::{DownloadPayload, Engine, ItemNotifyEvent};
+use sonarri18n::evidence::{ReasonCode, Verdict};
 use sonarri18n::probe::ProbeService;
 use sonarri18n::store::{make_item_key, ActionOutcome, ItemState, RemediationStep, Store};
 use std::collections::HashMap;
@@ -99,6 +100,7 @@ struct Observer {
 }
 
 struct StubState {
+    languages_result: Option<Result<Vec<ArrLanguage>, ArrError>>,
     queue: Vec<QueueItem>,
     history_exact: Option<Result<HistoryPage, ArrError>>,
     history_pages: HashMap<u32, HistoryPage>,
@@ -120,6 +122,7 @@ struct StubState {
 impl Default for StubState {
     fn default() -> Self {
         StubState {
+            languages_result: None,
             queue: Vec::new(),
             history_exact: None,
             history_pages: HashMap::new(),
@@ -179,6 +182,10 @@ impl StubArrClient {
         self.observed.lock().unwrap().clone()
     }
 
+    fn set_languages_result(&self, result: Option<Result<Vec<ArrLanguage>, ArrError>>) {
+        self.state.lock().unwrap().languages_result = result;
+    }
+
     fn reset_calls(&self) {
         let mut state = self.state.lock().unwrap();
         state.history_calls.clear();
@@ -231,7 +238,10 @@ impl ArrClient for StubArrClient {
     }
 
     async fn languages(&self) -> Result<Vec<ArrLanguage>, ArrError> {
-        Ok(Vec::new())
+        match &self.state.lock().unwrap().languages_result {
+            Some(result) => result.clone(),
+            None => Ok(Vec::new()),
+        }
     }
 
     async fn quality_profiles(&self) -> Result<Vec<QualityProfile>, ArrError> {
@@ -1236,4 +1246,45 @@ async fn arr_search_persists_command_id_before_poll_and_resumes_without_repost()
             .await,
         1
     );
+}
+
+#[tokio::test]
+async fn incomplete_boot_cache_yields_unknown_and_refresh_restores_derivation() {
+    let env = TestEnv::new(
+        EngineMode::Enforce,
+        InstanceKind::Sonarr,
+        |_| {},
+        |state| {
+            state.languages_result = Some(Err(ArrError::new(
+                ArrErrorKind::Http5xx,
+                Some(500),
+                "HTTP 500",
+            )));
+        },
+    )
+    .await;
+    assert!(!env.engine.cache_complete("sonarr-main"));
+    let p = sonarr_payload();
+    env.accept(&p, NOW).await;
+    let row = env.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::DoneUnknown);
+    assert_eq!(row.verdict, Some(Verdict::Unknown));
+    assert_eq!(row.reason, Some(ReasonCode::NoExpectedLanguage));
+    assert_eq!(row.expected_json, "[]");
+    assert!(env.stub.mark_failed_calls().is_empty());
+    assert!(env.stub.delete_calls().is_empty());
+    assert!(env.stub.search_episodes_calls().is_empty());
+
+    // Endpoint fixed + refresh: derivation works again (config default en).
+    env.stub.set_languages_result(Some(Ok(Vec::new())));
+    assert!(env.engine.refresh_instance_cache("sonarr-main").await);
+    assert!(env.engine.cache_complete("sonarr-main"));
+    let mut p2 = sonarr_payload();
+    p2.file_id = Some(43);
+    p2.download_id = Some("dl-2".to_string());
+    env.accept(&p2, NOW).await;
+    let row = env.item(&p2.item_key).await;
+    assert_eq!(row.expected_json, "[\"en\"]");
+    assert_ne!(row.verdict, Some(Verdict::Unknown));
+    assert_eq!(env.stub.delete_calls().len(), 1);
 }

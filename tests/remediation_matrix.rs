@@ -25,6 +25,7 @@ const JPN_AUDIO: &str = r#"{"streams":[{"codec_type":"audio","tags":{"language":
 #[derive(Default)]
 struct ArrState {
     queue: Vec<QueueItem>,
+    queue_error: Option<ArrError>,
     episodes: HashMap<i64, Vec<Episode>>,
     episode_files: HashMap<i64, EpisodeFile>,
     history: HistoryPage,
@@ -141,7 +142,11 @@ impl ArrClient for ScriptedArr {
         Ok(self.state.lock().unwrap().history.clone())
     }
     async fn queue(&self) -> Result<Vec<QueueItem>, ArrError> {
-        Ok(self.state.lock().unwrap().queue.clone())
+        let state = self.state.lock().unwrap();
+        if let Some(error) = &state.queue_error {
+            return Err(error.clone());
+        }
+        Ok(state.queue.clone())
     }
     async fn mark_failed(&self, _history_id: i64) -> Result<(), ArrError> {
         self.mutate("mark_failed");
@@ -671,4 +676,84 @@ async fn queue_guard_checkpoints_stop_without_attempt_increment() {
         rig.actions(&p.item_key).await.last().unwrap().outcome,
         ActionOutcome::NoOp
     );
+}
+
+#[tokio::test]
+async fn queue_read_error_fails_closed_at_checkpoints_a_and_c() {
+    fn queue_500() -> ArrError {
+        ArrError::new(ArrErrorKind::Http5xx, Some(500), "HTTP 500")
+    }
+    // Checkpoint (a): read error stops like a guard hit, no attempt increment.
+    let rig = matrix_rig(true, false, false, |_| {}).await;
+    rig.arr.state.lock().unwrap().queue_error = Some(queue_500());
+    let p = rig.payload();
+    rig.accept().await;
+    let row = rig.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::WaitingAction);
+    assert_eq!(row.remediation_attempts, 0);
+    assert_eq!(row.guard_stops, 1);
+    assert_eq!(row.current_step, None);
+    assert_eq!(row.next_action_at, Some(NOW + 1_800_000));
+    assert!(rig.arr.mutating_calls().is_empty());
+    let actions = rig.actions(&p.item_key).await;
+    assert_eq!(actions.last().unwrap().step, "queue_guard_stop");
+    assert!(actions
+        .last()
+        .unwrap()
+        .detail_json
+        .contains("queue_read_error"));
+
+    // Checkpoint (c): preserves final_recheck / recheck_next_step.
+    let rig = matrix_rig(true, false, true, |_| {}).await;
+    let p = rig.payload();
+    rig.accept().await;
+    rig.arr.install_stored_file();
+    rig.arr.state.lock().unwrap().queue_error = Some(queue_500());
+    rig.due_now(&p.item_key).await;
+    rig.arr.clear_mutating();
+    rig.process(&p.item_key, NOW).await;
+    let row = rig.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::WaitingAction);
+    assert_eq!(row.current_step, Some(RemediationStep::FinalRecheck));
+    assert_eq!(row.recheck_next_step, Some(RecheckNextStep::ArrSearch));
+    assert_eq!(row.guard_stops, 1);
+    assert_eq!(row.remediation_attempts, 1);
+    assert_eq!(row.next_action_at, Some(NOW + 1_800_000));
+    assert!(rig.arr.mutating_calls().is_empty());
+    assert_eq!(
+        rig.actions(&p.item_key).await.last().unwrap().step,
+        "queue_guard_stop"
+    );
+}
+
+#[test]
+fn queue_guard_matches_scripted_expected_against_plain_tokens_by_family() {
+    use sonarri18n::engine::queue_guard_hit;
+    use sonarri18n::evidence::ExpectedLanguages;
+    use sonarri18n::lang::ChineseFamily;
+    use std::collections::BTreeSet;
+    let expected = ExpectedLanguages {
+        codes: BTreeSet::from(["zh-hans".to_string()]),
+    };
+    let queue = vec![QueueItem {
+        id: 1,
+        download_id: Some("dl-other".to_string()),
+        title: "Show.ZH.HDTV.x264".to_string(),
+        languages: vec![],
+        status: None,
+    }];
+    assert!(queue_guard_hit(
+        &queue,
+        Some("dl-1"),
+        &expected,
+        ChineseFamily::Macrolanguage,
+        None,
+    ));
+    assert!(!queue_guard_hit(
+        &queue,
+        Some("dl-1"),
+        &expected,
+        ChineseFamily::Strict,
+        None,
+    ));
 }

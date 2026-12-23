@@ -21,7 +21,8 @@ use crate::hydra::{
     HydraQuery,
 };
 use crate::lang::{
-    language_map_from_entries, normalise_language, ChineseFamily, LangCode, LanguageMap,
+    language_map_from_entries, language_matches, normalise_language, ChineseFamily, LangCode,
+    LanguageMap, MatchClass,
 };
 use crate::probe::{title_language_tokens, ProbeCache, ProbeService};
 use crate::redact::{redact, RedactSet};
@@ -30,8 +31,8 @@ use crate::store::{
     ItemRow, ItemSeed, ItemState, NewAction, NotifyDedup, RecheckNextStep, RemediationStep, Store,
     StoreError,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -483,7 +484,11 @@ pub fn queue_guard_hit(
                 guard.insert(code);
             }
         }
-        if guard.iter().any(|code| expected.codes.contains(code)) {
+        if guard.iter().any(|code| {
+            expected.codes.iter().any(|expected_code| {
+                language_matches(expected_code, Some(code), family) == MatchClass::Match
+            })
+        }) {
             return true;
         }
     }
@@ -774,14 +779,21 @@ fn is_absolute_http_url(raw: &str) -> bool {
         .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
 }
 
+#[derive(Default)]
+struct InstanceCaches {
+    language_maps: HashMap<String, LanguageMap>,
+    quality_profiles: HashMap<String, Vec<QualityProfile>>,
+    custom_formats: HashMap<String, Vec<CustomFormat>>,
+    /// Instances whose languages, profiles, and formats all loaded OK.
+    complete: HashSet<String>,
+}
+
 pub struct Engine {
     store: Arc<Store>,
     config: Arc<Config>,
     probe: Arc<ProbeService>,
     arr_clients: HashMap<String, Arc<dyn ArrClient>>,
-    language_maps: HashMap<String, LanguageMap>,
-    quality_profiles: HashMap<String, Vec<QualityProfile>>,
-    custom_formats: HashMap<String, Vec<CustomFormat>>,
+    caches: Arc<Mutex<InstanceCaches>>,
     health_registry: Option<Arc<HealthRegistry>>,
     hydra: Option<Arc<HydraClient>>,
     redactor: Arc<RedactSet>,
@@ -819,7 +831,8 @@ impl Engine {
 
     /// Boots the engine and caches each instance's language map, quality
     /// profiles, and custom formats until restart (§7). Per-instance read
-    /// failures log and leave that cache empty instead of failing startup.
+    /// failures log and leave that cache incomplete instead of failing
+    /// startup; incomplete caches derive no expected language (AG1).
     pub async fn new(
         store: Arc<Store>,
         config: Arc<Config>,
@@ -827,9 +840,7 @@ impl Engine {
         arr_clients: HashMap<String, Arc<dyn ArrClient>>,
     ) -> Result<Self, EngineError> {
         let family = config.language.chinese_family;
-        let mut language_maps = HashMap::new();
-        let mut quality_profiles = HashMap::new();
-        let mut custom_formats = HashMap::new();
+        let mut caches = InstanceCaches::default();
 
         for instance in &config.instances {
             let Some(client) = arr_clients.get(&instance.name) else {
@@ -839,9 +850,11 @@ impl Engine {
                 );
                 continue;
             };
+            let mut complete = true;
             let languages = match client.languages().await {
                 Ok(languages) => languages,
                 Err(error) => {
+                    complete = false;
                     tracing::warn!(
                         instance = %instance.name,
                         error = %error,
@@ -854,7 +867,7 @@ impl Engine {
                 .into_iter()
                 .map(|language| (language.id, language.name))
                 .collect();
-            language_maps.insert(
+            caches.language_maps.insert(
                 instance.name.clone(),
                 language_map_from_entries(&entries, family),
             );
@@ -862,6 +875,7 @@ impl Engine {
             let profiles = match client.quality_profiles().await {
                 Ok(profiles) => profiles,
                 Err(error) => {
+                    complete = false;
                     tracing::warn!(
                         instance = %instance.name,
                         error = %error,
@@ -870,11 +884,14 @@ impl Engine {
                     Vec::new()
                 }
             };
-            quality_profiles.insert(instance.name.clone(), profiles);
+            caches
+                .quality_profiles
+                .insert(instance.name.clone(), profiles);
 
             let formats = match client.custom_formats().await {
                 Ok(formats) => formats,
                 Err(error) => {
+                    complete = false;
                     tracing::warn!(
                         instance = %instance.name,
                         error = %error,
@@ -883,7 +900,10 @@ impl Engine {
                     Vec::new()
                 }
             };
-            custom_formats.insert(instance.name.clone(), formats);
+            caches.custom_formats.insert(instance.name.clone(), formats);
+            if complete {
+                caches.complete.insert(instance.name.clone());
+            }
         }
 
         Ok(Engine {
@@ -891,13 +911,84 @@ impl Engine {
             config,
             probe,
             arr_clients,
-            language_maps,
-            quality_profiles,
-            custom_formats,
+            caches: Arc::new(Mutex::new(caches)),
             health_registry: None,
             hydra: None,
             redactor: Arc::new(RedactSet::empty()),
         })
+    }
+
+    /// True iff languages, profiles, and formats all loaded OK for the
+    /// instance at boot or at the last [`Self::refresh_instance_cache`].
+    pub fn cache_complete(&self, instance: &str) -> bool {
+        self.caches.lock().unwrap().complete.contains(instance)
+    }
+
+    fn cached_language_map(&self, instance: &str) -> Option<LanguageMap> {
+        self.caches
+            .lock()
+            .unwrap()
+            .language_maps
+            .get(instance)
+            .cloned()
+    }
+
+    /// Reloads languages, profiles, and formats for one instance.
+    /// Returns completeness after the refresh; any failure leaves the
+    /// instance incomplete so derivation yields no expected language.
+    pub async fn refresh_instance_cache(&self, instance: &str) -> bool {
+        let family = self.config.language.chinese_family;
+        let Some(client) = self.arr_clients.get(instance).cloned() else {
+            self.caches.lock().unwrap().complete.remove(instance);
+            return false;
+        };
+        let languages = client.languages().await;
+        let profiles = client.quality_profiles().await;
+        let formats = client.custom_formats().await;
+        let mut complete = true;
+        let mut guard = self.caches.lock().unwrap();
+        match languages {
+            Ok(languages) => {
+                let entries: Vec<(i64, String)> = languages
+                    .into_iter()
+                    .map(|language| (language.id, language.name))
+                    .collect();
+                guard.language_maps.insert(
+                    instance.to_string(),
+                    language_map_from_entries(&entries, family),
+                );
+            }
+            Err(error) => {
+                complete = false;
+                tracing::warn!(instance = %instance, error = %error, "cache refresh: languages failed");
+            }
+        }
+        match profiles {
+            Ok(profiles) => {
+                guard
+                    .quality_profiles
+                    .insert(instance.to_string(), profiles);
+            }
+            Err(error) => {
+                complete = false;
+                tracing::warn!(instance = %instance, error = %error, "cache refresh: profiles failed");
+            }
+        }
+        match formats {
+            Ok(formats) => {
+                guard.custom_formats.insert(instance.to_string(), formats);
+            }
+            Err(error) => {
+                complete = false;
+                tracing::warn!(instance = %instance, error = %error, "cache refresh: formats failed");
+            }
+        }
+        if complete {
+            guard.complete.insert(instance.to_string());
+        } else {
+            guard.complete.remove(instance);
+        }
+        complete
     }
 
     async fn file_identity(&self, payload: &DownloadPayload) -> FileIdentity {
@@ -1039,21 +1130,27 @@ impl Engine {
         if !self.arr_clients.contains_key(&payload.instance) {
             return Err(EngineError::MissingArrClient(payload.instance.clone()));
         }
-        let empty_map = LanguageMap::default();
-        let language_map = self
-            .language_maps
-            .get(&payload.instance)
-            .unwrap_or(&empty_map);
-        let profiles = self
-            .quality_profiles
-            .get(&payload.instance)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let formats = self
-            .custom_formats
-            .get(&payload.instance)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let (language_map, profiles, formats, cache_complete) = {
+            let guard = self.caches.lock().unwrap();
+            (
+                guard
+                    .language_maps
+                    .get(&payload.instance)
+                    .cloned()
+                    .unwrap_or_default(),
+                guard
+                    .quality_profiles
+                    .get(&payload.instance)
+                    .cloned()
+                    .unwrap_or_default(),
+                guard
+                    .custom_formats
+                    .get(&payload.instance)
+                    .cloned()
+                    .unwrap_or_default(),
+                guard.complete.contains(&payload.instance),
+            )
+        };
         let profile = payload
             .quality_profile_id
             .and_then(|id| profiles.iter().find(|profile| profile.id == id));
@@ -1065,14 +1162,23 @@ impl Engine {
             title: payload.title.clone(),
             original_language: payload.original_language.clone(),
         };
-        let derivation = derive_languages(
-            &input,
-            profile,
-            formats,
-            language_map,
-            &self.config,
-            instance,
-        );
+        // Incomplete cache: never fall back to config defaults (AG1).
+        // expected=None flows to Unknown(no_expected_language).
+        let derivation = if cache_complete {
+            derive_languages(
+                &input,
+                profile,
+                &formats,
+                &language_map,
+                &self.config,
+                instance,
+            )
+        } else {
+            DerivationResult {
+                expected: None,
+                check_mode: resolve_check_mode(&input, &self.config, instance),
+            }
+        };
         let expected_json = expected_to_json(derivation.expected.as_ref());
         let identity = self.file_identity(payload).await;
         let fingerprint = identity.file_fingerprint.clone().unwrap_or_default();
@@ -1319,7 +1425,8 @@ impl Engine {
     ) -> Result<ProcessResult, EngineError> {
         let expected = expected_from_json(&item.expected_json)?;
         let path = item.path.clone().unwrap_or_default();
-        let language_map = self.language_maps.get(&item.instance);
+        let owned_map = self.cached_language_map(&item.instance);
+        let language_map = owned_map.as_ref();
         let cache: Arc<dyn ProbeCache> = self.store.clone();
         let outcome = self
             .probe
@@ -1659,27 +1766,41 @@ impl Engine {
     ) -> Result<GuardDecision, EngineError> {
         let expected = expected_from_json(&item.expected_json)?;
         let client = self.arr_client(&item.instance)?;
-        let queue = match client.queue().await {
-            Ok(queue) => queue,
+        // Fail closed: a queue read error stops exactly like a guard hit
+        // (guard_stops += 1, steps preserved, cooldown, termination at 3).
+        #[derive(PartialEq)]
+        enum GuardOutcome {
+            Miss,
+            Hit,
+            ReadError,
+        }
+        let family = self.config.language.chinese_family;
+        let owned_map = self.cached_language_map(&item.instance);
+        let outcome = match client.queue().await {
+            Ok(queue) => {
+                if queue_guard_hit(
+                    &queue,
+                    item.download_id.as_deref(),
+                    &expected,
+                    family,
+                    owned_map.as_ref(),
+                ) {
+                    GuardOutcome::Hit
+                } else {
+                    GuardOutcome::Miss
+                }
+            }
             Err(error) => {
                 tracing::warn!(
                     instance = %item.instance,
                     item = %item.item_key,
                     error = %error,
-                    "queue guard read failed; continuing without guard stop"
+                    "queue guard read failed; failing closed with guard stop"
                 );
-                Vec::new()
+                GuardOutcome::ReadError
             }
         };
-        let family = self.config.language.chinese_family;
-        let language_map = self.language_maps.get(&item.instance);
-        if !queue_guard_hit(
-            &queue,
-            item.download_id.as_deref(),
-            &expected,
-            family,
-            language_map,
-        ) {
+        if outcome == GuardOutcome::Miss {
             return Ok(GuardDecision {
                 stopped: false,
                 notifications: Vec::new(),
@@ -1692,6 +1813,10 @@ impl Engine {
             "download_id": item.download_id.clone(),
             "guard_stops": item.guard_stops,
             "probe_retries": item.probe_retries,
+            "reason": match outcome {
+                GuardOutcome::ReadError => "queue_read_error",
+                _ => "queue_hit",
+            },
         });
         self.insert_enforce_action(
             item,
@@ -1903,7 +2028,8 @@ impl Engine {
         let excluded = build_excluded_candidates(&actions);
         let expected = expected_from_json(&item.expected_json)?;
         let empty_map = LanguageMap::default();
-        let map = self.language_maps.get(&item.instance).unwrap_or(&empty_map);
+        let owned_map = self.cached_language_map(&item.instance);
+        let map = owned_map.as_ref().unwrap_or(&empty_map);
         let candidates = match hydra.search_many(&queries, Some(map)).await {
             Ok(candidates) => candidates,
             Err(error) => {
