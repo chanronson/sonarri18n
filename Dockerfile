@@ -1,17 +1,27 @@
 # syntax=docker/dockerfile:1
-# Skeleton image definition; final pinned digests and ffprobe install are
-# completed in the Docker packaging task.
-FROM rust:1-alpine AS build
+# Multi-arch (linux/amd64, linux/arm64): static musl binary + pinned static ffprobe
+# on a pinned debian:trixie-slim runtime. §8.3, §15.
+
+FROM rust:1.97.1-alpine@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 AS build
+RUN apk add --no-cache build-base perl
 WORKDIR /src
 COPY Cargo.toml ./
+COPY Cargo.lock ./
 COPY src ./src
-RUN cargo build --release
+COPY migrations ./migrations
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked && mkdir -p /out && cp /src/target/release/sonarri18n /out/sonarri18n
 
-FROM debian:trixie-slim
-RUN useradd --uid 10001 --create-home sonarri18n \
+FROM mwader/static-ffmpeg:9.1-1@sha256:52d9dd0ea1d6521e6205634f27bb187860b1c5a4bb8f7f1279aded27184ae138 AS ffmpeg
+
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+RUN groupadd --gid 10001 sonarri18n \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin sonarri18n \
     && mkdir -p /data \
     && chown 10001:10001 /data
-COPY --from=build /src/target/release/sonarri18n /usr/local/bin/sonarri18n
+COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
+COPY --from=build /out/sonarri18n /usr/local/bin/sonarri18n
 USER 10001
 VOLUME ["/data"]
 EXPOSE 8080
