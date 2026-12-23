@@ -1,0 +1,35 @@
+{
+  "channel": {
+    "item": [
+      {
+        "title": "Show S01E01 BADDATE 1080p",
+        "size": 100,
+        "pubDate": "not-a-date",
+        "link": "https://hydra.example/get/bad.nzb",
+        "guid": "guid-bad-date",
+        "newznab:attr": [
+          { "name": "language", "value": "en" }
+        ]
+      },
+      {
+        "title": "Show S01E01 NODATE 1080p",
+        "size": 200,
+        "link": "https://hydra.example/get/nodate.nzb",
+        "guid": "guid-no-date",
+        "newznab:attr": [
+          { "name": "language", "value": "en" }
+        ]
+      },
+      {
+        "title": "Show S01E01 OKDATE 1080p",
+        "size": 300,
+        "pubDate": "Wed, 01 Jan 2025 12:00:00 +0000",
+        "link": "https://hydra.example/get/ok.nzb",
+        "guid": "guid-ok-date",
+        "newznab:attr": [
+          { "name": "language", "value": "en" }
+        ]
+      }
+    ]
+  }
+}

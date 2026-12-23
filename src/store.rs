@@ -1,0 +1,1138 @@
+//! SQLite ledger: schema, leases, transitions, notify dedup, probe cache (§13).
+
+use crate::config::InstanceKind;
+use crate::evidence::{CheckMode, EvidenceSource, ReasonCode, Verdict};
+use crate::probe::{ProbeCache, ProbeCacheKey, ProbeError, ProbeOutcome};
+use async_trait::async_trait;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+use sqlx::{Row, SqlitePool};
+use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("store SQLx error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("store JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("store invalid value: {0}")]
+    Invalid(String),
+}
+
+fn invalid(message: impl Into<String>) -> StoreError {
+    StoreError::Invalid(message.into())
+}
+
+/// Lifecycle state stored verbatim PascalCase (§9.3 stored literals).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ItemState {
+    Pending,
+    InProgress,
+    WaitingAction,
+    DonePass,
+    DoneUnknown,
+    DoneExhausted,
+    DoneManual,
+    DoneGone,
+    WouldRemediate,
+}
+
+impl ItemState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ItemState::Pending => "Pending",
+            ItemState::InProgress => "InProgress",
+            ItemState::WaitingAction => "WaitingAction",
+            ItemState::DonePass => "DonePass",
+            ItemState::DoneUnknown => "DoneUnknown",
+            ItemState::DoneExhausted => "DoneExhausted",
+            ItemState::DoneManual => "DoneManual",
+            ItemState::DoneGone => "DoneGone",
+            ItemState::WouldRemediate => "WouldRemediate",
+        }
+    }
+}
+
+impl fmt::Display for ItemState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ItemState {
+    type Err = StoreError;
+    fn from_str(s: &str) -> Result<Self, StoreError> {
+        Ok(match s {
+            "Pending" => ItemState::Pending,
+            "InProgress" => ItemState::InProgress,
+            "WaitingAction" => ItemState::WaitingAction,
+            "DonePass" => ItemState::DonePass,
+            "DoneUnknown" => ItemState::DoneUnknown,
+            "DoneExhausted" => ItemState::DoneExhausted,
+            "DoneManual" => ItemState::DoneManual,
+            "DoneGone" => ItemState::DoneGone,
+            "WouldRemediate" => ItemState::WouldRemediate,
+            other => return Err(invalid(format!("unknown item state {other:?}"))),
+        })
+    }
+}
+
+/// In-flight remediation step (§9.5.1); SQL strings are snake_case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemediationStep {
+    MarkFailed,
+    DeleteFile,
+    ArrSearch,
+    HydraPush,
+    FinalRecheck,
+}
+
+impl RemediationStep {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RemediationStep::MarkFailed => "mark_failed",
+            RemediationStep::DeleteFile => "delete_file",
+            RemediationStep::ArrSearch => "arr_search",
+            RemediationStep::HydraPush => "hydra_push",
+            RemediationStep::FinalRecheck => "final_recheck",
+        }
+    }
+}
+
+impl fmt::Display for RemediationStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RemediationStep {
+    type Err = StoreError;
+    fn from_str(s: &str) -> Result<Self, StoreError> {
+        Ok(match s {
+            "mark_failed" => RemediationStep::MarkFailed,
+            "delete_file" => RemediationStep::DeleteFile,
+            "arr_search" => RemediationStep::ArrSearch,
+            "hydra_push" => RemediationStep::HydraPush,
+            "final_recheck" => RemediationStep::FinalRecheck,
+            other => return Err(invalid(format!("unknown remediation step {other:?}"))),
+        })
+    }
+}
+
+/// Ladder step to run after a successful `final_recheck` (§9.5.1).
+/// `Option::None` writes SQL `NULL`, never `""` or `"null"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecheckNextStep {
+    MarkFailed,
+    DeleteFile,
+    ArrSearch,
+    HydraPush,
+}
+
+impl RecheckNextStep {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RecheckNextStep::MarkFailed => "mark_failed",
+            RecheckNextStep::DeleteFile => "delete_file",
+            RecheckNextStep::ArrSearch => "arr_search",
+            RecheckNextStep::HydraPush => "hydra_push",
+        }
+    }
+    pub fn to_remediation_step(&self) -> RemediationStep {
+        match self {
+            RecheckNextStep::MarkFailed => RemediationStep::MarkFailed,
+            RecheckNextStep::DeleteFile => RemediationStep::DeleteFile,
+            RecheckNextStep::ArrSearch => RemediationStep::ArrSearch,
+            RecheckNextStep::HydraPush => RemediationStep::HydraPush,
+        }
+    }
+}
+
+impl fmt::Display for RecheckNextStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RecheckNextStep {
+    type Err = StoreError;
+    fn from_str(s: &str) -> Result<Self, StoreError> {
+        Ok(match s {
+            "mark_failed" => RecheckNextStep::MarkFailed,
+            "delete_file" => RecheckNextStep::DeleteFile,
+            "arr_search" => RecheckNextStep::ArrSearch,
+            "hydra_push" => RecheckNextStep::HydraPush,
+            other => return Err(invalid(format!("unknown recheck next step {other:?}"))),
+        })
+    }
+}
+
+impl From<RemediationStep> for Option<RecheckNextStep> {
+    fn from(step: RemediationStep) -> Self {
+        match step {
+            RemediationStep::MarkFailed => Some(RecheckNextStep::MarkFailed),
+            RemediationStep::DeleteFile => Some(RecheckNextStep::DeleteFile),
+            RemediationStep::ArrSearch => Some(RecheckNextStep::ArrSearch),
+            RemediationStep::HydraPush => Some(RecheckNextStep::HydraPush),
+            RemediationStep::FinalRecheck => None,
+        }
+    }
+}
+
+/// Action outcome (§9.5.1 plus `all_replacements_wrong` / `no_grab`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionOutcome {
+    Success,
+    Rejected,
+    Error,
+    NoOp,
+    Intent,
+    AllReplacementsWrong,
+    NoGrab,
+}
+
+impl ActionOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ActionOutcome::Success => "success",
+            ActionOutcome::Rejected => "rejected",
+            ActionOutcome::Error => "error",
+            ActionOutcome::NoOp => "no_op",
+            ActionOutcome::Intent => "intent",
+            ActionOutcome::AllReplacementsWrong => "all_replacements_wrong",
+            ActionOutcome::NoGrab => "no_grab",
+        }
+    }
+}
+
+impl fmt::Display for ActionOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ActionOutcome {
+    type Err = StoreError;
+    fn from_str(s: &str) -> Result<Self, StoreError> {
+        Ok(match s {
+            "success" => ActionOutcome::Success,
+            "rejected" => ActionOutcome::Rejected,
+            "error" => ActionOutcome::Error,
+            "no_op" => ActionOutcome::NoOp,
+            "intent" => ActionOutcome::Intent,
+            "all_replacements_wrong" => ActionOutcome::AllReplacementsWrong,
+            "no_grab" => ActionOutcome::NoGrab,
+            other => return Err(invalid(format!("unknown action outcome {other:?}"))),
+        })
+    }
+}
+
+fn kind_str(kind: InstanceKind) -> &'static str {
+    match kind {
+        InstanceKind::Sonarr => "sonarr",
+        InstanceKind::Radarr => "radarr",
+    }
+}
+
+fn parse_kind(s: &str) -> Result<InstanceKind, StoreError> {
+    match s {
+        "sonarr" => Ok(InstanceKind::Sonarr),
+        "radarr" => Ok(InstanceKind::Radarr),
+        other => Err(invalid(format!("unknown instance kind {other:?}"))),
+    }
+}
+
+/// `instance|kind|media_id|sorted(episode_ids).join(",")` (§9.5).
+/// Duplicate episode ids collapse after sorting.
+pub fn make_item_key(
+    instance_name: &str,
+    kind: InstanceKind,
+    media_id: i64,
+    episode_ids: &[i64],
+) -> String {
+    let mut ids: Vec<i64> = episode_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let joined = ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{}|{}|{}|{}",
+        instance_name,
+        kind_str(kind),
+        media_id,
+        joined
+    )
+}
+
+/// Local-stat fingerprint: `L|instance|kind|file_id|path|size|mtime_ns|inode|ctime_ns` (§9.4).
+#[allow(clippy::too_many_arguments)]
+pub fn local_fingerprint(
+    instance: &str,
+    kind: InstanceKind,
+    file_id: i64,
+    path: &str,
+    size: i64,
+    mtime_ns: i64,
+    inode: i64,
+    ctime_ns: i64,
+) -> String {
+    format!(
+        "L|{}|{}|{}|{}|{}|{}|{}|{}",
+        instance,
+        kind_str(kind),
+        file_id,
+        path,
+        size,
+        mtime_ns,
+        inode,
+        ctime_ns
+    )
+}
+
+/// *arr-reported fingerprint: `A|instance|kind|file_id|path|size|mtime`
+/// when size and mtime are both present, else size only (§9.4).
+pub fn arr_fingerprint(
+    instance: &str,
+    kind: InstanceKind,
+    file_id: i64,
+    path: &str,
+    size: Option<i64>,
+    mtime: Option<i64>,
+) -> String {
+    let mut out = format!("A|{}|{}|{}|{}", instance, kind_str(kind), file_id, path);
+    if let Some(size) = size {
+        out.push_str(&format!("|{size}"));
+        if let Some(mtime) = mtime {
+            out.push_str(&format!("|{mtime}"));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemRow {
+    pub pk: i64,
+    pub item_key: String,
+    pub instance: String,
+    pub kind: InstanceKind,
+    pub media_id: i64,
+    pub title: String,
+    pub episode_label: Option<String>,
+    pub episode_ids_json: String,
+    pub file_id: Option<i64>,
+    pub download_id: Option<String>,
+    pub history_id: Option<i64>,
+    pub path: Option<String>,
+    pub size: Option<i64>,
+    pub mtime_ns: Option<i64>,
+    pub inode: Option<i64>,
+    pub ctime_ns: Option<i64>,
+    pub file_fingerprint: Option<String>,
+    pub expected_json: String,
+    pub check_mode: CheckMode,
+    pub verdict: Option<Verdict>,
+    pub reason: Option<ReasonCode>,
+    pub evidence_source: Option<EvidenceSource>,
+    pub corroboration_json: Option<String>,
+    pub state: ItemState,
+    pub probe_retries: u32,
+    pub remediation_attempts: u32,
+    pub guard_stops: u32,
+    pub next_action_at: Option<i64>,
+    pub current_step: Option<RemediationStep>,
+    pub recheck_next_step: Option<RecheckNextStep>,
+    pub arr_command_id: Option<i64>,
+    pub arr_search_issued_at: Option<i64>,
+    pub round_started_at: Option<i64>,
+    pub annotation: Option<String>,
+    /// Set when derivation ran against an incomplete boot cache (or the
+    /// real quality profile could not be resolved at revival); terminal
+    /// Unknowns carrying it are revived once derivation can complete.
+    pub cache_incomplete: bool,
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<i64>,
+    pub first_seen_at: i64,
+    pub updated_at: i64,
+}
+
+/// Insert payload for `upsert_item`. On conflict by `item_key` only the
+/// identity/file/expected/annotation columns refresh; counters, verdict,
+/// state, resume steps, and lease of the existing row are preserved
+/// (use `save_item` / `apply_new_file_identity` for those transitions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemSeed {
+    pub item_key: String,
+    pub instance: String,
+    pub kind: InstanceKind,
+    pub media_id: i64,
+    pub title: String,
+    pub episode_label: Option<String>,
+    pub episode_ids_json: String,
+    pub file_id: Option<i64>,
+    pub download_id: Option<String>,
+    pub history_id: Option<i64>,
+    pub path: Option<String>,
+    pub size: Option<i64>,
+    pub mtime_ns: Option<i64>,
+    pub inode: Option<i64>,
+    pub ctime_ns: Option<i64>,
+    pub file_fingerprint: Option<String>,
+    pub expected_json: String,
+    pub check_mode: CheckMode,
+    pub verdict: Option<Verdict>,
+    pub reason: Option<ReasonCode>,
+    pub evidence_source: Option<EvidenceSource>,
+    pub corroboration_json: Option<String>,
+    pub state: ItemState,
+    pub next_action_at: Option<i64>,
+    pub annotation: Option<String>,
+    pub cache_incomplete: bool,
+}
+
+/// Complete current-file identity for `apply_new_file_identity`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub file_id: Option<i64>,
+    pub download_id: Option<String>,
+    pub history_id: Option<i64>,
+    pub path: Option<String>,
+    pub size: Option<i64>,
+    pub mtime_ns: Option<i64>,
+    pub inode: Option<i64>,
+    pub ctime_ns: Option<i64>,
+    pub file_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCheckRow {
+    pub file_fingerprint: String,
+    pub item_pk: i64,
+    pub verdict: Option<Verdict>,
+    pub reason: Option<ReasonCode>,
+    pub evidence_source: Option<EvidenceSource>,
+    pub corroboration_json: Option<String>,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionRow {
+    pub id: i64,
+    pub item_pk: i64,
+    pub attempt_no: u32,
+    pub step: String,
+    pub outcome: ActionOutcome,
+    pub detail_json: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAction {
+    pub item_pk: i64,
+    pub attempt_no: u32,
+    pub step: String,
+    pub outcome: ActionOutcome,
+    pub detail_json: String,
+    pub at: i64,
+}
+
+/// Outbound-notify dedup tuple (§14 pinned values; engine passes them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyDedup {
+    pub item_key: String,
+    pub state: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeCacheRow {
+    pub cache_key: String,
+    pub result_json: String,
+    pub ffprobe_version: String,
+    pub probed_at: i64,
+}
+
+const ITEM_COLUMNS: &str = "pk, item_key, instance, kind, media_id, title, episode_label, \
+    episode_ids_json, file_id, download_id, history_id, path, size, mtime_ns, inode, ctime_ns, \
+    file_fingerprint, expected_json, check_mode, verdict, reason, evidence_source, \
+    corroboration_json, state, probe_retries, remediation_attempts, guard_stops, next_action_at, \
+    current_step, recheck_next_step, arr_command_id, arr_search_issued_at, round_started_at, \
+    annotation, cache_incomplete, lease_owner, lease_expires_at, first_seen_at, updated_at";
+
+fn enum_text<T: Serialize>(value: &Option<T>) -> Option<String> {
+    value.as_ref().map(|v| {
+        serde_json::to_string(v)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string()
+    })
+}
+
+fn parse_verdict(s: Option<String>) -> Result<Option<Verdict>, StoreError> {
+    match s {
+        None => Ok(None),
+        Some(text) => Ok(Some(
+            serde_json::from_str(&format!("\"{text}\""))
+                .map_err(|_| invalid(format!("unknown verdict {text:?}")))?,
+        )),
+    }
+}
+
+fn parse_reason(s: Option<String>) -> Result<Option<ReasonCode>, StoreError> {
+    match s {
+        None => Ok(None),
+        Some(text) => Ok(Some(
+            serde_json::from_str(&format!("\"{text}\""))
+                .map_err(|_| invalid(format!("unknown reason code {text:?}")))?,
+        )),
+    }
+}
+
+fn parse_evidence_source(s: Option<String>) -> Result<Option<EvidenceSource>, StoreError> {
+    match s {
+        None => Ok(None),
+        Some(text) => Ok(Some(
+            serde_json::from_str(&format!("\"{text}\""))
+                .map_err(|_| invalid(format!("unknown evidence source {text:?}")))?,
+        )),
+    }
+}
+
+fn parse_check_mode(s: String) -> Result<CheckMode, StoreError> {
+    serde_json::from_str(&format!("\"{s}\""))
+        .map_err(|_| invalid(format!("unknown check mode {s:?}")))
+}
+
+fn to_u32(value: i64, column: &str) -> Result<u32, StoreError> {
+    u32::try_from(value).map_err(|_| invalid(format!("column {column} out of range: {value}")))
+}
+
+fn item_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ItemRow, StoreError> {
+    let get = |name: &str| row.try_get::<Option<String>, _>(name);
+    let current_step_text: Option<String> = get("current_step")?;
+    let recheck_text: Option<String> = get("recheck_next_step")?;
+    Ok(ItemRow {
+        pk: row.try_get("pk")?,
+        item_key: row.try_get("item_key")?,
+        instance: row.try_get("instance")?,
+        kind: parse_kind(&row.try_get::<String, _>("kind")?)?,
+        media_id: row.try_get("media_id")?,
+        title: row.try_get("title")?,
+        episode_label: row.try_get("episode_label")?,
+        episode_ids_json: row.try_get("episode_ids_json")?,
+        file_id: row.try_get("file_id")?,
+        download_id: row.try_get("download_id")?,
+        history_id: row.try_get("history_id")?,
+        path: row.try_get("path")?,
+        size: row.try_get("size")?,
+        mtime_ns: row.try_get("mtime_ns")?,
+        inode: row.try_get("inode")?,
+        ctime_ns: row.try_get("ctime_ns")?,
+        file_fingerprint: row.try_get("file_fingerprint")?,
+        expected_json: row.try_get("expected_json")?,
+        check_mode: parse_check_mode(row.try_get("check_mode")?)?,
+        verdict: parse_verdict(row.try_get("verdict")?)?,
+        reason: parse_reason(row.try_get("reason")?)?,
+        evidence_source: parse_evidence_source(row.try_get("evidence_source")?)?,
+        corroboration_json: row.try_get("corroboration_json")?,
+        state: ItemState::from_str(&row.try_get::<String, _>("state")?)?,
+        probe_retries: to_u32(row.try_get("probe_retries")?, "probe_retries")?,
+        remediation_attempts: to_u32(row.try_get("remediation_attempts")?, "remediation_attempts")?,
+        guard_stops: to_u32(row.try_get("guard_stops")?, "guard_stops")?,
+        next_action_at: row.try_get("next_action_at")?,
+        current_step: match current_step_text {
+            None => None,
+            Some(text) => Some(RemediationStep::from_str(&text)?),
+        },
+        recheck_next_step: match recheck_text {
+            None => None,
+            Some(text) => Some(RecheckNextStep::from_str(&text)?),
+        },
+        arr_command_id: row.try_get("arr_command_id")?,
+        arr_search_issued_at: row.try_get("arr_search_issued_at")?,
+        round_started_at: row.try_get("round_started_at")?,
+        annotation: row.try_get("annotation")?,
+        cache_incomplete: row.try_get::<i64, _>("cache_incomplete")? != 0,
+        lease_owner: row.try_get("lease_owner")?,
+        lease_expires_at: row.try_get("lease_expires_at")?,
+        first_seen_at: row.try_get("first_seen_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    pool: SqlitePool,
+}
+
+impl Store {
+    pub async fn open(path: &Path) -> Result<Store, StoreError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = SqlitePool::connect_with(options).await?;
+        // Embedded migration (0001_init); every statement is idempotent
+        // (`IF NOT EXISTS`) so re-opening an existing ledger is a no-op.
+        sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
+            .execute(&pool)
+            .await?;
+        // Migration 0002 (cache_incomplete): ALTER TABLE is not repeatable,
+        // so apply it only when the column is absent (pre-0002 ledgers).
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('items')")
+                .fetch_all(&pool)
+                .await?;
+        if !columns.iter().any(|name| name == "cache_incomplete") {
+            sqlx::raw_sql(include_str!("../migrations/0002_cache_incomplete.sql"))
+                .execute(&pool)
+                .await?;
+        }
+        Ok(Store { pool })
+    }
+
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Claim under an explicit `BEGIN IMMEDIATE` transaction (§9.5):
+    /// the write lock is taken before the UPDATE so a concurrent claim
+    /// waits and then sees 0 rows updated instead of failing with
+    /// `SQLITE_BUSY` on a deferred lock upgrade. Exactly one row
+    /// updated means the claim succeeded.
+    pub async fn claim_item(
+        &self,
+        item_key: &str,
+        lease_owner: &str,
+        now_ms: i64,
+        lease_secs: i64,
+    ) -> Result<bool, StoreError> {
+        let expires = now_ms.saturating_add(lease_secs.saturating_mul(1000));
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE items SET state='InProgress', lease_owner=?, lease_expires_at=?, updated_at=? \
+             WHERE item_key=? AND (state != 'InProgress' OR lease_expires_at < ?)",
+        )
+        .bind(lease_owner)
+        .bind(expires)
+        .bind(now_ms)
+        .bind(item_key)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Release the lease before a durable wait (§9.5): an `InProgress`
+    /// row moves to `WaitingAction`; terminal/other states keep their
+    /// state and only lose the lease fields.
+    pub async fn release_lease(&self, item_key: &str, now_ms: i64) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE items SET state=CASE WHEN state='InProgress' THEN 'WaitingAction' ELSE state END, \
+             lease_owner=NULL, lease_expires_at=NULL, updated_at=? WHERE item_key=?",
+        )
+        .bind(now_ms)
+        .bind(item_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_item(&self, seed: &ItemSeed, now_ms: i64) -> Result<ItemRow, StoreError> {
+        sqlx::query(
+            "INSERT INTO items (item_key, instance, kind, media_id, title, episode_label, \
+             episode_ids_json, file_id, download_id, history_id, path, size, mtime_ns, inode, \
+             ctime_ns, file_fingerprint, expected_json, check_mode, verdict, reason, \
+             evidence_source, corroboration_json, state, next_action_at, annotation, cache_incomplete, \
+             first_seen_at, updated_at) \
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+             ON CONFLICT(item_key) DO UPDATE SET \
+             instance=excluded.instance, kind=excluded.kind, media_id=excluded.media_id, \
+             title=excluded.title, episode_label=excluded.episode_label, \
+             episode_ids_json=excluded.episode_ids_json, file_id=excluded.file_id, \
+             download_id=excluded.download_id, history_id=excluded.history_id, \
+             path=excluded.path, size=excluded.size, mtime_ns=excluded.mtime_ns, \
+             inode=excluded.inode, ctime_ns=excluded.ctime_ns, \
+             file_fingerprint=excluded.file_fingerprint, expected_json=excluded.expected_json, \
+             check_mode=excluded.check_mode, annotation=excluded.annotation, cache_incomplete=excluded.cache_incomplete, \
+             updated_at=excluded.updated_at",
+        )
+        .bind(&seed.item_key)
+        .bind(&seed.instance)
+        .bind(kind_str(seed.kind))
+        .bind(seed.media_id)
+        .bind(&seed.title)
+        .bind(&seed.episode_label)
+        .bind(&seed.episode_ids_json)
+        .bind(seed.file_id)
+        .bind(&seed.download_id)
+        .bind(seed.history_id)
+        .bind(&seed.path)
+        .bind(seed.size)
+        .bind(seed.mtime_ns)
+        .bind(seed.inode)
+        .bind(seed.ctime_ns)
+        .bind(&seed.file_fingerprint)
+        .bind(&seed.expected_json)
+        .bind(enum_text(&Some(seed.check_mode)).unwrap_or_default())
+        .bind(enum_text(&seed.verdict))
+        .bind(enum_text(&seed.reason))
+        .bind(enum_text(&seed.evidence_source))
+        .bind(&seed.corroboration_json)
+        .bind(seed.state.as_str())
+        .bind(seed.next_action_at)
+        .bind(&seed.annotation)
+        .bind(seed.cache_incomplete as i64)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?;
+        self.get_item(&seed.item_key)
+            .await?
+            .ok_or_else(|| invalid("upserted item missing after insert"))
+    }
+
+    pub async fn get_item(&self, item_key: &str) -> Result<Option<ItemRow>, StoreError> {
+        let row = sqlx::query(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items WHERE item_key=?"
+        ))
+        .bind(item_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(item_from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_item_by_pk(&self, pk: i64) -> Result<Option<ItemRow>, StoreError> {
+        let row = sqlx::query(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE pk=?"))
+            .bind(pk)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => Ok(Some(item_from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn bind_item<'a>(
+        mut query: sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>>,
+        item: &'a ItemRow,
+        now_ms: i64,
+    ) -> sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>> {
+        query = query
+            .bind(&item.item_key)
+            .bind(&item.instance)
+            .bind(kind_str(item.kind))
+            .bind(item.media_id)
+            .bind(&item.title)
+            .bind(&item.episode_label)
+            .bind(&item.episode_ids_json)
+            .bind(item.file_id)
+            .bind(&item.download_id)
+            .bind(item.history_id)
+            .bind(&item.path)
+            .bind(item.size)
+            .bind(item.mtime_ns)
+            .bind(item.inode)
+            .bind(item.ctime_ns)
+            .bind(&item.file_fingerprint)
+            .bind(&item.expected_json)
+            .bind(enum_text(&Some(item.check_mode)).unwrap_or_default())
+            .bind(enum_text(&item.verdict))
+            .bind(enum_text(&item.reason))
+            .bind(enum_text(&item.evidence_source))
+            .bind(&item.corroboration_json)
+            .bind(item.state.as_str())
+            .bind(item.probe_retries as i64)
+            .bind(item.remediation_attempts as i64)
+            .bind(item.guard_stops as i64)
+            .bind(item.next_action_at)
+            .bind(item.current_step.map(|s| s.as_str().to_string()))
+            .bind(item.recheck_next_step.map(|s| s.as_str().to_string()))
+            .bind(item.arr_command_id)
+            .bind(item.arr_search_issued_at)
+            .bind(item.round_started_at)
+            .bind(&item.annotation)
+            .bind(item.cache_incomplete as i64)
+            .bind(&item.lease_owner)
+            .bind(item.lease_expires_at)
+            .bind(now_ms)
+            .bind(item.pk);
+        query
+    }
+
+    async fn update_item_row(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        item: &ItemRow,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let query = Self::bind_item(
+            sqlx::query(
+                "UPDATE items SET item_key=?, instance=?, kind=?, media_id=?, title=?, \
+                 episode_label=?, episode_ids_json=?, file_id=?, download_id=?, history_id=?, \
+                 path=?, size=?, mtime_ns=?, inode=?, ctime_ns=?, file_fingerprint=?, \
+                 expected_json=?, check_mode=?, verdict=?, reason=?, evidence_source=?, \
+                 corroboration_json=?, state=?, probe_retries=?, remediation_attempts=?, \
+                 guard_stops=?, next_action_at=?, current_step=?, recheck_next_step=?, \
+                 arr_command_id=?, arr_search_issued_at=?, round_started_at=?, annotation=?, \
+                 cache_incomplete=?, lease_owner=?, lease_expires_at=?, updated_at=? WHERE pk=?",
+            ),
+            item,
+            now_ms,
+        );
+        query.execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    pub async fn save_item(&self, item: &ItemRow, now_ms: i64) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        self.update_item_row(&mut tx, item, now_ms).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Update the item and insert the `notify_log` dedup row in one
+    /// transaction. Returns whether the dedup row was new. This is the
+    /// only `notify_log` writer. The transaction needs no
+    /// `BEGIN IMMEDIATE`: its first statement is the UPDATE, so the
+    /// write lock is taken before any read and the dedup insert sees
+    /// a committed or current snapshot only.
+    pub async fn save_item_and_notify(
+        &self,
+        item: &ItemRow,
+        notify: Option<&NotifyDedup>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        self.update_item_row(&mut tx, item, now_ms).await?;
+        let inserted = match notify {
+            None => false,
+            Some(dedup) => {
+                let result = sqlx::query(
+                    "INSERT OR IGNORE INTO notify_log(item_key, state, reason, sent_at) \
+                     VALUES (?,?,?,?)",
+                )
+                .bind(&dedup.item_key)
+                .bind(&dedup.state)
+                .bind(&dedup.reason)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+                result.rows_affected() == 1
+            }
+        };
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    pub async fn list_due_item_keys(&self, now_ms: i64) -> Result<Vec<String>, StoreError> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT item_key FROM items \
+             WHERE state IN ('Pending', 'InProgress', 'WaitingAction') \
+             AND (state = 'Pending' \
+                  OR (state = 'WaitingAction' AND next_action_at <= ?) \
+                  OR (state = 'InProgress' AND lease_expires_at < ?)) \
+             ORDER BY pk",
+        )
+        .bind(now_ms)
+        .bind(now_ms)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_reconciliation_item_keys(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT item_key FROM items WHERE state != 'DoneManual' \
+             AND (lease_owner IS NULL OR lease_expires_at < ?) ORDER BY pk",
+        )
+        .bind(now_ms)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn is_done_gone_eligible(
+        &self,
+        item_key: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE item_key=? \
+             AND (lease_owner IS NULL OR lease_expires_at < ?) \
+             AND current_step IS NULL \
+             AND state IN ('Pending','DonePass','DoneUnknown','DoneExhausted','DoneManual','WouldRemediate'))",
+        )
+        .bind(item_key)
+        .bind(now_ms)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(eligible)
+    }
+
+    /// File-identity transition (§9.5): install the new file columns,
+    /// clear resume/step/command and lease fields, reset `probe_retries`
+    /// and `guard_stops`, keep `remediation_attempts`, state `Pending`.
+    pub async fn apply_new_file_identity(
+        &self,
+        pk: i64,
+        identity: &FileIdentity,
+        now_ms: i64,
+    ) -> Result<ItemRow, StoreError> {
+        let result = sqlx::query(
+            "UPDATE items SET file_id=?, download_id=?, history_id=?, path=?, size=?, \
+             mtime_ns=?, inode=?, ctime_ns=?, file_fingerprint=?, state='Pending', \
+             probe_retries=0, guard_stops=0, next_action_at=NULL, current_step=NULL, \
+             recheck_next_step=NULL, arr_command_id=NULL, arr_search_issued_at=NULL, \
+             lease_owner=NULL, lease_expires_at=NULL, updated_at=? WHERE pk=?",
+        )
+        .bind(identity.file_id)
+        .bind(&identity.download_id)
+        .bind(identity.history_id)
+        .bind(&identity.path)
+        .bind(identity.size)
+        .bind(identity.mtime_ns)
+        .bind(identity.inode)
+        .bind(identity.ctime_ns)
+        .bind(&identity.file_fingerprint)
+        .bind(now_ms)
+        .bind(pk)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(invalid(format!("item pk {pk} not found")));
+        }
+        self.get_item_by_pk(pk)
+            .await?
+            .ok_or_else(|| invalid(format!("item pk {pk} missing after update")))
+    }
+
+    /// Item keys of terminal `DoneUnknown(no_expected_language)` rows
+    /// flagged `cache_incomplete=1` for one instance, in pk order.
+    pub async fn list_cache_incomplete_unknown_keys(
+        &self,
+        instance: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT item_key FROM items WHERE instance=? AND state='DoneUnknown' \
+             AND reason='no_expected_language' AND cache_incomplete=1 ORDER BY pk",
+        )
+        .bind(instance)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(keys)
+    }
+
+    /// Revives one flagged terminal Unknown: back to `Pending`, flag
+    /// cleared, `probe_retries` reset, resume/step/command and lease
+    /// fields cleared, due at `now_ms`; `annotation`,
+    /// `remediation_attempts`, and `guard_stops` are kept. Returns
+    /// whether the row was flipped.
+    pub async fn revive_cache_incomplete_unknown(
+        &self,
+        item_key: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE items SET state='Pending', cache_incomplete=0, probe_retries=0, \
+             next_action_at=?, current_step=NULL, recheck_next_step=NULL, \
+             arr_command_id=NULL, arr_search_issued_at=NULL, round_started_at=NULL, \
+             lease_owner=NULL, lease_expires_at=NULL, updated_at=? \
+             WHERE item_key=? AND state='DoneUnknown' \
+             AND reason='no_expected_language' AND cache_incomplete=1",
+        )
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(item_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn record_file_check(&self, check: &FileCheckRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO file_checks(file_fingerprint, item_pk, verdict, reason, \
+             evidence_source, corroboration_json, at) VALUES (?,?,?,?,?,?,?)",
+        )
+        .bind(&check.file_fingerprint)
+        .bind(check.item_pk)
+        .bind(enum_text(&check.verdict))
+        .bind(enum_text(&check.reason))
+        .bind(enum_text(&check.evidence_source))
+        .bind(&check.corroboration_json)
+        .bind(check.at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn insert_action(&self, action: &NewAction) -> Result<i64, StoreError> {
+        let result = sqlx::query(
+            "INSERT INTO actions(item_pk, attempt_no, step, outcome, detail_json, at) \
+             VALUES (?,?,?,?,?,?)",
+        )
+        .bind(action.item_pk)
+        .bind(action.attempt_no as i64)
+        .bind(&action.step)
+        .bind(action.outcome.as_str())
+        .bind(&action.detail_json)
+        .bind(action.at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.last_insert_rowid())
+    }
+
+    pub async fn has_success_action(
+        &self,
+        item_pk: i64,
+        attempt_no: u32,
+        step: &str,
+    ) -> Result<bool, StoreError> {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM actions WHERE item_pk=? AND attempt_no=? \
+             AND step=? AND outcome='success')",
+        )
+        .bind(item_pk)
+        .bind(attempt_no as i64)
+        .bind(step)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(found)
+    }
+
+    pub async fn list_actions(&self, item_pk: i64) -> Result<Vec<ActionRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, item_pk, attempt_no, step, outcome, detail_json, at FROM actions \
+             WHERE item_pk=? ORDER BY id",
+        )
+        .bind(item_pk)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut actions = Vec::with_capacity(rows.len());
+        for row in rows {
+            actions.push(ActionRow {
+                id: row.try_get("id")?,
+                item_pk: row.try_get("item_pk")?,
+                attempt_no: to_u32(row.try_get("attempt_no")?, "attempt_no")?,
+                step: row.try_get("step")?,
+                outcome: ActionOutcome::from_str(&row.try_get::<String, _>("outcome")?)?,
+                detail_json: row.try_get("detail_json")?,
+                at: row.try_get("at")?,
+            });
+        }
+        Ok(actions)
+    }
+
+    pub async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let value: Option<String> = sqlx::query_scalar("SELECT value FROM meta WHERE key=?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(value)
+    }
+
+    pub async fn set_meta(&self, key: &str, value: &str, now_ms: i64) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO meta(key, value, updated_at) VALUES (?,?,?) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn probe_cache_get(&self, key: &str) -> Result<Option<ProbeCacheRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT cache_key, result_json, ffprobe_version, probed_at FROM probe_cache \
+             WHERE cache_key=?",
+        )
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(ProbeCacheRow {
+                cache_key: row.try_get("cache_key")?,
+                result_json: row.try_get("result_json")?,
+                ffprobe_version: row.try_get("ffprobe_version")?,
+                probed_at: row.try_get("probed_at")?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn probe_cache_put(&self, row: &ProbeCacheRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO probe_cache(cache_key, result_json, ffprobe_version, probed_at) \
+             VALUES (?,?,?,?)",
+        )
+        .bind(&row.cache_key)
+        .bind(&row.result_json)
+        .bind(&row.ffprobe_version)
+        .bind(row.probed_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// `ProbeCache` port backed by the ledger. `probed_at` is stamped here
+/// with `Utc::now().timestamp_millis()` because the trait has no clock.
+#[async_trait]
+impl ProbeCache for Store {
+    async fn probe_cache_get(
+        &self,
+        key: &ProbeCacheKey,
+    ) -> Result<Option<ProbeOutcome>, ProbeError> {
+        let row = self
+            .probe_cache_get(key.as_str())
+            .await
+            .map_err(|e| ProbeError::Cache(e.to_string()))?;
+        match row {
+            None => Ok(None),
+            Some(row) => {
+                let outcome: ProbeOutcome = serde_json::from_str(&row.result_json)
+                    .map_err(|e| ProbeError::Cache(e.to_string()))?;
+                Ok(Some(outcome))
+            }
+        }
+    }
+
+    async fn probe_cache_put(
+        &self,
+        key: &ProbeCacheKey,
+        outcome: &ProbeOutcome,
+    ) -> Result<(), ProbeError> {
+        let result_json =
+            serde_json::to_string(outcome).map_err(|e| ProbeError::Cache(e.to_string()))?;
+        self.probe_cache_put(&ProbeCacheRow {
+            cache_key: key.as_str().to_string(),
+            result_json,
+            ffprobe_version: key.ffprobe_version.clone(),
+            probed_at: Utc::now().timestamp_millis(),
+        })
+        .await
+        .map_err(|e| ProbeError::Cache(e.to_string()))
+    }
+}

@@ -1,0 +1,10 @@
+{
+  "audioStreams": [
+    { "language": "en", "title": "Main" },
+    { "language": "zho", "title": "" }
+  ],
+  "subtitleStreams": [
+    { "language": "zh-Hant", "title": "" },
+    { "language": "en", "title": "", "hearingImpaired": true }
+  ]
+}

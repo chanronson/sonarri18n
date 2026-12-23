@@ -1,0 +1,13 @@
+{
+  "audioStreams": [
+    { "language": "eng", "title": "Main" },
+    { "language": "jpn", "title": "Commentary" },
+    { "language": { "id": 2, "name": "Japanese" }, "title": "" },
+    { "language": "und", "title": "Unknown" }
+  ],
+  "subtitleStreams": [
+    { "language": "chi", "title": "", "forced": true },
+    { "language": "eng", "title": "", "hearingImpaired": true },
+    { "language": { "id": 3, "name": "German" }, "title": "", "forced": false }
+  ]
+}

@@ -1,0 +1,22 @@
+[
+  {
+    "propertyName": "Title",
+    "errorMessage": "Title is required"
+  },
+  {
+    "propertyName": "DownloadUrl",
+    "errorMessage": "DownloadUrl must be an absolute URL"
+  },
+  {
+    "propertyName": "Protocol",
+    "errorMessage": "Protocol must be usenet"
+  },
+  {
+    "propertyName": "PublishDate",
+    "errorMessage": "PublishDate is invalid"
+  },
+  {
+    "propertyName": "Indexer",
+    "errorMessage": "Indexer is required"
+  }
+]

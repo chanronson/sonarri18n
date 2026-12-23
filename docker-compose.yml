@@ -1,0 +1,39 @@
+# Example compose stack (§15). Copy config.toml.example to config.toml and set
+# real secrets in .env (git-ignored); never commit secrets.
+services:
+  sonarri18n:
+    image: ghcr.io/chanronson/sonarri18n:${IMAGE_TAG:-latest}
+    container_name: sonarri18n
+    restart: unless-stopped
+    environment:
+      SONARR_API_KEY: "${SONARR_API_KEY:?set in .env}"
+      RADARR_API_KEY: "${RADARR_API_KEY:?set in .env}"
+      NZBHYDRA_API_KEY: "${NZBHYDRA_API_KEY:-}"   # may stay empty; validated only when [hydra] is active
+    ports:
+      - "8080:8080"     # webhook receiver — WARNING: reachable on all interfaces; protect with webhook_token + trusted network / reverse proxy (see note below)
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+      - sonarri18n-data:/data
+      - /media:/media:ro          # read-only: app never deletes files
+    healthcheck:
+      test: ["CMD", "sonarri18n", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  sonarri18n-data:
+
+# Webhook reachability and setup note (§15):
+# Create ONE *arr webhook notification per instance, each pointing at its own
+# /webhook/<instance_name> URL (or /webhook/<instance_name>/<token> when
+# server.webhook_token is set), where <instance_name> is the exact
+# [[instances]].name (for example sonarr-main ->
+# http://sonarri18n:8080/webhook/sonarr-main/<token>).
+# The example binds "8080:8080" (all interfaces) because a
+# 127.0.0.1:8080:8080 localhost binding only works when *arr runs on the host —
+# it is unreachable when *arr runs in Docker. On the same compose network, use
+# service-name URLs; the published port is then only needed for host callers.
+# If *arr runs on the host, a localhost binding is acceptable and safer.
+# In all cases: set server.webhook_token, run only on a trusted network or
+# behind a reverse proxy with TLS, and never expose the port publicly without
+# the token.

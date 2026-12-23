@@ -1,0 +1,11 @@
+[
+  {
+    "id": 2,
+    "name": "Any",
+    "language": "English",
+    "formatItems": [
+      {"format": 30, "score": 5},
+      {"id": 40, "score": -5}
+    ]
+  }
+]

@@ -1,0 +1,15 @@
+[
+  {
+    "id": 11,
+    "name": "Not English",
+    "specs": [
+      {
+        "name": "Language",
+        "implementation": "LanguageSpecification",
+        "required": true,
+        "negate": true,
+        "language": {"id": 1, "name": "English"}
+      }
+    ]
+  }
+]

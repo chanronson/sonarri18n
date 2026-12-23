@@ -1,0 +1,35 @@
+{
+  "page": 1,
+  "pageSize": 100,
+  "totalRecords": 4,
+  "records": [
+    {
+      "id": 301,
+      "downloadId": "dl-1",
+      "date": "2026-12-22T01:00:00Z",
+      "eventType": "Download",
+      "sourceTitle": "Test.Show.S01E01.Old.720p"
+    },
+    {
+      "id": 302,
+      "downloadId": "dl-1",
+      "date": "2026-12-22T03:00:00Z",
+      "eventType": "download",
+      "sourceTitle": "Test.Show.S01E01.New.1080p"
+    },
+    {
+      "id": 303,
+      "downloadId": "dl-1",
+      "date": "2026-12-22T04:00:00Z",
+      "eventType": "grab",
+      "sourceTitle": "Test.Show.S01E01.Grab.2160p"
+    },
+    {
+      "id": 304,
+      "downloadId": "other-download",
+      "date": "2026-12-22T05:00:00Z",
+      "eventType": "download",
+      "sourceTitle": "Other.Show.S01E01.1080p"
+    }
+  ]
+}

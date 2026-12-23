@@ -1,0 +1,14 @@
+[
+  {
+    "id": 15,
+    "name": "French Via Spec Value",
+    "specs": [
+      {
+        "name": "Language",
+        "implementation": "LanguageSpecification",
+        "required": true,
+        "value": 2
+      }
+    ]
+  }
+]

@@ -1,0 +1,1 @@
+ALTER TABLE items ADD COLUMN cache_incomplete INTEGER NOT NULL DEFAULT 0;

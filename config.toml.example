@@ -1,0 +1,95 @@
+[server]
+host = "0.0.0.0"            # default
+port = 8080                 # default; overridden by SONARRI18N_PORT
+webhook_token = ""          # if set: /webhook/{instance_name}/<token> required (§14)
+
+[engine]
+mode = "dry_run"            # dry_run | enforce   (default dry_run)
+check_mode = "any"          # audio | subtitles | any | all
+unknown_retries = 3
+probe_retry_delay_secs = 300 # intermediate Unknown retry wait (§9.4)
+max_attempts = 3
+attempt_cooldown_secs = 1800
+post_failure_search_delay_secs = 60
+search_grab_delay_secs = 300
+command_poll_interval_secs = 2
+command_poll_max_attempts = 30
+lease_secs = 120                # 10..3600; covers active processing only (§9.5)
+
+[language]
+derivation_strategy = "profile_or_config"  # only v1 value (A1)
+default_languages = ["en"]  # absent = ["en"]; explicit [] = no config fallback (§7 rank 9)
+use_original_language_fallback = false
+accept_forced_subtitles = false
+accept_hearing_impaired = true
+require_default_stream_match = false
+chinese_family = "macrolanguage"   # macrolanguage | strict  (A2)
+
+[probe]
+enabled = true
+timeout_secs = 15           # canonical name: probe.timeout_secs
+concurrency = 2             # canonical name: probe.concurrency
+extensions = ["mkv","mka","mp4","m4v","mov","avi","webm","ts","m2ts","m4a","mp3","flac","aac","opus","ogg","wav"]
+allow_mediainfo_fallback = true  # §8.2.1 matrix
+allow_filename_fallback = true   # corroboration annotation only (§8.2.1)
+
+[remediation]
+mark_failed = true
+delete_wrong_file = true    # default true within enforce steps; unreachable in dry_run (A3)
+arr_search = true
+hydra_fallback = true       # gate; only applies when [hydra] is present
+
+[polling]
+enabled = true
+interval_secs = 300
+initial_lookback_hours = 24
+
+[notify]
+# generic outbound webhook; POST JSON per §14 (A5: no native ntfy)
+url = ""                    # empty or http(s) URL; empty = log only
+timeout_secs = 10
+
+[[instances]]
+kind = "sonarr"             # sonarr | radarr
+name = "sonarr-main"
+base_url = "http://sonarr:8989"
+url_base = ""               # e.g. "/sonarr" if proxied
+api_key_env = "SONARR_API_KEY"
+default_languages = ["en"]  # optional per-instance override
+check_mode = "any"          # optional per-instance override (absent = inherit)
+
+[[instances]]
+kind = "radarr"
+name = "radarr-main"
+base_url = "http://radarr:7878"
+api_key_env = "RADARR_API_KEY"
+
+# [hydra]               # OPTIONAL: uncomment to enable §10.3; requires NZBHYDRA_API_KEY
+# base_url = "http://nzbhydra2:5076"
+# api_key_env = "NZBHYDRA_API_KEY"
+# # Usenet /api only; Torznab is deferred to v1.1 and has no v1 config key
+# tv_categories = [5030, 5040]   # absent (when [hydra] present) = default [5030, 5040]; [] = validation error
+# movie_categories = [2000]      # absent (when [hydra] present) = default [2000]; [] = validation error
+# Absent [hydra] = Hydra fallback disabled (A4); NZBHYDRA_API_KEY is ignored.
+
+[path_map]
+# ONE shape: table of *arr absolute prefix → local absolute prefix
+# applied longest matching prefix on path-segment boundary (§11.1)
+"/tv" = "/media/tv"
+"/movies" = "/media/movies"
+
+[overrides]
+# Global kind-specific sections; total order: instance ID > global ID > instance title > global title (§7)
+# No kind-less global ID section exists; sonarr_* matches Sonarr only, radarr_* matches Radarr only.
+sonarr_ids = { "12345" = ["zh-Hans"] }     # tvdbId → language list
+radarr_ids = { "67890" = ["en"] }          # tmdbId → language list
+sonarr_titles = { "Example Series" = ["zh-Hans"] }
+radarr_titles = { "Example Movie" = ["en"] }
+check_mode_ids = { "12345" = "audio" }     # per-kind digit string in Sonarr/Radarr context
+check_mode_titles = { "Example Series" = "audio" }  # ONE global table for both kinds
+
+[overrides.instance."sonarr-main"]
+# Optional instance-scoped scope; ranks per §7 total order
+sonarr_ids = { "12345" = ["en"] }
+sonarr_titles = { "Example Series" = ["en"] }
+check_mode_titles = { "Example Series" = "any" }

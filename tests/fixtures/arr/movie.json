@@ -1,0 +1,10 @@
+{
+  "id": 9,
+  "title": "Test Movie",
+  "tmdbId": 98765,
+  "imdbId": "tt7654321",
+  "qualityProfileId": 2,
+  "year": 2021,
+  "originalLanguage": "Japanese",
+  "movieFile": {"id": 88, "path": "/movies/Test Movie (2021)/Test.Movie.2021.1080p.mkv"}
+}
