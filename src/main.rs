@@ -10,6 +10,7 @@ use sonarri18n::config::{load_config_with_env, Config};
 use sonarri18n::engine::Engine;
 use sonarri18n::health::{HealthRegistry, HealthyArrClient};
 use sonarri18n::notify::NotifyService;
+use sonarri18n::poller::Poller;
 use sonarri18n::probe::ProbeService;
 use sonarri18n::server::{run_check, run_healthcheck, run_server, AppState, ServerError};
 use sonarri18n::store::Store;
@@ -149,7 +150,7 @@ async fn run_service(
     // DROP those boot-era events before re-seeding health from the step-4
     // status outcome, so no boot notify is ever dispatched (§14).
     let engine = Arc::new(
-        Engine::new(store.clone(), config.clone(), probe.clone(), arr_clients)
+        Engine::new(store.clone(), config.clone(), probe.clone(), arr_clients.clone())
             .await?
             .with_health_registry(health.clone()),
     );
@@ -176,7 +177,9 @@ async fn run_service(
         }
     }
 
-    // 8. Serve until shutdown is cancelled (Task 11 wires Poller::run here).
+    // 8. Construct the poller, start it on the shared shutdown token,
+    // then serve until that token is cancelled.
+    let poller = Poller::new(store.clone(), engine.clone(), config.clone(), arr_clients.clone(), health.clone(), notify.clone());
     let state = AppState {
         config,
         store,
@@ -185,6 +188,7 @@ async fn run_service(
         health,
         notify,
     };
+    tokio::spawn(poller.run(shutdown.clone()));
     run_server(state, shutdown).await?;
     Ok(())
 }

@@ -4,6 +4,7 @@
     "downloadId": "guid-queue-1",
     "title": "Test.Show.S01E01E02.1080p",
     "status": "downloading",
+    "size": 2147483648,
     "languages": ["English", {"id": 2, "name": "French"}, 5]
   },
   {

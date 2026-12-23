@@ -8,6 +8,7 @@ pub mod evidence;
 pub mod health;
 pub mod lang;
 pub mod notify;
+pub mod poller;
 pub mod probe;
 pub mod server;
 pub mod store;

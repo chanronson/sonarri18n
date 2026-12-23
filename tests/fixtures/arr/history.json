@@ -20,6 +20,8 @@
       "event_type": "Download",
       "source_title": "Test.Movie.2021.1080p",
       "movie": {"id": 9},
+      "movieId": 9,
+      "movieFileId": 88,
       "movieFile": {"id": 88}
     },
     {

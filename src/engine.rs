@@ -743,6 +743,43 @@ impl Engine {
         }
     }
 
+    /// Computes the current file identity for *arr-reported fields with
+    /// the same local-stat rule as ingest (used by poller reconciliation).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn file_identity_from_arr(
+        &self,
+        instance: &str,
+        kind: InstanceKind,
+        file_id: Option<i64>,
+        path: Option<&str>,
+        size: Option<i64>,
+        mtime: Option<i64>,
+        download_id: Option<String>,
+        history_id: Option<i64>,
+    ) -> FileIdentity {
+        let payload = DownloadPayload {
+            kind,
+            instance: instance.to_string(),
+            item_key: String::new(),
+            media_id: 0,
+            title: String::new(),
+            episode_label: None,
+            episode_ids: Vec::new(),
+            download_id,
+            file_id,
+            path: path.map(str::to_string),
+            size,
+            mtime,
+            languages: Vec::new(),
+            media_info: None,
+            quality_profile_id: None,
+            original_language: None,
+        };
+        let mut identity = self.file_identity(&payload).await;
+        identity.history_id = history_id;
+        identity
+    }
+
     fn item_seed(
         &self,
         payload: &DownloadPayload,

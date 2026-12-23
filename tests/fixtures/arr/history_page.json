@@ -1,0 +1,26 @@
+{
+  "page": 1,
+  "pageSize": 100,
+  "totalRecords": 3,
+  "records": [
+    {
+      "id": 13,
+      "downloadId": "dl-radarr-1",
+      "date": "2023-11-14T03:00:00Z",
+      "eventType": "Download",
+      "sourceTitle": "Test.Movie.2021.1080p",
+      "movieId": 9,
+      "movieFileId": 88
+    },
+    {
+      "id": 11,
+      "downloadId": "dl-sonarr-1",
+      "date": "2023-11-14T01:00:00Z",
+      "eventType": "download",
+      "sourceTitle": "Test.Show.S01E01E02.1080p",
+      "seriesId": 7,
+      "episodeId": 3,
+      "episodeFileId": 42
+    }
+  ]
+}
