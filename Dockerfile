@@ -9,8 +9,10 @@ COPY Cargo.toml ./
 COPY Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+# sharing=private: multi-arch builds run concurrently and must not share
+# the cargo registry/target caches (concurrent unpack raced on .cargo-ok).
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,target=/src/target,sharing=private \
     cargo build --release --locked && mkdir -p /out && cp /src/target/release/sonarri18n /out/sonarri18n
 
 FROM mwader/static-ffmpeg:9.1-1@sha256:52d9dd0ea1d6521e6205634f27bb187860b1c5a4bb8f7f1279aded27184ae138 AS ffmpeg

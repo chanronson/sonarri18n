@@ -49,6 +49,16 @@ fn docker_assets_match_runtime_contract() {
         dockerfile.contains("cargo build --release --locked"),
         "Dockerfile must build with --locked"
     );
+    // Concurrent multi-arch builds must not share cargo caches: shared
+    // registry unpack races on .cargo-ok (CI buildx failure).
+    assert_eq!(
+        dockerfile
+            .lines()
+            .filter(|line| line.contains("--mount=type=cache") && line.contains("sharing=private"))
+            .count(),
+        2,
+        "both cargo cache mounts must use sharing=private"
+    );
 
     // Pinned static-ffmpeg source with a real sha256 digest (§8.3).
     assert!(
