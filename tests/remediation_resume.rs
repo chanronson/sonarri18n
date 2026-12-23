@@ -115,6 +115,10 @@ impl ScriptedArr {
             .insert(file_id, error);
     }
 
+    fn set_queue(&self, queue: Vec<QueueItem>) {
+        self.state.lock().unwrap().queue = queue;
+    }
+
     fn install_movie_file(&self, movie_id: i64, file_id: i64, path: &str, size: i64, mtime: i64) {
         let mut state = self.state.lock().unwrap();
         state.movies.insert(
@@ -248,6 +252,7 @@ impl ArrClient for ScriptedArr {
 struct Rig {
     _dir: tempfile::TempDir,
     media_dir: PathBuf,
+    db_path: PathBuf,
     store: Arc<Store>,
     arr: Arc<ScriptedArr>,
     engine: Engine,
@@ -299,7 +304,8 @@ impl Rig {
         let probe = Arc::new(
             ProbeService::new(&cfg.probe, &cfg.language, &cfg.path_map, Some(script)).unwrap(),
         );
-        let store = Arc::new(Store::open(&dir.path().join("ledger.db")).await.unwrap());
+        let db_path = dir.path().join("ledger.db");
+        let store = Arc::new(Store::open(&db_path).await.unwrap());
         let arr = Arc::new(ScriptedArr::new());
         let mut clients: HashMap<String, Arc<dyn ArrClient>> = HashMap::new();
         clients.insert(name.to_string(), arr.clone());
@@ -309,12 +315,23 @@ impl Rig {
         Rig {
             _dir: dir,
             media_dir,
+            db_path,
             store,
             arr,
             engine,
             kind,
             instance: name.to_string(),
         }
+    }
+
+    async fn clear_probe_cache(&self) {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.db_path.display()))
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM probe_cache")
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     fn set_probe(&self, json: &str) {
@@ -829,4 +846,100 @@ async fn final_recheck_unknown_new_file_makes_zero_mutating_calls() {
     assert_eq!(row.probe_retries, 1);
     assert_eq!(row.current_step, None);
     assert_eq!(row.recheck_next_step, None);
+}
+
+#[tokio::test]
+async fn probe_retry_wake_after_guard_a_pass_does_not_rerun_guard() {
+    fn guard_hit() -> QueueItem {
+        QueueItem {
+            id: 99,
+            download_id: Some("other".to_string()),
+            title: "English.HDTV.x264".to_string(),
+            ..QueueItem::default()
+        }
+    }
+
+    // Checkpoint (a) stop records the checkpoint and probe_retries in the
+    // durable guard-stop action.
+    let rig = enforce_flags(true, false, true, false, |_| {}).await;
+    let p = rig.payload();
+    rig.arr.set_queue(vec![guard_hit()]);
+    rig.accept().await;
+    let row = rig.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::WaitingAction);
+    assert_eq!(row.guard_stops, 1);
+    assert_eq!(row.remediation_attempts, 0);
+    assert_eq!(row.probe_retries, 0);
+    assert_eq!(row.current_step, None);
+    let actions = rig.actions(&p.item_key).await;
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].step, "queue_guard_stop");
+    assert!(actions[0].detail_json.contains("\"checkpoint\":\"a\""));
+    assert!(actions[0].detail_json.contains("\"probe_retries\":0"));
+
+    // Passing guard (a) wake -> probe Unknown(probe_timeout) -> probe retry
+    // wait. Clear the cached verdict so ffprobe runs and times out on the
+    // same stored file. No round starts; probe_retries increments and
+    // invalidates the marker.
+    rig.clear_probe_cache().await;
+    rig.arr.set_queue(Vec::new());
+    rig.set_probe_timeout(true);
+    rig.due_now(&p.item_key).await;
+    rig.arr.clear_mutating();
+    let result = rig.process(&p.item_key, NOW).await;
+    let row = rig.item(&p.item_key).await;
+    assert!(result.notifications.is_empty());
+    assert_eq!(row.state, ItemState::WaitingAction);
+    assert_eq!(row.current_step, None);
+    assert_eq!(row.recheck_next_step, None);
+    assert_eq!(row.guard_stops, 1);
+    assert_eq!(row.remediation_attempts, 0);
+    assert_eq!(row.probe_retries, 1);
+    assert_eq!(row.next_action_at, Some(NOW + 300_000));
+    assert_eq!(rig.actions(&p.item_key).await.len(), 1);
+    assert!(rig.arr.mutating_calls().is_empty());
+
+    // Probe-retry wake with queue guard HIT: stale checkpoint (a) marker must
+    // not rerun guard (a); probe retry proceeds normally.
+    rig.arr.set_queue(vec![guard_hit()]);
+    let retry_at = NOW + 300_000;
+    let mut row = rig.item(&p.item_key).await;
+    row.next_action_at = Some(retry_at);
+    row.lease_owner = None;
+    row.lease_expires_at = None;
+    rig.set_item(&row).await;
+    rig.arr.clear_mutating();
+    let result = rig.process(&p.item_key, retry_at).await;
+    assert!(result.notifications.is_empty());
+    let row = rig.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::WaitingAction);
+    assert_eq!(row.guard_stops, 1);
+    assert_eq!(row.probe_retries, 2);
+    assert_eq!(row.next_action_at, Some(retry_at + 300_000));
+    assert_eq!(rig.actions(&p.item_key).await.len(), 1);
+    assert!(rig.arr.mutating_calls().is_empty());
+
+    // Another guard-hit probe-retry wake reaches Unknown cap as
+    // DoneUnknown(probe_retry_exhausted), never
+    // DoneExhausted(queue_guard_persistent).
+    let cap_at = retry_at + 300_000;
+    let mut row = rig.item(&p.item_key).await;
+    row.next_action_at = Some(cap_at);
+    row.lease_owner = None;
+    row.lease_expires_at = None;
+    rig.set_item(&row).await;
+    let result = rig.process(&p.item_key, cap_at).await;
+    let row = rig.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::DoneUnknown);
+    assert_eq!(row.guard_stops, 1);
+    assert_eq!(row.probe_retries, 3);
+    assert_eq!(
+        row.reason,
+        Some(sonarri18n::evidence::ReasonCode::ProbeTimeout)
+    );
+    assert_eq!(rig.actions(&p.item_key).await.len(), 1);
+    assert!(result
+        .notifications
+        .iter()
+        .all(|n| n.event != ItemNotifyEvent::RemediationExhausted));
 }

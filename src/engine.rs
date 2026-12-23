@@ -1167,25 +1167,28 @@ impl Engine {
 
     /// Detects a durable checkpoint (a) guard-stop wait from the ledger:
     /// `WaitingAction`, `current_step=NULL`, and last action
-    /// `queue_guard_stop` with checkpoint "a" (§9.5.1 guard-stop resume).
+    /// `queue_guard_stop` with checkpoint "a" and the `probe_retries` value
+    /// recorded when that stop was written (§9.5.1 guard-stop resume).
+    ///
+    /// A passing wake that proceeds into `probe_and_decide` invalidates this
+    /// marker on every outcome: Pass/Fail terminate or append a step action,
+    /// and an intermediate Unknown probe retry increments `probe_retries`.
+    /// Therefore a probe-retry wait is never mistaken for a guard-stop wake.
     async fn is_round_start_guard_stop(&self, item: &ItemRow) -> Result<bool, EngineError> {
         if item.current_step.is_some() || item.state != ItemState::WaitingAction {
             return Ok(false);
         }
         let actions = self.store.list_actions(item.pk).await?;
         Ok(actions.last().is_some_and(|action| {
-            action.step == "queue_guard_stop"
-                && action.outcome == ActionOutcome::NoOp
-                && serde_json::from_str::<serde_json::Value>(&action.detail_json)
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("checkpoint")
-                            .and_then(|checkpoint| checkpoint.as_str())
-                            .map(str::to_string)
-                    })
-                    .as_deref()
-                    == Some("a")
+            if action.step != "queue_guard_stop" || action.outcome != ActionOutcome::NoOp {
+                return false;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&action.detail_json) else {
+                return false;
+            };
+            value.get("checkpoint").and_then(|v| v.as_str()) == Some("a")
+                && value.get("probe_retries").and_then(|v| v.as_u64())
+                    == Some(u64::from(item.probe_retries))
         }))
     }
 
@@ -1574,6 +1577,7 @@ impl Engine {
             "checkpoint": checkpoint.as_str(),
             "download_id": item.download_id.clone(),
             "guard_stops": item.guard_stops,
+            "probe_retries": item.probe_retries,
         });
         self.insert_enforce_action(
             item,
