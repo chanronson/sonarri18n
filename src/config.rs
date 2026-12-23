@@ -314,6 +314,12 @@ struct CheckDoc {
     engine: Option<toml::Value>,
 }
 
+/// The config file path `load_config_with_env` will read for `env`
+/// (`SONARRI18N_CONFIG` override, else `/config/config.toml`).
+pub fn config_file_path(env: &HashMap<String, String>) -> String {
+    config_path(env).to_string()
+}
+
 fn config_path(env: &HashMap<String, String>) -> &str {
     env.get(CONFIG_PATH_ENV)
         .filter(|value| !value.is_empty())

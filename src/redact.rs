@@ -49,6 +49,53 @@ impl RedactSet {
     }
 }
 
+/// Extracts file-sourced secret literals from raw config text for the
+/// emergency config-load error path: the `webhook_token` assignment value
+/// (double-quoted, single-quoted, or bare), tolerating spaces around `=`
+/// and trailing `#` comments. Commented-out lines are ignored.
+pub fn secret_values_from_config_text(text: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(eq) = trimmed.find('=') else {
+            continue;
+        };
+        let key = trimmed[..eq]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim();
+        if key != "webhook_token" {
+            continue;
+        }
+        let raw = trimmed[eq + 1..].trim();
+        let value = if let Some(rest) = raw.strip_prefix('"') {
+            match rest.find('"') {
+                Some(end) => rest[..end].to_string(),
+                None => rest.to_string(),
+            }
+        } else if let Some(rest) = raw.strip_prefix('\'') {
+            match rest.find('\'') {
+                Some(end) => rest[..end].to_string(),
+                None => rest.to_string(),
+            }
+        } else {
+            raw.split(|ch: char| ch.is_whitespace() || ch == '#')
+                .next()
+                .unwrap_or_default()
+                .trim_matches(',')
+                .to_string()
+        };
+        if !value.is_empty() && !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    values
+}
+
 /// Builds the shared [`RedactSet`] from the same `env` map passed to
 /// `load_config_with_env` and `hydra::hydra_client_from_config`.
 pub fn new_redact_set(config: &Config, env: &HashMap<String, String>) -> RedactSet {
@@ -409,5 +456,29 @@ mod tests {
         let logs = String::from_utf8(shared.0.lock().unwrap().clone()).unwrap();
         assert!(!logs.contains("top-secret"), "logs leaked: {logs}");
         assert!(logs.contains("REDACTED"));
+    }
+
+    #[test]
+    fn secret_values_from_config_text_handles_quotes_comments_and_spacing() {
+        let text = "\
+# webhook_token = \"commented-out-secret\"\n\
+[server]\n\
+port = 8080\n\
+webhook_token = \"double-quoted-secret\" # trailing comment\n\
+other = \"not-a-token\"\n";
+        assert_eq!(
+            secret_values_from_config_text(text),
+            vec!["double-quoted-secret".to_string()]
+        );
+        assert_eq!(
+            secret_values_from_config_text("webhook_token='single-quoted' # c\n"),
+            vec!["single-quoted".to_string()]
+        );
+        assert_eq!(
+            secret_values_from_config_text("  webhook_token   =   bare-secret  # note\n"),
+            vec!["bare-secret".to_string()]
+        );
+        assert!(secret_values_from_config_text("[server]\nport=1\n").is_empty());
+        assert!(secret_values_from_config_text("webhook_token = \"\"\n").is_empty());
     }
 }

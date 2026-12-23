@@ -12,7 +12,9 @@ use sonarri18n::health::{HealthRegistry, HealthyArrClient};
 use sonarri18n::notify::NotifyService;
 use sonarri18n::poller::Poller;
 use sonarri18n::probe::ProbeService;
-use sonarri18n::redact::{install_panic_hook, new_redact_set, redact, RedactSet};
+use sonarri18n::redact::{
+    install_panic_hook, new_redact_set, redact, secret_values_from_config_text, RedactSet,
+};
 use sonarri18n::server::{
     run_check, run_healthcheck, run_server_with_redactor, AppState, ServerError,
 };
@@ -24,15 +26,21 @@ const DB_PATH: &str = "/data/sonarri18n.db";
 
 /// Emergency redact set for config-load errors, built BEFORE any config
 /// loads: every env value of at least 4 chars, plus every non-empty value
-/// of an env var whose name contains `TOKEN` regardless of length.
+/// of an env var whose name contains `TOKEN` regardless of length, plus
+/// secret literals extracted from the raw config file text (the
+/// file-sourced `server.webhook_token` is not env-covered).
 fn emergency_redact_set(env: &HashMap<String, String>) -> RedactSet {
-    let values = env
+    let mut values: Vec<String> = env
         .iter()
         .filter(|(key, value)| {
             value.chars().count() >= 4 || key.to_ascii_uppercase().contains("TOKEN")
         })
         .map(|(_, value)| value.clone())
-        .collect::<Vec<_>>();
+        .collect();
+    let config_path = sonarri18n::config::config_file_path(env);
+    if let Ok(text) = std::fs::read_to_string(&config_path) {
+        values.extend(secret_values_from_config_text(&text));
+    }
     RedactSet::from_values(values)
 }
 
@@ -389,5 +397,40 @@ mod tests {
         assert!(rendered.contains("REDACTED"));
         // Short non-TOKEN values are excluded by the >=4-char rule.
         assert!(!set.secrets().iter().any(|secret| secret == "ab"));
+    }
+
+    #[test]
+    fn config_error_format_redacts_file_sourced_webhook_token() {
+        let file_token = "FILESECRET-webhook-token-value";
+        let dir =
+            std::env::temp_dir().join(format!("sonarri18n-redact-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let content =
+            format!("[server]\nwebhook_token = \"{file_token}\" # keep out of logs\n[broken\n");
+        std::fs::write(&path, &content).unwrap();
+
+        let mut env: HashMap<String, String> = HashMap::new();
+        env.insert(
+            "SONARRI18N_CONFIG".to_string(),
+            path.to_string_lossy().into_owned(),
+        );
+        env.insert("SONARR_API_KEY".to_string(), "env-secret-value".to_string());
+        let set = emergency_redact_set(&env);
+        // Deliberate TOML-ish error snippet echoing the token line.
+        let snippet = format!(
+            "TOML parse error at line 2: webhook_token = \"{file_token}\" env-secret-value"
+        );
+        let rendered = format_config_error(&snippet, &set);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !rendered.contains(file_token),
+            "leaked file token: {rendered}"
+        );
+        assert!(
+            !rendered.contains("env-secret-value"),
+            "leaked env secret: {rendered}"
+        );
+        assert!(rendered.contains("REDACTED"));
     }
 }
