@@ -24,6 +24,7 @@ use crate::lang::{
     language_map_from_entries, normalise_language, ChineseFamily, LangCode, LanguageMap,
 };
 use crate::probe::{title_language_tokens, ProbeCache, ProbeService};
+use crate::redact::{redact, RedactSet};
 use crate::store::{
     arr_fingerprint, local_fingerprint, ActionOutcome, ActionRow, FileCheckRow, FileIdentity,
     ItemRow, ItemSeed, ItemState, NewAction, NotifyDedup, RecheckNextStep, RemediationStep, Store,
@@ -783,6 +784,7 @@ pub struct Engine {
     custom_formats: HashMap<String, Vec<CustomFormat>>,
     health_registry: Option<Arc<HealthRegistry>>,
     hydra: Option<Arc<HydraClient>>,
+    redactor: Arc<RedactSet>,
 }
 
 impl Engine {
@@ -790,6 +792,13 @@ impl Engine {
     /// mirrors the Task 15 `with_hydra` pattern).
     pub fn with_health_registry(mut self, registry: Arc<HealthRegistry>) -> Self {
         self.health_registry = Some(registry);
+        self
+    }
+
+    /// Attaches the shared redaction set for stored action details and
+    /// structured logs (§14, AG4).
+    pub fn with_redactor(mut self, set: Arc<RedactSet>) -> Self {
+        self.redactor = set;
         self
     }
 
@@ -887,6 +896,7 @@ impl Engine {
             custom_formats,
             health_registry: None,
             hydra: None,
+            redactor: Arc::new(RedactSet::empty()),
         })
     }
 
@@ -1570,7 +1580,7 @@ impl Engine {
                     attempt_no,
                     step: step.to_string(),
                     outcome: ActionOutcome::Intent,
-                    detail_json,
+                    detail_json: redact(&detail_json, &self.redactor),
                     at: now_ms,
                 })
                 .await?;
@@ -1631,7 +1641,7 @@ impl Engine {
                 attempt_no: item.remediation_attempts,
                 step: step.to_string(),
                 outcome,
-                detail_json: detail.to_string(),
+                detail_json: redact(&detail.to_string(), &self.redactor),
                 at: now_ms,
             })
             .await?;

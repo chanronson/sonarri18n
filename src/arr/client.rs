@@ -6,9 +6,11 @@ use super::types::{
     QualityProfile, QueueItem, ReleasePush, SearchCommand, Series, SystemStatus,
 };
 use crate::config::{InstanceConfig, InstanceKind};
+use crate::redact::{redact, RedactSet};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_READ_ATTEMPTS: usize = 3;
@@ -47,6 +49,7 @@ pub struct HttpArrClient {
     v3_base: String,
     api_key: String,
     http: reqwest::Client,
+    redactor: Arc<RedactSet>,
 }
 
 impl std::fmt::Debug for HttpArrClient {
@@ -69,10 +72,19 @@ impl HttpArrClient {
             v3_base,
             api_key,
             http,
+            redactor: Arc::new(RedactSet::empty()),
         }
     }
 
+    /// Attaches the shared redaction set so every HTTP error is sanitized
+    /// before any truncation (§14, AG4).
+    pub fn with_redactor(mut self, set: Arc<RedactSet>) -> Self {
+        self.redactor = set;
+        self
+    }
+
     fn sanitize(&self, message: String) -> String {
+        let message = redact(&message, &self.redactor);
         if self.api_key.is_empty() {
             message
         } else {
@@ -90,13 +102,15 @@ impl HttpArrClient {
     }
 
     fn status_message(&self, status: u16, body: &str) -> String {
-        let snippet: String = body.chars().take(200).collect();
-        let message = if snippet.is_empty() {
+        // Sanitize the FULL body before truncation so no secret fragment
+        // survives if a secret straddles the 200-character boundary.
+        let safe_body = self.sanitize(body.to_string());
+        let snippet: String = safe_body.chars().take(200).collect();
+        if snippet.is_empty() {
             format!("HTTP {status}")
         } else {
             format!("HTTP {status}: {snippet}")
-        };
-        self.sanitize(message)
+        }
     }
 
     fn map_status_error(&self, status: u16, body: &str) -> ArrError {
@@ -449,6 +463,7 @@ impl ArrClient for HttpArrClient {
         let code = status.as_u16();
         let push_sanitize = |text: &str| -> String {
             let text = redact_download_url_text(text, &push.download_url);
+            let text = redact(&text, &self.redactor);
             self.sanitize(text)
         };
         if (400..500).contains(&code) {

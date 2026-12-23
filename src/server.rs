@@ -12,6 +12,7 @@ use crate::health::{HealthRegistry, InstanceHealthState};
 use crate::lang::{normalise_config_language, ChineseFamily};
 use crate::notify::{NotifyError, NotifyService};
 use crate::probe::{ProbeError, ProbeService};
+use crate::redact::{redact, RedactSet};
 use crate::store::{make_item_key, Store, StoreError};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -73,12 +74,39 @@ pub struct CheckOutput {
 }
 
 pub fn router(state: AppState) -> Router {
+    router_with_redactor(state, Arc::new(RedactSet::empty()))
+}
+
+/// Builds the router with the shared redaction set attached to the HTTP
+/// access logger. Webhook token paths are logged only as
+/// `/webhook/<instance_name>/[TOKEN]` (§14).
+pub fn router_with_redactor(state: AppState, redactor: Arc<RedactSet>) -> Router {
     Router::new()
         .route("/webhook/{instance_name}", post(webhook_bare))
         .route("/webhook/{instance_name}/{token}", post(webhook_with_token))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .layer(axum::middleware::from_fn_with_state(redactor, access_log))
         .with_state(state)
+}
+
+async fn access_log(
+    State(redactor): State<Arc<RedactSet>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let safe_uri = redact(&uri.to_string(), &redactor);
+    let response = next.run(request).await;
+    let status = response.status().as_u16();
+    tracing::info!(
+        method = %method,
+        path = %safe_uri,
+        status,
+        "http access"
+    );
+    response
 }
 
 /// Constant-time comparison of the path token with the configured token.
@@ -503,10 +531,19 @@ pub async fn run_healthcheck(env: &HashMap<String, String>) -> Result<u8, Server
 
 /// Serves the HTTP API until `shutdown` is cancelled.
 pub async fn run_server(state: AppState, shutdown: CancellationToken) -> Result<(), ServerError> {
+    run_server_with_redactor(state, Arc::new(RedactSet::empty()), shutdown).await
+}
+
+/// Serves the HTTP API with the shared redaction set on the access logger.
+pub async fn run_server_with_redactor(
+    state: AppState,
+    redactor: Arc<RedactSet>,
+    shutdown: CancellationToken,
+) -> Result<(), ServerError> {
     let addr = format!("{}:{}", state.config.server.host, state.config.server.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(addr = %addr, "server listening");
-    axum::serve(listener, router(state))
+    axum::serve(listener, router_with_redactor(state, redactor))
         .with_graceful_shutdown(async move {
             shutdown.cancelled().await;
         })

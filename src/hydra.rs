@@ -16,6 +16,7 @@ use crate::lang::{
     language_matches, normalise_language, ChineseFamily, LangCode, LanguageMap, MatchClass,
 };
 use crate::probe::title_language_tokens;
+use crate::redact::{redact, RedactSet};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -79,7 +80,7 @@ pub struct ExcludedCandidates {
 /// is the resolved absolute http(s) URL (link, else enclosure) or `None`
 /// when neither yields a usable URL — the push-mapping step in Task 15
 /// applies the enclosure fallback and both-missing skip from these fields.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct HydraCandidate {
     pub title: String,
     pub normalized_title: String,
@@ -93,6 +94,32 @@ pub struct HydraCandidate {
     pub language_attr: Option<LangCode>,
     pub score: f64,
     pub download_url: Option<String>,
+}
+
+impl std::fmt::Debug for HydraCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never let `{:?}` leak a raw Hydra downloadUrl / API key (AG4).
+        f.debug_struct("HydraCandidate")
+            .field("title", &self.title)
+            .field("normalized_title", &self.normalized_title)
+            .field("title_tokens", &self.title_tokens)
+            .field("size", &self.size)
+            .field("pub_date", &self.pub_date)
+            .field("link", &self.link.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "enclosure_url",
+                &self.enclosure_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("guid", &self.guid)
+            .field("indexer", &self.indexer)
+            .field("language_attr", &self.language_attr)
+            .field("score", &self.score)
+            .field(
+                "download_url",
+                &self.download_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 fn collapse_whitespace(input: &str) -> String {
@@ -227,11 +254,13 @@ pub fn query_params(query: &HydraQuery, config: &HydraConfig) -> Option<Vec<(Str
 // Client
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct HydraClient {
     config: HydraConfig,
     api_key: String,
     family: ChineseFamily,
     http: reqwest::Client,
+    redactor: Arc<RedactSet>,
 }
 
 impl std::fmt::Debug for HydraClient {
@@ -260,10 +289,18 @@ impl HydraClient {
             api_key,
             family,
             http,
+            redactor: Arc::new(RedactSet::empty()),
         }
     }
 
+    /// Attaches the shared redaction set for all Hydra errors (§14, AG4).
+    pub fn with_redactor(mut self, set: Arc<RedactSet>) -> Self {
+        self.redactor = set;
+        self
+    }
+
     fn sanitize(&self, message: String) -> String {
+        let message = redact(&message, &self.redactor);
         if self.api_key.is_empty() {
             message
         } else {
@@ -302,7 +339,9 @@ impl HydraClient {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            let snippet: String = body.chars().take(200).collect();
+            // Redact the full body before truncating to 200 chars.
+            let safe_body = self.sanitize(body);
+            let snippet: String = safe_body.chars().take(200).collect();
             let message = if snippet.is_empty() {
                 format!("HTTP {}", status.as_u16())
             } else {
@@ -310,7 +349,7 @@ impl HydraClient {
             };
             return Err(HydraError::Http {
                 status: status.as_u16(),
-                message: self.sanitize(message),
+                message,
             });
         }
         let json: Value = response.json().await.map_err(|err| {

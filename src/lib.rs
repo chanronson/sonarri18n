@@ -11,5 +11,6 @@ pub mod lang;
 pub mod notify;
 pub mod poller;
 pub mod probe;
+pub mod redact;
 pub mod server;
 pub mod store;

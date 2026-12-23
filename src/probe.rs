@@ -7,6 +7,7 @@ use crate::evidence::{
     EvidenceSource, ExpectedLanguages, RawMediaInfo, ReasonCode, SidecarEvidence, Verdict,
 };
 use crate::lang::{normalise_language, ChineseFamily, LangCode, LanguageMap};
+use crate::redact::{redact, RedactSet};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -399,9 +400,17 @@ pub struct ProbeService {
     ffprobe_path: PathBuf,
     ffprobe_version: Option<String>,
     semaphore: Arc<Semaphore>,
+    redactor: Arc<RedactSet>,
 }
 
 impl ProbeService {
+    /// Attaches the shared redaction set so probe path logs are redacted at
+    /// origin as well as by the formatter (§14, AG4).
+    pub fn with_redactor(mut self, set: Arc<RedactSet>) -> Self {
+        self.redactor = set;
+        self
+    }
+
     pub fn from_config(config: &Config) -> Result<Self, ProbeError> {
         Self::new(&config.probe, &config.language, &config.path_map, None)
     }
@@ -447,6 +456,7 @@ impl ProbeService {
             ffprobe_path,
             ffprobe_version,
             semaphore: Arc::new(Semaphore::new(probe.concurrency.max(1))),
+            redactor: Arc::new(RedactSet::empty()),
         })
     }
 
@@ -509,7 +519,7 @@ impl ProbeService {
         let mapped = match crate::config::map_media_path(&self.path_map, arr_path) {
             Some(mapped) => mapped,
             None => {
-                warn_unmapped_once(arr_path);
+                warn_unmapped_once(&redact(arr_path, &self.redactor));
                 return self.unusable_outcome(
                     ReasonCode::PathUnreachable,
                     arr_path,
@@ -691,7 +701,7 @@ impl ProbeService {
                 tracing::info!(
                     detail = "filename_conflict",
                     filename_tokens = ?filename_tokens,
-                    path = %arr_path,
+                    path = %redact(arr_path, &self.redactor),
                     "conflicting language tokens in filename"
                 );
             }

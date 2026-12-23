@@ -12,7 +12,10 @@ use sonarri18n::health::{HealthRegistry, HealthyArrClient};
 use sonarri18n::notify::NotifyService;
 use sonarri18n::poller::Poller;
 use sonarri18n::probe::ProbeService;
-use sonarri18n::server::{run_check, run_healthcheck, run_server, AppState, ServerError};
+use sonarri18n::redact::{install_panic_hook, new_redact_set, redact, RedactSet};
+use sonarri18n::server::{
+    run_check, run_healthcheck, run_server_with_redactor, AppState, ServerError,
+};
 use sonarri18n::store::Store;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -76,6 +79,7 @@ fn spawn_signal_task(shutdown: CancellationToken) {
 async fn run_service(
     config: Config,
     env: &HashMap<String, String>,
+    redact_set: Arc<RedactSet>,
     shutdown: CancellationToken,
 ) -> Result<(), AppError> {
     if all_mutating_steps_disabled(&config) {
@@ -89,7 +93,7 @@ async fn run_service(
     let store = Arc::new(Store::open(Path::new(DB_PATH)).await?);
 
     // 3. Construct the shared probe service (kept as `state.probe`).
-    let probe = Arc::new(ProbeService::from_config(&config)?);
+    let probe = Arc::new(ProbeService::from_config(&config)?.with_redactor(redact_set.clone()));
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -101,7 +105,9 @@ async fn run_service(
     let mut boot_outcomes: HashMap<String, Result<(), Option<String>>> = HashMap::new();
     for instance in &config.instances {
         let api_key = env.get(&instance.api_key_env).cloned().unwrap_or_default();
-        let raw = Arc::new(HttpArrClient::new(instance, api_key, http.clone()));
+        let raw = Arc::new(
+            HttpArrClient::new(instance, api_key, http.clone()).with_redactor(redact_set.clone()),
+        );
         raw_clients.insert(instance.name.clone(), raw.clone());
 
         match raw.api_version().await {
@@ -175,8 +181,10 @@ async fn run_service(
         arr_clients.clone(),
     )
     .await?
-    .with_health_registry(health.clone());
-    let hydra = sonarri18n::hydra::hydra_client_from_config(&config, env)?;
+    .with_health_registry(health.clone())
+    .with_redactor(redact_set.clone());
+    let hydra = sonarri18n::hydra::hydra_client_from_config(&config, env)?
+        .map(|client| Arc::new((*client).clone().with_redactor(redact_set.clone())));
     let engine = Arc::new(engine.with_hydra(hydra));
     let _ = health.drain_health_events();
     for instance in &config.instances {
@@ -190,7 +198,9 @@ async fn run_service(
         }
     }
     let boot_health_events = health.drain_health_events();
-    let notify = Arc::new(NotifyService::new(config.clone(), store.clone()));
+    let notify = Arc::new(
+        NotifyService::new(config.clone(), store.clone()).with_redactor(redact_set.clone()),
+    );
     for event in boot_health_events {
         if let Err(err) = notify.dispatch_health(&event).await {
             tracing::warn!(
@@ -220,7 +230,7 @@ async fn run_service(
         notify.clone(),
     );
     tokio::spawn(poller.run(shutdown.clone()));
-    run_server(state, shutdown).await?;
+    run_server_with_redactor(state, redact_set, shutdown).await?;
     Ok(())
 }
 
@@ -244,24 +254,34 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliCommand::Run => {
+            spawn_signal_task(shutdown.clone());
+            let config = match load_config_with_env(&env) {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!(
+                        "{}",
+                        redact(&err.to_string(), &new_redact_set(&Config::default(), &env))
+                    );
+                    return ExitCode::from(3);
+                }
+            };
+            // One env map, one redact set, one redacting formatter + panic hook.
+            let redact_set = Arc::new(new_redact_set(&config, &env));
+            install_panic_hook(redact_set.clone());
             let _ = tracing_subscriber::fmt()
                 .json()
                 .with_env_filter(
                     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
                 )
+                .with_writer(sonarri18n::redact::RedactingMakeWriter::new(
+                    std::io::stdout,
+                    redact_set.clone(),
+                ))
                 .try_init();
-            spawn_signal_task(shutdown.clone());
-            let config = match load_config_with_env(&env) {
-                Ok(config) => config,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return ExitCode::from(3);
-                }
-            };
-            match run_service(config, &env, shutdown).await {
+            match run_service(config, &env, redact_set.clone(), shutdown).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("{err}");
+                    eprintln!("{}", redact(&err.to_string(), &redact_set));
                     ExitCode::from(3)
                 }
             }

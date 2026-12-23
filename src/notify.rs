@@ -6,6 +6,7 @@
 use crate::config::{Config, InstanceKind};
 use crate::engine::NotifyTrigger;
 use crate::health::HealthNotifyEvent;
+use crate::redact::{redact, RedactSet};
 use crate::store::{Store, StoreError};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
@@ -74,6 +75,7 @@ pub struct NotifyService {
     config: Arc<Config>,
     store: Arc<Store>,
     http: reqwest::Client,
+    redactor: Arc<RedactSet>,
 }
 
 impl NotifyService {
@@ -86,7 +88,14 @@ impl NotifyService {
             config,
             store,
             http,
+            redactor: Arc::new(RedactSet::empty()),
         }
+    }
+
+    /// Attaches the shared redaction set for payloads and error text (§14).
+    pub fn with_redactor(mut self, set: Arc<RedactSet>) -> Self {
+        self.redactor = set;
+        self
     }
 
     async fn post(&self, payload: &NotifyPayload) -> Result<(), NotifyError> {
@@ -94,13 +103,20 @@ impl NotifyService {
         if url.is_empty() {
             return Ok(());
         }
+        // Redact the FULL serialized payload before it is sent or converted
+        // into any error message (AG4).
+        let body = redact(
+            &serde_json::to_string(payload).unwrap_or_default(),
+            &self.redactor,
+        );
         let response = self
             .http
             .post(url)
-            .json(payload)
+            .header("content-type", "application/json")
+            .body(body)
             .send()
             .await
-            .map_err(|err| NotifyError::Http(err.to_string()))?;
+            .map_err(|err| NotifyError::Http(redact(&err.to_string(), &self.redactor)))?;
         if !response.status().is_success() {
             return Err(NotifyError::Http(format!(
                 "HTTP {}",
@@ -134,7 +150,10 @@ impl NotifyService {
                 title: item.title.clone(),
                 episode_label: item.episode_label.clone(),
                 file_id: item.file_id,
-                path: item.path.clone(),
+                path: item
+                    .path
+                    .as_deref()
+                    .map(|path| redact(path, &self.redactor)),
             }),
             instance: item.instance,
             verdict: enum_text(item.verdict),
