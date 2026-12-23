@@ -372,10 +372,26 @@ impl HydraClient {
         map: Option<&LanguageMap>,
     ) -> Result<Vec<HydraCandidate>, HydraError> {
         let mut all = Vec::new();
+        let mut first_error: Option<HydraError> = None;
+        let mut succeeded = false;
         for query in queries {
-            all.extend(self.search(query, map).await?);
+            match self.search(query, map).await {
+                Ok(candidates) => {
+                    succeeded = true;
+                    all.extend(candidates);
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "hydra search_many query failed; continuing");
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
-        Ok(all)
+        match first_error {
+            Some(error) if !succeeded => Err(error),
+            _ => Ok(all),
+        }
     }
 }
 

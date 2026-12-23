@@ -56,7 +56,7 @@ fn find_uses<'a>(steps: &'a [Value], prefix: &str) -> Vec<&'a Value> {
         .collect()
 }
 
-fn build_push_steps<'a>(steps: &'a [Value]) -> Vec<&'a Value> {
+fn build_push_steps(steps: &[Value]) -> Vec<&Value> {
     find_uses(steps, "docker/build-push-action@")
 }
 
@@ -175,6 +175,11 @@ fn ci_workflow_pins_permissions_and_builds() {
     assert_eq!(
         str_get(publish, "if"),
         Some("github.event_name == 'push' && github.ref == 'refs/heads/main'")
+    );
+    assert_eq!(
+        str_get(publish, "needs"),
+        Some("ci"),
+        "publish job must need the ci job"
     );
     let publish_perms = mapping_get(publish, "permissions").expect("publish permissions");
     assert_eq!(

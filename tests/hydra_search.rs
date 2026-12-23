@@ -2,7 +2,7 @@ use sonarri18n::config::{HydraConfig, InstanceKind};
 use sonarri18n::evidence::ExpectedLanguages;
 use sonarri18n::hydra::{
     parse_hydra_results, query_params, select_candidate, ExcludedCandidates, HydraClient,
-    HydraEndpoint, HydraQuery, HYDRA_HTTP_TIMEOUT,
+    HydraEndpoint, HydraError, HydraQuery, HYDRA_HTTP_TIMEOUT,
 };
 use sonarri18n::lang::{language_map_from_entries, ChineseFamily};
 use std::collections::BTreeSet;
@@ -653,4 +653,62 @@ fn excluded_candidates_default_is_empty() {
     assert!(ex.guids.is_empty());
     assert!(BTreeSet::<String>::new().is_empty());
     assert!(ex.normalized_titles.is_empty());
+}
+
+#[tokio::test]
+async fn search_many_collects_successes_and_errors_only_when_all_fail() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("ep", "1"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("ep", "2"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(fixture("hydra_search_results.json")),
+        )
+        .mount(&server)
+        .await;
+    let mut config = cfg();
+    config.base_url = server.uri();
+    let client = HydraClient::new(
+        &config,
+        "hydra-secret".to_string(),
+        ChineseFamily::Macrolanguage,
+        HYDRA_HTTP_TIMEOUT,
+    );
+    let queries = vec![
+        sonarr(Some(12345), Some(1), Some(1)),
+        sonarr(Some(12345), Some(1), Some(2)),
+    ];
+    let many = client.search_many(&queries, None).await.unwrap();
+    assert_eq!(
+        many.len(),
+        3,
+        "second query candidates survive first failure"
+    );
+
+    // All queries fail: Err(first typed error).
+    let server2 = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("boom"))
+        .mount(&server2)
+        .await;
+    let mut config2 = cfg();
+    config2.base_url = server2.uri();
+    let client2 = HydraClient::new(
+        &config2,
+        "hydra-secret".to_string(),
+        ChineseFamily::Macrolanguage,
+        HYDRA_HTTP_TIMEOUT,
+    );
+    let err = client2.search_many(&queries, None).await.unwrap_err();
+    assert!(
+        matches!(err, HydraError::Http { status: 503, .. }),
+        "expected first Http error, got {err:?}"
+    );
 }

@@ -22,6 +22,24 @@ use tracing_subscriber::EnvFilter;
 
 const DB_PATH: &str = "/data/sonarri18n.db";
 
+/// Emergency redact set for config-load errors, built BEFORE any config
+/// loads: every env value of at least 4 chars, plus every non-empty value
+/// of an env var whose name contains `TOKEN` regardless of length.
+fn emergency_redact_set(env: &HashMap<String, String>) -> RedactSet {
+    let values = env
+        .iter()
+        .filter(|(key, value)| {
+            value.chars().count() >= 4 || key.to_ascii_uppercase().contains("TOKEN")
+        })
+        .map(|(_, value)| value.clone())
+        .collect::<Vec<_>>();
+    RedactSet::from_values(values)
+}
+
+fn format_config_error(error: &str, set: &RedactSet) -> String {
+    redact(error, set)
+}
+
 /// Enforce-mode all-off warning (§10.2.1): no mutating remediation step can
 /// ever run. In `dry_run`, Fail becomes `WouldRemediate` instead (no warning).
 fn all_mutating_steps_disabled(config: &Config) -> bool {
@@ -255,13 +273,11 @@ async fn main() -> ExitCode {
         }
         CliCommand::Run => {
             spawn_signal_task(shutdown.clone());
+            let emergency_set = emergency_redact_set(&env);
             let config = match load_config_with_env(&env) {
                 Ok(config) => config,
                 Err(err) => {
-                    eprintln!(
-                        "{}",
-                        redact(&err.to_string(), &new_redact_set(&Config::default(), &env))
-                    );
+                    eprintln!("{}", format_config_error(&err.to_string(), &emergency_set));
                     return ExitCode::from(3);
                 }
             };
@@ -302,7 +318,10 @@ async fn main() -> ExitCode {
                 ExitCode::from(code)
             }
             Err(err) => {
-                eprintln!("{err}");
+                eprintln!(
+                    "{}",
+                    format_config_error(&err.to_string(), &emergency_redact_set(&env))
+                );
                 ExitCode::from(3)
             }
         },
@@ -348,5 +367,27 @@ mod tests {
         let mut config = all_off(EngineMode::Enforce);
         config.hydra = Some(HydraConfig::default());
         assert!(all_mutating_steps_disabled(&config));
+    }
+
+    #[test]
+    fn config_error_format_redacts_env_secrets() {
+        let token = "super-secret-webhook-token-value";
+        let mut env: HashMap<String, String> = HashMap::new();
+        env.insert("WEBHOOK_TOKEN".to_string(), token.to_string());
+        env.insert("SONARR_API_KEY".to_string(), "arr-secret-value".to_string());
+        env.insert("SHORT".to_string(), "ab".to_string());
+        let set = emergency_redact_set(&env);
+        let rendered = format_config_error(
+            &format!("TOML parse error near webhook_token = \"{token}\" key arr-secret-value"),
+            &set,
+        );
+        assert!(!rendered.contains(token), "leaked token: {rendered}");
+        assert!(
+            !rendered.contains("arr-secret-value"),
+            "leaked key: {rendered}"
+        );
+        assert!(rendered.contains("REDACTED"));
+        // Short non-TOKEN values are excluded by the >=4-char rule.
+        assert!(!set.secrets().iter().any(|secret| secret == "ab"));
     }
 }
