@@ -4,7 +4,7 @@ use common::{ffprobe_json_body, write_ffprobe_script, FakeArrClient};
 use sonarri18n::arr::ArrClient;
 use sonarri18n::config::{Config, EngineMode, InstanceConfig, InstanceKind};
 use sonarri18n::engine::{format_episode_label, Engine};
-use sonarri18n::health::HealthRegistry;
+use sonarri18n::health::{HealthRegistry, HealthyArrClient};
 use sonarri18n::notify::NotifyService;
 use sonarri18n::probe::ProbeService;
 use sonarri18n::server::{router, run_server, AppState};
@@ -447,20 +447,10 @@ async fn webhook_through_engine_dispatches_exactly_one_notify_post_for_fail() {
 
 #[tokio::test]
 async fn boot_with_garbage_api_version_still_reaches_serving() {
-    fn find_free_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    }
-
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    async fn boot(status_code: u16) -> (ChildGuard, tempfile::TempDir, String, MockServer) {
+    // Full binary boot uses the fixed /data/sonarri18n.db path (no config DB
+    // key and no env override), so this test reproduces startup steps 2-8
+    // with Store::open on a temp path to keep the DB isolated.
+    async fn boot(status_code: u16) {
         let arr = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api"))
@@ -472,87 +462,182 @@ async fn boot_with_garbage_api_version_still_reaches_serving() {
             .respond_with(ResponseTemplate::new(status_code).set_body_string("{}"))
             .mount(&arr)
             .await;
-        let notify = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status_code).set_body_string("[]"))
+            .mount(&arr)
+            .await;
+        let notify_server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200))
-            .mount(&notify)
+            .mount(&notify_server)
             .await;
 
         let dir = tempfile::tempdir().unwrap();
-        let port = find_free_port();
-        let config_path = dir.path().join("config.toml");
-        let config = format!(
-            "[server]\nhost = \"127.0.0.1\"\nport = {port}\n\n\
-             [notify]\nurl = \"{}/notify\"\n\n\
-             [[instances]]\nkind = \"sonarr\"\nname = \"sonarr-main\"\n\
-             base_url = \"{}\"\napi_key_env = \"SONARR_API_KEY\"\n",
-            notify.uri(),
-            arr.uri()
+        let script = write_ffprobe_script(dir.path(), &ffprobe_json_body(ENG_AUDIO));
+        let mut cfg = base_config(dir.path(), "");
+        cfg.server.port = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        cfg.notify.url = format!("{}/notify", notify_server.uri());
+        cfg.instances[0].base_url = arr.uri();
+        cfg.instances[1].base_url = arr.uri();
+        let config = Arc::new(cfg);
+
+        // Step 2-3: store and shared probe.
+        let store = Arc::new(Store::open(&dir.path().join("ledger.db")).await.unwrap());
+        let probe = Arc::new(
+            ProbeService::new(
+                &config.probe,
+                &config.language,
+                &config.path_map,
+                Some(script),
+            )
+            .unwrap(),
         );
-        std::fs::write(&config_path, config).unwrap();
 
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_sonarri18n"))
-            .env("SONARRI18N_CONFIG", &config_path)
-            .env("SONARR_API_KEY", "secret-key")
-            .env("SONARRI18N_PORT", port.to_string())
-            .env("SONARRI18N_DB_PATH", dir.path().join("ledger.db"))
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        // Step 4: raw api_version tolerates garbage; status outcome captured.
+        let raw = Arc::new(sonarri18n::arr::HttpArrClient::new(
+            &config.instances[0],
+            "secret-key".into(),
+            reqwest::Client::new(),
+        ));
+        assert!(
+            raw.api_version().await.is_ok(),
+            "garbage /api must not fail boot"
+        );
+        let boot_ok = raw.status().await.is_ok();
 
-        let client = reqwest::Client::new();
-        let mut ready = false;
-        for _ in 0..80 {
-            if let Ok(response) = client
-                .get(format!("http://127.0.0.1:{port}/healthz"))
-                .send()
+        // Step 5: registry seeded from boot status; no boot notify.
+        let health = Arc::new(HealthRegistry::new(&config.instances));
+        for instance in &config.instances {
+            health.register(&instance.name).record_boot(
+                instance.name == "sonarr-main" && boot_ok,
+                (!boot_ok).then(|| "http_5xx".to_string()),
+            );
+        }
+        assert!(health.drain_health_events().is_empty());
+
+        // Step 6: wrap raw client; wrap radarr with a default Ok client so
+        // readyz arr check covers both healthy and degraded states.
+        let tracker = health.tracker("sonarr-main").unwrap();
+        let mut arr_clients: HashMap<String, Arc<dyn ArrClient>> = HashMap::new();
+        arr_clients.insert(
+            "sonarr-main".to_string(),
+            Arc::new(HealthyArrClient {
+                inner: raw,
+                tracker,
+            }),
+        );
+        arr_clients.insert("radarr-main".to_string(), Arc::new(FakeArrClient::new()));
+
+        // Step 7: Engine::new derivation reads go through HealthyArrClient;
+        // drain and DROP those boot-era events before re-seeding boot state.
+        let engine = Arc::new(
+            Engine::new(store.clone(), config.clone(), probe.clone(), arr_clients)
                 .await
-            {
+                .unwrap()
+                .with_health_registry(health.clone()),
+        );
+        let engine_era_events = health.drain_health_events();
+        if boot_ok {
+            assert!(
+                engine_era_events.is_empty(),
+                "successful derivation reads must not queue events"
+            );
+        } else {
+            assert!(
+                !engine_era_events.is_empty(),
+                "failed derivation reads must queue into registry, then be dropped at boot"
+            );
+        }
+        for instance in &config.instances {
+            health.record_boot(
+                &instance.name,
+                instance.name == "radarr-main" || boot_ok,
+                (!boot_ok && instance.name == "sonarr-main").then(|| "http_5xx".to_string()),
+            );
+        }
+        let boot_health_events = health.drain_health_events();
+        assert!(boot_health_events.is_empty(), "no boot notify per §14");
+        let notify = Arc::new(NotifyService::new(config.clone(), store.clone()));
+        for event in boot_health_events {
+            notify.dispatch_health(&event).await.unwrap();
+        }
+        assert_eq!(notify_server.received_requests().await.unwrap().len(), 0);
+
+        let boot_snapshot = health.snapshot("sonarr-main").unwrap();
+        assert_eq!(
+            boot_snapshot.state,
+            if boot_ok {
+                sonarri18n::health::InstanceHealthState::Healthy
+            } else {
+                sonarri18n::health::InstanceHealthState::UnhealthyDegraded
+            }
+        );
+        assert_eq!(
+            boot_snapshot.consecutive_failures,
+            if boot_ok { 0 } else { 1 }
+        );
+
+        // Step 8: serve until shutdown cancelled.
+        let port = config.server.port;
+        let state = AppState {
+            config,
+            store,
+            engine,
+            probe,
+            health,
+            notify,
+        };
+        let shutdown = CancellationToken::new();
+        let server_token = shutdown.clone();
+        let handle = tokio::spawn(async move { run_server(state, server_token).await });
+        let base = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::new();
+        let mut served = false;
+        for _ in 0..80 {
+            if let Ok(response) = client.get(format!("{base}/healthz")).send().await {
                 if response.status().as_u16() == 200 {
-                    ready = true;
+                    served = true;
                     break;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        assert!(ready, "boot never reached serving (status {status_code})");
-        (
-            ChildGuard(child),
-            dir,
-            format!("http://127.0.0.1:{port}"),
-            notify,
-        )
+        assert!(served, "boot never reached serving (status {status_code})");
+        assert_eq!(
+            client
+                .get(format!("{base}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            r#"{"status":"ok"}"#
+        );
+        let ready: serde_json::Value = client
+            .get(format!("{base}/readyz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ready["status"], "ready");
+        assert_eq!(ready["checks"]["arr"]["radarr-main"], "ok");
+        assert_eq!(
+            ready["checks"]["arr"]["sonarr-main"],
+            if boot_ok { "ok" } else { "unreachable" }
+        );
+        assert_eq!(notify_server.received_requests().await.unwrap().len(), 0);
+        shutdown.cancel();
+        handle.await.unwrap().unwrap();
     }
 
-    // Boot with status success: healthy, count 0, no boot notify.
-    let (_child, _dir, base, notify) = boot(200).await;
-    let client = reqwest::Client::new();
-    let body: serde_json::Value = client
-        .get(format!("{base}/readyz"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(body["status"], "ready");
-    assert_eq!(body["checks"]["arr"]["sonarr-main"], "ok");
-    assert_eq!(notify.received_requests().await.unwrap().len(), 0);
-
-    // Boot with status failure: unhealthy_degraded, count 1, no notify, still serving.
-    let (_child2, _dir2, base2, notify2) = boot(500).await;
-    let body: serde_json::Value = client
-        .get(format!("{base2}/readyz"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(body["status"], "ready");
-    assert_eq!(body["checks"]["arr"]["sonarr-main"], "unreachable");
-    assert_eq!(notify2.received_requests().await.unwrap().len(), 0);
+    boot(200).await;
+    boot(500).await;
 }
 
 #[test]

@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 const UNHEALTHY_THRESHOLD: u32 = 3;
 const BACKOFF_SECS: [i64; 3] = [60, 120, 300];
@@ -140,18 +140,36 @@ impl TrackerState {
     }
 }
 
-/// Shared per-instance health state with interior mutability.
+/// Shared per-instance health state with interior mutability. All edge
+/// transitions are pushed into the owning [`HealthRegistry`] event queue so
+/// that direct tracker calls (including [`HealthyArrClient`] outcomes) and
+/// registry calls share one event path.
 #[derive(Debug)]
 pub struct HealthTracker {
     instance: String,
     state: Mutex<TrackerState>,
+    registry: Weak<Mutex<RegistryInner>>,
 }
 
 impl HealthTracker {
-    fn new(instance: &str) -> Self {
+    fn new(instance: &str, registry: &Arc<Mutex<RegistryInner>>) -> Self {
         HealthTracker {
             instance: instance.to_string(),
             state: Mutex::new(TrackerState::default()),
+            registry: Arc::downgrade(registry),
+        }
+    }
+
+    /// Pushes an edge-transition event into `RegistryInner.events` under the
+    /// same lock as [`HealthRegistry::drain_health_events`].
+    fn queue(&self, event: Option<HealthNotifyEvent>) -> Option<HealthNotifyEvent> {
+        if let Some(event) = event {
+            if let Some(inner) = self.registry.upgrade() {
+                inner.lock().unwrap().events.push(event.clone());
+            }
+            Some(event)
+        } else {
+            None
         }
     }
 
@@ -174,16 +192,20 @@ impl HealthTracker {
 
     pub fn record_success(&self) -> Option<HealthNotifyEvent> {
         let mut state = self.state.lock().unwrap();
-        state
+        let event = state
             .record_success()
-            .map(|kind| state.event(kind, &self.instance))
+            .map(|kind| state.event(kind, &self.instance));
+        drop(state);
+        self.queue(event)
     }
 
     pub fn record_failure(&self, error_kind: String, now_ms: i64) -> Option<HealthNotifyEvent> {
         let mut state = self.state.lock().unwrap();
-        state
+        let event = state
             .record_failure(error_kind, now_ms)
-            .map(|kind| state.event(kind, &self.instance))
+            .map(|kind| state.event(kind, &self.instance));
+        drop(state);
+        self.queue(event)
     }
 }
 
@@ -197,32 +219,34 @@ struct RegistryInner {
 /// of edge-transition events drained at boot and after each poller sweep.
 #[derive(Debug, Default)]
 pub struct HealthRegistry {
-    inner: Mutex<RegistryInner>,
+    inner: Arc<Mutex<RegistryInner>>,
 }
 
 impl HealthRegistry {
     pub fn new(instances: &[InstanceConfig]) -> Self {
-        let mut trackers = HashMap::with_capacity(instances.len());
-        for instance in instances {
-            trackers.insert(
-                instance.name.clone(),
-                Arc::new(HealthTracker::new(&instance.name)),
-            );
+        let inner = Arc::new(Mutex::new(RegistryInner {
+            trackers: HashMap::with_capacity(instances.len()),
+            events: Vec::new(),
+        }));
+        {
+            let mut guard = inner.lock().unwrap();
+            for instance in instances {
+                guard.trackers.insert(
+                    instance.name.clone(),
+                    Arc::new(HealthTracker::new(&instance.name, &inner)),
+                );
+            }
         }
-        HealthRegistry {
-            inner: Mutex::new(RegistryInner {
-                trackers,
-                events: Vec::new(),
-            }),
-        }
+        HealthRegistry { inner }
     }
 
     pub fn register(&self, instance: &str) -> Arc<HealthTracker> {
         let mut inner = self.inner.lock().unwrap();
+        let registry = Arc::clone(&self.inner);
         inner
             .trackers
             .entry(instance.to_string())
-            .or_insert_with(|| Arc::new(HealthTracker::new(instance)))
+            .or_insert_with(|| Arc::new(HealthTracker::new(instance, &registry)))
             .clone()
     }
 
@@ -236,28 +260,17 @@ impl HealthRegistry {
             .unwrap_or(true)
     }
 
-    fn queue(&self, event: Option<HealthNotifyEvent>) -> Option<HealthNotifyEvent> {
-        if let Some(event) = event {
-            self.inner.lock().unwrap().events.push(event.clone());
-            Some(event)
-        } else {
-            None
-        }
-    }
-
     pub fn record_boot(
         &self,
         instance: &str,
         ok: bool,
         error_kind: Option<String>,
     ) -> Option<HealthNotifyEvent> {
-        let event = self.register(instance).record_boot(ok, error_kind);
-        self.queue(event)
+        self.register(instance).record_boot(ok, error_kind)
     }
 
     pub fn record_success(&self, instance: &str) -> Option<HealthNotifyEvent> {
-        let event = self.register(instance).record_success();
-        self.queue(event)
+        self.register(instance).record_success()
     }
 
     pub fn record_failure(
@@ -266,8 +279,7 @@ impl HealthRegistry {
         error_kind: String,
         now_ms: i64,
     ) -> Option<HealthNotifyEvent> {
-        let event = self.register(instance).record_failure(error_kind, now_ms);
-        self.queue(event)
+        self.register(instance).record_failure(error_kind, now_ms)
     }
 
     pub fn snapshot(&self, instance: &str) -> Option<HealthSnapshot> {
@@ -280,7 +292,7 @@ impl HealthRegistry {
 }
 
 /// Delegating [`ArrClient`] that records every call outcome into the shared
-/// per-instance [`HealthTracker`].
+/// per-instance [`HealthTracker`] (and hence the registry event queue).
 pub struct HealthyArrClient {
     pub inner: Arc<dyn ArrClient>,
     pub tracker: Arc<HealthTracker>,

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,7 @@ use sonarri18n::arr::{ArrClient, HttpArrClient};
 use sonarri18n::cli::{parse_cli, CliCommand};
 use sonarri18n::config::{load_config_with_env, Config};
 use sonarri18n::engine::Engine;
-use sonarri18n::health::{HealthNotifyEvent, HealthRegistry, HealthyArrClient};
+use sonarri18n::health::{HealthRegistry, HealthyArrClient};
 use sonarri18n::notify::NotifyService;
 use sonarri18n::probe::ProbeService;
 use sonarri18n::server::{run_check, run_healthcheck, run_server, AppState, ServerError};
@@ -16,8 +16,7 @@ use sonarri18n::store::Store;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-const DEFAULT_DB_PATH: &str = "/data/sonarri18n.db";
-const DB_PATH_ENV: &str = "SONARRI18N_DB_PATH";
+const DB_PATH: &str = "/data/sonarri18n.db";
 
 #[derive(Debug, thiserror::Error)]
 enum AppError {
@@ -35,13 +34,6 @@ enum AppError {
     Notify(#[from] sonarri18n::notify::NotifyError),
     #[error("HTTP client error: {0}")]
     Http(#[from] reqwest::Error),
-}
-
-fn db_path(env: &HashMap<String, String>) -> PathBuf {
-    env.get(DB_PATH_ENV)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_DB_PATH))
 }
 
 /// Single cancel site shared by the HTTP server (and the Task 11 poller).
@@ -74,7 +66,7 @@ async fn run_service(
     shutdown: CancellationToken,
 ) -> Result<(), AppError> {
     // 2. Open the store and run embedded migrations.
-    let store = Arc::new(Store::open(&db_path(env)).await?);
+    let store = Arc::new(Store::open(Path::new(DB_PATH)).await?);
 
     // 3. Construct the shared probe service (kept as `state.probe`).
     let probe = Arc::new(ProbeService::from_config(&config)?);
@@ -152,14 +144,16 @@ async fn run_service(
     }
 
     // 7. Engine -> NotifyService -> AppState. Engine::new probes each
-    // instance's derivation metadata through the health-wrapped clients;
-    // re-seed boot health after that so boot health state and events reflect
-    // ONLY the step-4 status outcome (§14: no boot notify).
+    // instance's derivation metadata through the health-wrapped clients,
+    // which now queue edge transitions into the shared registry. Drain and
+    // DROP those boot-era events before re-seeding health from the step-4
+    // status outcome, so no boot notify is ever dispatched (§14).
     let engine = Arc::new(
         Engine::new(store.clone(), config.clone(), probe.clone(), arr_clients)
             .await?
             .with_health_registry(health.clone()),
     );
+    let _ = health.drain_health_events();
     for instance in &config.instances {
         match boot_outcomes.get(&instance.name).cloned().unwrap_or(Ok(())) {
             Ok(()) => {
@@ -170,7 +164,7 @@ async fn run_service(
             }
         }
     }
-    let boot_health_events: Vec<HealthNotifyEvent> = health.drain_health_events();
+    let boot_health_events = health.drain_health_events();
     let notify = Arc::new(NotifyService::new(config.clone(), store.clone()));
     for event in boot_health_events {
         if let Err(err) = notify.dispatch_health(&event).await {

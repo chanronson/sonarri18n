@@ -6,7 +6,8 @@ use sonarri18n::config::{Config, InstanceConfig, InstanceKind};
 use sonarri18n::engine::{ItemNotifyEvent, NotifyTrigger};
 use sonarri18n::evidence::{EvidenceSource, ReasonCode, Verdict};
 use sonarri18n::health::{
-    HealthNotifyKind, HealthRegistry, HealthSnapshot, HealthyArrClient, InstanceHealthState,
+    HealthNotifyEvent, HealthNotifyKind, HealthRegistry, HealthSnapshot, HealthyArrClient,
+    InstanceHealthState,
 };
 use sonarri18n::notify::NotifyService;
 use sonarri18n::store::{ItemSeed, ItemState, NotifyDedup, Store};
@@ -208,6 +209,82 @@ async fn healthy_arr_client_records_call_results() {
     assert!(wrapped.status().await.is_ok());
     assert_eq!(tracker.snapshot().state, InstanceHealthState::Healthy);
     assert_eq!(tracker.snapshot().consecutive_failures, 0);
+    // Recovery after a non-notified degraded state emits no event.
+    assert!(registry.drain_health_events().is_empty());
+}
+
+#[tokio::test]
+async fn wrapped_client_three_failures_and_recovery_drain_registry_events_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .and(header("X-Api-Key", "secret"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("{}"))
+        .mount(&server)
+        .await;
+
+    let mut cfg = instance();
+    cfg.base_url = server.uri();
+    let registry = HealthRegistry::new(std::slice::from_ref(&cfg));
+    let tracker = registry.register("sonarr-main");
+    let raw = Arc::new(HttpArrClient::new(
+        &cfg,
+        "secret".into(),
+        reqwest::Client::new(),
+    ));
+    let wrapped = HealthyArrClient {
+        inner: raw,
+        tracker,
+    };
+
+    // Three failures through HealthyArrClient must reach the registry queue.
+    for _ in 0..3 {
+        assert_eq!(
+            wrapped.status().await.unwrap_err().kind(),
+            ArrErrorKind::Http5xx
+        );
+    }
+    assert_eq!(
+        registry.drain_health_events(),
+        vec![HealthNotifyEvent {
+            kind: HealthNotifyKind::InstanceUnhealthy,
+            instance: "sonarr-main".to_string(),
+            consecutive_failures: 3,
+            last_error_kind: Some("http_5xx".to_string()),
+        }]
+    );
+    assert!(registry.drain_health_events().is_empty());
+
+    // Further failure while already unhealthy emits no duplicate event.
+    let before = chrono::Utc::now().timestamp_millis();
+    wrapped.status().await.unwrap_err();
+    let after = chrono::Utc::now().timestamp_millis();
+    assert!(registry.drain_health_events().is_empty());
+    let snapshot = registry.snapshot("sonarr-main").unwrap();
+    assert_eq!(snapshot.state, InstanceHealthState::Unhealthy);
+    assert!(snapshot.next_poll_at_ms >= before + 120_000);
+    assert!(snapshot.next_poll_at_ms <= after + 120_000);
+
+    // Success while unhealthy emits instance_recovered once (iff notified).
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .and(header("X-Api-Key", "secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    assert!(wrapped.status().await.is_ok());
+    assert_eq!(
+        registry.drain_health_events(),
+        vec![HealthNotifyEvent {
+            kind: HealthNotifyKind::InstanceRecovered,
+            instance: "sonarr-main".to_string(),
+            consecutive_failures: 0,
+            last_error_kind: None,
+        }]
+    );
+    assert!(wrapped.status().await.is_ok());
+    assert!(registry.drain_health_events().is_empty());
 }
 
 #[tokio::test]
