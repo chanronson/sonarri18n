@@ -131,6 +131,19 @@ fn ci_workflow_pins_permissions_and_builds() {
     let ci_job = jobs
         .get(Value::String("ci".to_string()))
         .expect("ci job exists");
+    // Job-level permissions: contents read + checks write only. checks:write
+    // is required by rustsec/audit-check to publish on push events (step
+    // fails 403 without it); never contents/packages write on PR jobs.
+    let ci_perms = mapping_get(ci_job, "permissions").expect("ci job permissions");
+    assert_eq!(
+        mapping_get(ci_perms, "contents").and_then(Value::as_str),
+        Some("read")
+    );
+    assert_eq!(
+        mapping_get(ci_perms, "checks").and_then(Value::as_str),
+        Some("write")
+    );
+    assert!(mapping_get(ci_perms, "packages").is_none());
     let ci_steps = steps(ci_job);
 
     let run_commands: Vec<&str> = ci_steps

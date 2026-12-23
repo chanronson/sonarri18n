@@ -10,6 +10,13 @@ permissions:
 jobs:
   ci:
     runs-on: ubuntu-latest
+    # checks:write lets rustsec/audit-check publish its check on push events
+    # (without it the step fails with 403 after a clean audit). No contents
+    # or packages write on this PR-triggered job; fork PR tokens are
+    # read-only regardless.
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
