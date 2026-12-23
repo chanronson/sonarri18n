@@ -293,6 +293,18 @@ impl Rig {
         self.store.list_actions(row.pk).await.unwrap()
     }
 
+    async fn check_count(&self, key: &str) -> i64 {
+        let row = self.item(key).await;
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.db_path.display()))
+            .await
+            .unwrap();
+        sqlx::query_scalar("SELECT COUNT(*) FROM file_checks WHERE item_pk=?")
+            .bind(row.pk)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    }
+
     async fn notify_count(&self, item_key: &str, state: &str, reason: &str) -> i64 {
         let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", self.db_path.display()))
             .await
@@ -486,14 +498,21 @@ async fn queue_guard_checkpoints_stop_without_attempt_increment() {
     assert_eq!(actions[0].outcome, ActionOutcome::NoOp);
     assert_eq!(actions[0].attempt_no, 0);
 
-    // Second stop still does not increment attempts.
+    // First guard (a) wake with guard still true: reruns ONLY guard (a),
+    // records no file_check, preserves WaitingAction and guard_stops++.
+    let checks_after_accept = rig.check_count(&p.item_key).await;
     rig.due_now(&p.item_key).await;
     rig.process(&p.item_key, NOW).await;
     let row = rig.item(&p.item_key).await;
     assert_eq!(row.guard_stops, 2);
     assert_eq!(row.remediation_attempts, 0);
+    assert_eq!(row.state, ItemState::WaitingAction);
+    assert_eq!(row.current_step, None);
+    assert_eq!(row.recheck_next_step, None);
     assert_eq!(row.next_action_at, Some(NOW + 1_800_000));
+    assert_eq!(rig.check_count(&p.item_key).await, checks_after_accept);
     assert_eq!(rig.actions(&p.item_key).await.len(), 2);
+    assert!(rig.arr.mutating_calls().is_empty());
 
     // Third stop (QUEUE_GUARD_MAX_STOPS=3) -> DoneExhausted(queue_guard_persistent).
     rig.due_now(&p.item_key).await;
@@ -515,17 +534,28 @@ async fn queue_guard_checkpoints_stop_without_attempt_increment() {
         1
     );
 
-    // Wake after guard stop reruns only guard (a); passing guard starts one round.
+    // Wake after guard stop reruns only guard (a); passing guard then probes
+    // in that same wake and starts one round.
     let rig = matrix_rig(true, false, false, |_| {}).await;
     rig.arr.state.lock().unwrap().queue = vec![english_queue_item("other")];
     let p = rig.payload();
     rig.accept().await;
+    let checks_after_accept = rig.check_count(&p.item_key).await;
+    // Guard still true: no probe, no file_check row, no mutating call.
+    rig.due_now(&p.item_key).await;
+    rig.process(&p.item_key, NOW).await;
+    assert_eq!(rig.check_count(&p.item_key).await, checks_after_accept);
+    assert_eq!(rig.actions(&p.item_key).await.len(), 2);
+    assert_eq!(rig.item(&p.item_key).await.guard_stops, 2);
+    assert!(rig.arr.mutating_calls().is_empty());
+    // Guard cleared: probe happens on this wake and starts one round.
     rig.arr.state.lock().unwrap().queue.clear();
     rig.due_now(&p.item_key).await;
     rig.process(&p.item_key, NOW).await;
+    assert_eq!(rig.check_count(&p.item_key).await, checks_after_accept);
     let row = rig.item(&p.item_key).await;
     assert_eq!(row.remediation_attempts, 1);
-    assert_eq!(row.guard_stops, 1);
+    assert_eq!(row.guard_stops, 2);
     assert_eq!(row.current_step, Some(RemediationStep::FinalRecheck));
     assert_eq!(row.recheck_next_step, None);
     assert_eq!(row.next_action_at, Some(NOW + 60_000));
@@ -536,7 +566,10 @@ async fn queue_guard_checkpoints_stop_without_attempt_increment() {
         .into_iter()
         .map(|a| a.step)
         .collect();
-    assert_eq!(steps, vec!["queue_guard_stop", "mark_failed"]);
+    assert_eq!(
+        steps,
+        vec!["queue_guard_stop", "queue_guard_stop", "mark_failed"]
+    );
 
     // Checkpoint (c): preserves final_recheck and recheck_next_step.
     let rig = matrix_rig(true, false, true, |_| {}).await;

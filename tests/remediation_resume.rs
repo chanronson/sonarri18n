@@ -33,6 +33,8 @@ struct ArrState {
     movies: HashMap<i64, Movie>,
     movie_files: HashMap<i64, MovieFile>,
     file_errors: HashMap<i64, ArrError>,
+    episodes_error: Option<ArrError>,
+    movie_error: Option<ArrError>,
     history: HistoryPage,
     command_state: CommandState,
     mutating_log: Vec<String>,
@@ -112,6 +114,28 @@ impl ScriptedArr {
             .file_errors
             .insert(file_id, error);
     }
+
+    fn install_movie_file(&self, movie_id: i64, file_id: i64, path: &str, size: i64, mtime: i64) {
+        let mut state = self.state.lock().unwrap();
+        state.movies.insert(
+            movie_id,
+            Movie {
+                id: movie_id,
+                movie_file_id: Some(file_id),
+                ..Movie::default()
+            },
+        );
+        state.movie_files.insert(
+            file_id,
+            MovieFile {
+                id: file_id,
+                path: path.to_string(),
+                size: Some(size),
+                mtime: Some(mtime),
+                ..MovieFile::default()
+            },
+        );
+    }
 }
 
 #[async_trait]
@@ -135,27 +159,21 @@ impl ArrClient for ScriptedArr {
         Ok(Series::default())
     }
     async fn movie(&self, id: i64) -> Result<Movie, ArrError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .movies
-            .get(&id)
-            .cloned()
-            .unwrap_or_default())
+        let state = self.state.lock().unwrap();
+        if let Some(error) = &state.movie_error {
+            return Err(error.clone());
+        }
+        Ok(state.movies.get(&id).cloned().unwrap_or_default())
     }
     async fn episode(&self, _id: i64) -> Result<Episode, ArrError> {
         Ok(Episode::default())
     }
     async fn episodes_for_series(&self, series_id: i64) -> Result<Vec<Episode>, ArrError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .episodes
-            .get(&series_id)
-            .cloned()
-            .unwrap_or_default())
+        let state = self.state.lock().unwrap();
+        if let Some(error) = &state.episodes_error {
+            return Err(error.clone());
+        }
+        Ok(state.episodes.get(&series_id).cloned().unwrap_or_default())
     }
     async fn episode_file(&self, file_id: i64) -> Result<EpisodeFile, ArrError> {
         let state = self.state.lock().unwrap();
@@ -169,9 +187,11 @@ impl ArrClient for ScriptedArr {
             .ok_or_else(|| ArrError::new(ArrErrorKind::NotFound, Some(404), "episode file gone"))
     }
     async fn movie_file(&self, file_id: i64) -> Result<MovieFile, ArrError> {
-        self.state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        if let Some(error) = state.file_errors.get(&file_id) {
+            return Err(error.clone());
+        }
+        state
             .movie_files
             .get(&file_id)
             .cloned()
@@ -231,10 +251,20 @@ struct Rig {
     store: Arc<Store>,
     arr: Arc<ScriptedArr>,
     engine: Engine,
+    kind: InstanceKind,
+    instance: String,
 }
 
 impl Rig {
     async fn new(tweak: impl FnOnce(&mut Config)) -> Rig {
+        Self::new_for(InstanceKind::Sonarr, tweak).await
+    }
+
+    async fn new_radarr(tweak: impl FnOnce(&mut Config)) -> Rig {
+        Self::new_for(InstanceKind::Radarr, tweak).await
+    }
+
+    async fn new_for(kind: InstanceKind, tweak: impl FnOnce(&mut Config)) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let media_dir = dir.path().join("media");
         std::fs::create_dir_all(&media_dir).unwrap();
@@ -250,12 +280,16 @@ impl Rig {
             "/media".to_string(),
             media_dir.to_string_lossy().into_owned(),
         );
+        let (name, api_key_env) = match kind {
+            InstanceKind::Sonarr => ("sonarr-main", "SONARR_API_KEY"),
+            InstanceKind::Radarr => ("radarr-main", "RADARR_API_KEY"),
+        };
         cfg.instances.push(InstanceConfig {
-            kind: InstanceKind::Sonarr,
-            name: "sonarr-main".to_string(),
+            kind,
+            name: name.to_string(),
             base_url: "http://127.0.0.1:9".to_string(),
             url_base: String::new(),
-            api_key_env: "SONARR_API_KEY".to_string(),
+            api_key_env: api_key_env.to_string(),
             default_languages: None,
             check_mode: None,
         });
@@ -268,7 +302,7 @@ impl Rig {
         let store = Arc::new(Store::open(&dir.path().join("ledger.db")).await.unwrap());
         let arr = Arc::new(ScriptedArr::new());
         let mut clients: HashMap<String, Arc<dyn ArrClient>> = HashMap::new();
-        clients.insert("sonarr-main".to_string(), arr.clone());
+        clients.insert(name.to_string(), arr.clone());
         let engine = Engine::new(store.clone(), Arc::new(cfg), probe, clients)
             .await
             .unwrap();
@@ -278,6 +312,8 @@ impl Rig {
             store,
             arr,
             engine,
+            kind,
+            instance: name.to_string(),
         }
     }
 
@@ -295,16 +331,32 @@ impl Rig {
     }
 
     fn payload(&self) -> DownloadPayload {
+        let (media_id, episode_ids, episode_label, file_id, item_key) = match self.kind {
+            InstanceKind::Sonarr => (
+                7,
+                vec![7],
+                Some("S01E01".to_string()),
+                42,
+                make_item_key(&self.instance, InstanceKind::Sonarr, 7, &[7]),
+            ),
+            InstanceKind::Radarr => (
+                9,
+                Vec::new(),
+                None,
+                88,
+                make_item_key(&self.instance, InstanceKind::Radarr, 9, &[]),
+            ),
+        };
         DownloadPayload {
-            kind: InstanceKind::Sonarr,
-            instance: "sonarr-main".to_string(),
-            item_key: make_item_key("sonarr-main", InstanceKind::Sonarr, 7, &[7]),
-            media_id: 7,
+            kind: self.kind,
+            instance: self.instance.clone(),
+            item_key,
+            media_id,
             title: "Test Show".to_string(),
-            episode_label: Some("S01E01".to_string()),
-            episode_ids: vec![7],
+            episode_label,
+            episode_ids,
             download_id: Some("dl-1".to_string()),
-            file_id: Some(42),
+            file_id: Some(file_id),
             path: Some("/media/show.mkv".to_string()),
             size: Some(8),
             mtime: Some(1_700_000_000),
@@ -594,18 +646,128 @@ async fn file_replaced_during_final_recheck_resets_and_reprobes() {
     let rig = enforce_flags(true, false, false, false, |_| {}).await;
     let p = rig.payload();
     rig.accept().await;
-    rig.arr.state.lock().unwrap().episode_files.remove(&42);
+    rig.arr
+        .install_episode_file(7, 42, "/media/show.mkv", 8, 1_700_000_000);
     rig.arr.set_file_error(
         42,
         ArrError::new(ArrErrorKind::Unauthorized, Some(401), "no"),
     );
+    let before_actions = rig.actions(&p.item_key).await.len();
     rig.due_now(&p.item_key).await;
+    rig.arr.clear_mutating();
     rig.process(&p.item_key, NOW).await;
     let row = rig.item(&p.item_key).await;
     assert_eq!(row.state, ItemState::WaitingAction);
+    assert_eq!(row.current_step, Some(RemediationStep::FinalRecheck));
+    assert_eq!(row.recheck_next_step, None);
+    assert_eq!(row.next_action_at, Some(NOW + 1_800_000));
     assert_eq!(row.remediation_attempts, 1);
     assert_eq!(row.probe_retries, 0);
     assert_eq!(row.guard_stops, 0);
+    assert_eq!(rig.actions(&p.item_key).await.len(), before_actions);
+    assert!(rig.arr.mutating_calls().is_empty());
+}
+
+#[tokio::test]
+async fn final_recheck_lookup_failure_holds_step_without_actions() {
+    // Non-404 lookup errors at every lookup site: hold the wait, preserve
+    // current_step and recheck_next_step verbatim, record no actions and make
+    // zero mutating calls. Retry after one attempt cooldown (1_800_000 ms).
+    let error_cases = [
+        ArrError::new(ArrErrorKind::Unauthorized, Some(401), "unauthorized"),
+        ArrError::new(ArrErrorKind::Http5xx, Some(500), "server error"),
+    ];
+    for error in error_cases {
+        // Sonarr stored-file lookup (episode_file).
+        let rig = enforce_flags(true, false, true, false, |_| {}).await;
+        let p = rig.payload();
+        rig.accept().await;
+        rig.arr
+            .install_episode_file(7, 42, "/media/show.mkv", 8, 1_700_000_000);
+        rig.arr.set_file_error(42, error.clone());
+        let before_actions = rig.actions(&p.item_key).await.len();
+        rig.due_now(&p.item_key).await;
+        rig.arr.clear_mutating();
+        let result = rig.process(&p.item_key, NOW).await;
+        assert!(result.notifications.is_empty());
+        let row = rig.item(&p.item_key).await;
+        assert_eq!(row.state, ItemState::WaitingAction);
+        assert_eq!(row.current_step, Some(RemediationStep::FinalRecheck));
+        assert_eq!(row.recheck_next_step, Some(RecheckNextStep::ArrSearch));
+        assert_eq!(row.next_action_at, Some(NOW + 1_800_000));
+        assert_eq!(row.remediation_attempts, 1);
+        assert_eq!(row.lease_owner, None);
+        assert_eq!(rig.actions(&p.item_key).await.len(), before_actions);
+        assert!(rig.arr.mutating_calls().is_empty());
+
+        // Sonarr current-file lookup (episodes_for_series).
+        let rig = enforce_flags(true, false, true, false, |_| {}).await;
+        let p = rig.payload();
+        rig.accept().await;
+        rig.arr.state.lock().unwrap().episodes_error = Some(error.clone());
+        let before_actions = rig.actions(&p.item_key).await.len();
+        rig.due_now(&p.item_key).await;
+        rig.arr.clear_mutating();
+        let result = rig.process(&p.item_key, NOW).await;
+        assert!(result.notifications.is_empty());
+        let row = rig.item(&p.item_key).await;
+        assert_eq!(row.state, ItemState::WaitingAction);
+        assert_eq!(row.current_step, Some(RemediationStep::FinalRecheck));
+        assert_eq!(row.recheck_next_step, Some(RecheckNextStep::ArrSearch));
+        assert_eq!(row.next_action_at, Some(NOW + 1_800_000));
+        assert_eq!(rig.actions(&p.item_key).await.len(), before_actions);
+        assert!(rig.arr.mutating_calls().is_empty());
+
+        // Radarr current-file lookup (movie).
+        let rig = Rig::new_radarr(|cfg| {
+            cfg.remediation.mark_failed = true;
+            cfg.remediation.delete_wrong_file = false;
+            cfg.remediation.arr_search = true;
+            cfg.remediation.hydra_fallback = false;
+        })
+        .await;
+        let p = rig.payload();
+        rig.accept().await;
+        rig.arr.state.lock().unwrap().movie_error = Some(error.clone());
+        let before_actions = rig.actions(&p.item_key).await.len();
+        rig.due_now(&p.item_key).await;
+        rig.arr.clear_mutating();
+        let result = rig.process(&p.item_key, NOW).await;
+        assert!(result.notifications.is_empty());
+        let row = rig.item(&p.item_key).await;
+        assert_eq!(row.state, ItemState::WaitingAction);
+        assert_eq!(row.current_step, Some(RemediationStep::FinalRecheck));
+        assert_eq!(row.recheck_next_step, Some(RecheckNextStep::ArrSearch));
+        assert_eq!(row.next_action_at, Some(NOW + 1_800_000));
+        assert_eq!(rig.actions(&p.item_key).await.len(), before_actions);
+        assert!(rig.arr.mutating_calls().is_empty());
+
+        // Radarr stored-file lookup (movie_file).
+        let rig = Rig::new_radarr(|cfg| {
+            cfg.remediation.mark_failed = true;
+            cfg.remediation.delete_wrong_file = false;
+            cfg.remediation.arr_search = true;
+            cfg.remediation.hydra_fallback = false;
+        })
+        .await;
+        let p = rig.payload();
+        rig.accept().await;
+        rig.arr
+            .install_movie_file(9, 88, "/media/show.mkv", 8, 1_700_000_000);
+        rig.arr.set_file_error(88, error.clone());
+        let before_actions = rig.actions(&p.item_key).await.len();
+        rig.due_now(&p.item_key).await;
+        rig.arr.clear_mutating();
+        let result = rig.process(&p.item_key, NOW).await;
+        assert!(result.notifications.is_empty());
+        let row = rig.item(&p.item_key).await;
+        assert_eq!(row.state, ItemState::WaitingAction);
+        assert_eq!(row.current_step, Some(RemediationStep::FinalRecheck));
+        assert_eq!(row.recheck_next_step, Some(RecheckNextStep::ArrSearch));
+        assert_eq!(row.next_action_at, Some(NOW + 1_800_000));
+        assert_eq!(rig.actions(&p.item_key).await.len(), before_actions);
+        assert!(rig.arr.mutating_calls().is_empty());
+    }
 }
 
 #[tokio::test]

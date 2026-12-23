@@ -602,6 +602,9 @@ enum CurrentFile {
     ExpectedAbsence,
     /// Stored-file 404 on a row satisfying `is_done_gone_eligible`.
     DoneGone,
+    /// Typed non-404 lookup failure (401/403/5xx/network): the file
+    /// identity is unverified, so the item holds without step advance.
+    LookupFailed,
 }
 
 fn is_rejected_arr_error(error: &ArrError) -> bool {
@@ -1131,17 +1134,59 @@ impl Engine {
             });
         }
 
+        let mut guard_a_checked = false;
         if self.config.engine.mode == EngineMode::Enforce {
             match item.current_step {
                 Some(RemediationStep::FinalRecheck) => {
                     return self.final_recheck_wake(item, now_ms).await;
                 }
                 Some(_) => return self.resume_enforce_item(item, now_ms).await,
-                None => {}
+                None => {
+                    // A checkpoint (a) stop leaves `current_step=NULL` per
+                    // §10.2.1. The durable `queue_guard_stop` action with
+                    // checkpoint "a" identifies this wake without schema
+                    // changes. Re-run ONLY guard (a) before any probe.
+                    if self.is_round_start_guard_stop(&item).await? {
+                        let mut notifications = Vec::new();
+                        let guard = self
+                            .guard_checkpoint(&mut item, GuardCheckpoint::RoundStart, now_ms)
+                            .await?;
+                        notifications.extend(guard.notifications);
+                        if guard.stopped {
+                            return Ok(ProcessResult { notifications });
+                        }
+                        guard_a_checked = true;
+                    }
+                }
             }
         }
 
-        self.probe_and_decide(item, media_info, now_ms, false).await
+        self.probe_and_decide(item, media_info, now_ms, false, guard_a_checked)
+            .await
+    }
+
+    /// Detects a durable checkpoint (a) guard-stop wait from the ledger:
+    /// `WaitingAction`, `current_step=NULL`, and last action
+    /// `queue_guard_stop` with checkpoint "a" (§9.5.1 guard-stop resume).
+    async fn is_round_start_guard_stop(&self, item: &ItemRow) -> Result<bool, EngineError> {
+        if item.current_step.is_some() || item.state != ItemState::WaitingAction {
+            return Ok(false);
+        }
+        let actions = self.store.list_actions(item.pk).await?;
+        Ok(actions.last().is_some_and(|action| {
+            action.step == "queue_guard_stop"
+                && action.outcome == ActionOutcome::NoOp
+                && serde_json::from_str::<serde_json::Value>(&action.detail_json)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("checkpoint")
+                            .and_then(|checkpoint| checkpoint.as_str())
+                            .map(str::to_string)
+                    })
+                    .as_deref()
+                    == Some("a")
+        }))
     }
 
     /// Probes a file identity and applies the verdict rules (§9.3, §9.4).
@@ -1153,6 +1198,7 @@ impl Engine {
         media_info: Option<&RawMediaInfo>,
         now_ms: i64,
         recheck_new_file: bool,
+        guard_a_checked: bool,
     ) -> Result<ProcessResult, EngineError> {
         let expected = expected_from_json(&item.expected_json)?;
         let path = item.path.clone().unwrap_or_default();
@@ -1245,7 +1291,9 @@ impl Engine {
                         .await?
                         .into_iter()
                         .collect();
-                    let round = self.enforce_round(item, &expected, now_ms).await?;
+                    let round = self
+                        .enforce_round(item, &expected, now_ms, guard_a_checked)
+                        .await?;
                     notifications.extend(round.notifications);
                     Ok(ProcessResult { notifications })
                 }
@@ -1572,15 +1620,20 @@ impl Engine {
         mut item: ItemRow,
         _expected: &ExpectedLanguages,
         now_ms: i64,
+        skip_guard_a: bool,
     ) -> Result<ProcessResult, EngineError> {
         let mut notifications = Vec::new();
         // Checkpoint (a) runs FIRST, before the round-start increment and cap.
-        let guard = self
-            .guard_checkpoint(&mut item, GuardCheckpoint::RoundStart, now_ms)
-            .await?;
-        notifications.extend(guard.notifications);
-        if guard.stopped {
-            return Ok(ProcessResult { notifications });
+        // On a wake from a guard (a) stop, guard (a) already passed before the
+        // probe in that wake; do not run the guard twice (§9.5.1).
+        if !skip_guard_a {
+            let guard = self
+                .guard_checkpoint(&mut item, GuardCheckpoint::RoundStart, now_ms)
+                .await?;
+            notifications.extend(guard.notifications);
+            if guard.stopped {
+                return Ok(ProcessResult { notifications });
+            }
         }
 
         // All mutating steps off in enforce: no round starts, no attempt
@@ -2328,7 +2381,19 @@ impl Engine {
                     .store
                     .apply_new_file_identity(item.pk, &identity, now_ms)
                     .await?;
-                return self.probe_and_decide(item, None, now_ms, true).await;
+                return self.probe_and_decide(item, None, now_ms, true, false).await;
+            }
+            CurrentFile::LookupFailed => {
+                // Typed read failure: the file identity is unverified. Hold
+                // the wait with step fields and actions untouched; retry after
+                // one attempt cooldown. No step advance, no mutating call.
+                item.state = ItemState::WaitingAction;
+                item.next_action_at = Some(now_ms.saturating_add(
+                    (self.config.engine.attempt_cooldown_secs as i64).saturating_mul(1000),
+                ));
+                clear_lease(&mut item);
+                self.store.save_item(&item, now_ms).await?;
+                return Ok(ProcessResult { notifications });
             }
             CurrentFile::Same | CurrentFile::ExpectedAbsence => {}
         }
@@ -2423,7 +2488,7 @@ impl Engine {
                             error = %error,
                             "recheck current file lookup failed"
                         );
-                        return Ok(CurrentFile::Same);
+                        return Ok(CurrentFile::LookupFailed);
                     }
                 }
             }
@@ -2436,7 +2501,7 @@ impl Engine {
                         error = %error,
                         "recheck current file lookup failed"
                     );
-                    return Ok(CurrentFile::Same);
+                    return Ok(CurrentFile::LookupFailed);
                 }
             },
         };
@@ -2474,7 +2539,7 @@ impl Engine {
                     error = %error,
                     "recheck stored file lookup failed"
                 );
-                return Ok(CurrentFile::Same);
+                return Ok(CurrentFile::LookupFailed);
             }
         };
         let path = (!path.is_empty()).then_some(path.as_str());
