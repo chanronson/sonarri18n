@@ -36,6 +36,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
+/// Annotation marking items whose derivation ran against an incomplete
+/// boot cache; cleared on normal derivation and on revival.
+pub const CACHE_INCOMPLETE_ANNOTATION: &str = "cache_incomplete";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DerivationInput {
     pub kind: InstanceKind,
@@ -906,7 +910,7 @@ impl Engine {
             }
         }
 
-        Ok(Engine {
+        let engine = Engine {
             store,
             config,
             probe,
@@ -915,7 +919,25 @@ impl Engine {
             health_registry: None,
             hydra: None,
             redactor: Arc::new(RedactSet::empty()),
-        })
+        };
+        // Boot load succeeded for an instance: revive terminal Unknowns a
+        // previous run stamped cache_incomplete while its cache was down.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for instance in &engine.config.instances {
+            if engine.cache_complete(&instance.name) {
+                if let Err(error) = engine
+                    .revive_cache_incomplete_unknowns(&instance.name, now_ms)
+                    .await
+                {
+                    tracing::warn!(
+                        instance = %instance.name,
+                        error = %error,
+                        "boot cache revival failed"
+                    );
+                }
+            }
+        }
+        Ok(engine)
     }
 
     /// True iff languages, profiles, and formats all loaded OK for the
@@ -936,15 +958,22 @@ impl Engine {
     /// Reloads languages, profiles, and formats for one instance.
     /// Returns completeness after the refresh; any failure leaves the
     /// instance incomplete so derivation yields no expected language.
+    /// On an incomplete→complete transition, cache-caused terminal
+    /// Unknown items for the instance are revived (see
+    /// [`Self::revive_cache_incomplete_unknowns`]).
     pub async fn refresh_instance_cache(&self, instance: &str) -> bool {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.refresh_instance_cache_at(instance, now_ms).await
+    }
+
+    fn apply_refresh_results(
+        &self,
+        instance: &str,
+        languages: Result<Vec<crate::arr::ArrLanguage>, ArrError>,
+        profiles: Result<Vec<QualityProfile>, ArrError>,
+        formats: Result<Vec<CustomFormat>, ArrError>,
+    ) -> bool {
         let family = self.config.language.chinese_family;
-        let Some(client) = self.arr_clients.get(instance).cloned() else {
-            self.caches.lock().unwrap().complete.remove(instance);
-            return false;
-        };
-        let languages = client.languages().await;
-        let profiles = client.quality_profiles().await;
-        let formats = client.custom_formats().await;
         let mut complete = true;
         let mut guard = self.caches.lock().unwrap();
         match languages {
@@ -989,6 +1018,95 @@ impl Engine {
             guard.complete.remove(instance);
         }
         complete
+    }
+
+    pub async fn refresh_instance_cache_at(&self, instance: &str, now_ms: i64) -> bool {
+        let was_complete = self.cache_complete(instance);
+        let Some(client) = self.arr_clients.get(instance).cloned() else {
+            self.caches.lock().unwrap().complete.remove(instance);
+            return false;
+        };
+        let languages = client.languages().await;
+        let profiles = client.quality_profiles().await;
+        let formats = client.custom_formats().await;
+        let complete = self.apply_refresh_results(instance, languages, profiles, formats);
+        if complete && !was_complete {
+            if let Err(error) = self
+                .revive_cache_incomplete_unknowns(instance, now_ms)
+                .await
+            {
+                tracing::warn!(instance = %instance, error = %error, "cache revival failed");
+            }
+        }
+        complete
+    }
+
+    /// Revives terminal cache-caused Unknowns for one instance and
+    /// re-derives their expected languages from the stored row fields
+    /// (the quality profile id is not persisted, so profile-rank
+    /// derivation is unavailable here; overrides/defaults still apply).
+    pub async fn revive_cache_incomplete_unknowns(
+        &self,
+        instance: &str,
+        now_ms: i64,
+    ) -> Result<usize, EngineError> {
+        let keys = self
+            .store
+            .revive_cache_incomplete_unknowns(instance, CACHE_INCOMPLETE_ANNOTATION, now_ms)
+            .await?;
+        for key in &keys {
+            if let Some(mut row) = self.store.get_item(key).await? {
+                let derivation = self.rederive_from_stored(&row);
+                row.expected_json = expected_to_json(derivation.expected.as_ref());
+                row.check_mode = derivation.check_mode;
+                self.store.save_item(&row, now_ms).await?;
+            }
+        }
+        Ok(keys.len())
+    }
+
+    fn rederive_from_stored(&self, item: &ItemRow) -> DerivationResult {
+        let fallback = DerivationResult {
+            expected: None,
+            check_mode: item.check_mode,
+        };
+        let Some(instance) = self.config.instance_by_name(&item.instance) else {
+            return fallback;
+        };
+        if !self.cache_complete(&item.instance) {
+            return fallback;
+        }
+        let (language_map, formats) = {
+            let guard = self.caches.lock().unwrap();
+            (
+                guard
+                    .language_maps
+                    .get(&item.instance)
+                    .cloned()
+                    .unwrap_or_default(),
+                guard
+                    .custom_formats
+                    .get(&item.instance)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        let input = DerivationInput {
+            kind: item.kind,
+            media_id: item.media_id,
+            tvdb_id: (item.kind == InstanceKind::Sonarr).then_some(item.media_id),
+            tmdb_id: (item.kind == InstanceKind::Radarr).then_some(item.media_id),
+            title: item.title.clone(),
+            original_language: None,
+        };
+        derive_languages(
+            &input,
+            None,
+            &formats,
+            &language_map,
+            &self.config,
+            instance,
+        )
     }
 
     async fn file_identity(&self, payload: &DownloadPayload) -> FileIdentity {
@@ -1114,7 +1232,13 @@ impl Engine {
             corroboration_json: None,
             state: ItemState::Pending,
             next_action_at: None,
-            annotation: None,
+            // Incomplete cache at derivation: mark so a later refresh can
+            // revive the resulting Unknown; clear on normal derivation.
+            annotation: if self.cache_complete(&payload.instance) {
+                None
+            } else {
+                Some(CACHE_INCOMPLETE_ANNOTATION.to_string())
+            },
         }
     }
 
@@ -1295,7 +1419,23 @@ impl Engine {
         media_info: Option<&RawMediaInfo>,
         now_ms: i64,
     ) -> Result<ProcessResult, EngineError> {
-        let expected = expected_from_json(&item.expected_json)?;
+        let mut expected = expected_from_json(&item.expected_json)?;
+        // Cache-incomplete marker: re-derive now that the cache is complete
+        // (covers items stamped while incomplete but not yet terminal when
+        // the refresh happened); clear the marker on normal derivation.
+        if item.annotation.as_deref() == Some(CACHE_INCOMPLETE_ANNOTATION) {
+            if expected.codes.is_empty() && self.cache_complete(&item.instance) {
+                let derivation = self.rederive_from_stored(&item);
+                item.annotation = None;
+                if let Some(rederived) = derivation.expected {
+                    item.expected_json = expected_to_json(Some(&rederived));
+                    item.check_mode = derivation.check_mode;
+                    expected = rederived;
+                }
+            } else if !expected.codes.is_empty() {
+                item.annotation = None;
+            }
+        }
 
         // Manual-import guard: no downloadId => SkippedManual, log-only.
         if item

@@ -671,3 +671,53 @@ async fn concurrent_claims_exactly_one_wins_without_busy() {
         assert_eq!(row.lease_expires_at, Some(now + 120_000));
     }
 }
+
+#[tokio::test]
+async fn revive_cache_incomplete_unknowns_only_flips_marked_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("ledger.db")).await.unwrap();
+    let now = 1_700_000_000_000;
+
+    let mut marked = seed("marked", 1, ItemState::DoneUnknown);
+    marked.expected_json = "[]".to_string();
+    marked.reason = Some(ReasonCode::NoExpectedLanguage);
+    marked.verdict = Some(Verdict::Unknown);
+    marked.annotation = Some("cache_incomplete".to_string());
+    store.upsert_item(&marked, now).await.unwrap();
+    let mut row = store.get_item("marked").await.unwrap().unwrap();
+    row.probe_retries = 4;
+    row.remediation_attempts = 2;
+    row.current_step = Some(RemediationStep::MarkFailed);
+    store.save_item(&row, now).await.unwrap();
+
+    let mut unmarked = seed("unmarked", 2, ItemState::DoneUnknown);
+    unmarked.reason = Some(ReasonCode::NoExpectedLanguage);
+    store.upsert_item(&unmarked, now).await.unwrap();
+
+    let mut other = seed("other-instance", 3, ItemState::DoneUnknown);
+    other.instance = "radarr-main".to_string();
+    other.reason = Some(ReasonCode::NoExpectedLanguage);
+    other.annotation = Some("cache_incomplete".to_string());
+    store.upsert_item(&other, now).await.unwrap();
+
+    let revived = store
+        .revive_cache_incomplete_unknowns("sonarr-main", "cache_incomplete", now + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(revived, vec!["marked".to_string()]);
+
+    let row = store.get_item("marked").await.unwrap().unwrap();
+    assert_eq!(row.state, ItemState::Pending);
+    assert_eq!(row.annotation, None);
+    assert_eq!(row.probe_retries, 0);
+    assert_eq!(row.remediation_attempts, 2, "attempts are kept");
+    assert_eq!(row.next_action_at, Some(now + 1_000));
+    assert_eq!(row.current_step, None);
+    assert_eq!(row.recheck_next_step, None);
+
+    let row = store.get_item("unmarked").await.unwrap().unwrap();
+    assert_eq!(row.state, ItemState::DoneUnknown);
+    let row = store.get_item("other-instance").await.unwrap().unwrap();
+    assert_eq!(row.state, ItemState::DoneUnknown);
+    assert_eq!(row.annotation.as_deref(), Some("cache_incomplete"));
+}

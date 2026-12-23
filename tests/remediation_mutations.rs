@@ -1288,3 +1288,94 @@ async fn incomplete_boot_cache_yields_unknown_and_refresh_restores_derivation() 
     assert_ne!(row.verdict, Some(Verdict::Unknown));
     assert_eq!(env.stub.delete_calls().len(), 1);
 }
+
+#[tokio::test]
+async fn refresh_revives_cache_incomplete_unknown_and_rederives() {
+    let env = TestEnv::new(
+        EngineMode::Enforce,
+        InstanceKind::Sonarr,
+        |_| {},
+        |state| {
+            state.languages_result = Some(Err(ArrError::new(
+                ArrErrorKind::Http5xx,
+                Some(500),
+                "HTTP 500",
+            )));
+        },
+    )
+    .await;
+    let p = sonarr_payload();
+    env.accept(&p, NOW).await;
+    let row = env.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::DoneUnknown);
+    assert_eq!(row.annotation.as_deref(), Some("cache_incomplete"));
+
+    env.stub.set_languages_result(Some(Ok(Vec::new())));
+    assert!(
+        env.engine
+            .refresh_instance_cache_at("sonarr-main", NOW)
+            .await
+    );
+    let row = env.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::Pending);
+    assert_eq!(row.annotation, None);
+    assert_eq!(row.expected_json, "[\"en\"]");
+    assert_eq!(row.probe_retries, 0);
+
+    // Revived item now processes normally (JPN audio fails en in enforce).
+    env.process(&p.item_key, NOW).await;
+    let row = env.item(&p.item_key).await;
+    assert_ne!(row.state, ItemState::DoneUnknown);
+    assert_eq!(env.stub.delete_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn boot_load_revives_cache_incomplete_unknown_from_previous_run() {
+    let env = TestEnv::new(
+        EngineMode::Enforce,
+        InstanceKind::Sonarr,
+        |_| {},
+        |state| {
+            state.languages_result = Some(Err(ArrError::new(
+                ArrErrorKind::Http5xx,
+                Some(500),
+                "HTTP 500",
+            )));
+        },
+    )
+    .await;
+    let p = sonarr_payload();
+    env.accept(&p, NOW).await;
+    assert_eq!(
+        env.item(&p.item_key).await.annotation.as_deref(),
+        Some("cache_incomplete")
+    );
+
+    // "Restart" over the same DB with the languages endpoint healthy:
+    // Engine::new loads the cache and revives the terminal item at boot.
+    env.stub.set_languages_result(Some(Ok(Vec::new())));
+    let mut cfg = base_config(EngineMode::Enforce, InstanceKind::Sonarr);
+    cfg.path_map.insert(
+        "/media".to_string(),
+        env._dir.path().join("media").to_string_lossy().into_owned(),
+    );
+    let probe = Arc::new(
+        ProbeService::new(
+            &cfg.probe,
+            &cfg.language,
+            &cfg.path_map,
+            Some(env._script_path.clone()),
+        )
+        .unwrap(),
+    );
+    let mut clients: HashMap<String, Arc<dyn ArrClient>> = HashMap::new();
+    clients.insert("sonarr-main".to_string(), env.stub.clone());
+    let engine2 = Engine::new(env.store.clone(), Arc::new(cfg), probe, clients)
+        .await
+        .unwrap();
+    assert!(engine2.cache_complete("sonarr-main"));
+    let row = env.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::Pending);
+    assert_eq!(row.annotation, None);
+    assert_eq!(row.expected_json, "[\"en\"]");
+}

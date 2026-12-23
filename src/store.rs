@@ -907,6 +907,45 @@ impl Store {
             .ok_or_else(|| invalid(format!("item pk {pk} missing after update")))
     }
 
+    /// Revives terminal `DoneUnknown(no_expected_language)` items carrying
+    /// the given annotation (set when derivation ran against an incomplete
+    /// boot cache): back to `Pending`, annotation cleared, `probe_retries`
+    /// reset, resume/step/command and lease fields cleared, due at
+    /// `now_ms`. `remediation_attempts` and `guard_stops` are kept.
+    /// Returns the revived item keys in pk order.
+    pub async fn revive_cache_incomplete_unknowns(
+        &self,
+        instance: &str,
+        annotation: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT item_key FROM items WHERE instance=? AND state='DoneUnknown' \
+             AND reason='no_expected_language' AND annotation=? ORDER BY pk",
+        )
+        .bind(instance)
+        .bind(annotation)
+        .fetch_all(&self.pool)
+        .await?;
+        if !keys.is_empty() {
+            sqlx::query(
+                "UPDATE items SET state='Pending', annotation=NULL, probe_retries=0, \
+                 next_action_at=?, current_step=NULL, recheck_next_step=NULL, \
+                 arr_command_id=NULL, arr_search_issued_at=NULL, round_started_at=NULL, \
+                 lease_owner=NULL, lease_expires_at=NULL, updated_at=? \
+                 WHERE instance=? AND state='DoneUnknown' \
+                 AND reason='no_expected_language' AND annotation=?",
+            )
+            .bind(now_ms)
+            .bind(now_ms)
+            .bind(instance)
+            .bind(annotation)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(keys)
+    }
+
     pub async fn record_file_check(&self, check: &FileCheckRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT OR IGNORE INTO file_checks(file_fingerprint, item_pk, verdict, reason, \
