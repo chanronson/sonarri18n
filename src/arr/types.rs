@@ -318,6 +318,15 @@ pub struct Movie {
     pub original_language: Option<LanguageRef>,
     #[serde(default, deserialize_with = "deserialize_opt_i32")]
     pub year: Option<i32>,
+    #[serde(
+        default,
+        rename = "movieFile",
+        alias = "movieFileId",
+        alias = "movie_file_id",
+        alias = "movie_file",
+        deserialize_with = "deserialize_opt_i64"
+    )]
+    pub movie_file_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

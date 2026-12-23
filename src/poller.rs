@@ -629,9 +629,20 @@ impl Poller {
             }
         };
 
-        // Current file for the item (Sonarr episode list; Radarr has no
-        // file id on the movie payload, so stored fetch decides there).
+        // Current file for the item: Sonarr episode list, or the Radarr
+        // movie payload's movieFile.id. Absent means no current file is
+        // known, so the stored lookup decides (404 context below).
         let mut current_id: Option<i64> = None;
+        if instance.kind == InstanceKind::Radarr {
+            match client.movie(row.media_id).await {
+                Ok(movie) => {
+                    current_id = movie.movie_file_id.filter(|id| *id > 0);
+                }
+                Err(err) => {
+                    tracing::warn!(instance = %instance.name, item = %row.item_key, error = %err, "current file lookup failed");
+                }
+            }
+        }
         if instance.kind == InstanceKind::Sonarr {
             match client.episodes_for_series(row.media_id).await {
                 Ok(episodes) => {

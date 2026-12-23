@@ -150,9 +150,14 @@ async fn run_service(
     // DROP those boot-era events before re-seeding health from the step-4
     // status outcome, so no boot notify is ever dispatched (§14).
     let engine = Arc::new(
-        Engine::new(store.clone(), config.clone(), probe.clone(), arr_clients.clone())
-            .await?
-            .with_health_registry(health.clone()),
+        Engine::new(
+            store.clone(),
+            config.clone(),
+            probe.clone(),
+            arr_clients.clone(),
+        )
+        .await?
+        .with_health_registry(health.clone()),
     );
     let _ = health.drain_health_events();
     for instance in &config.instances {
@@ -177,17 +182,24 @@ async fn run_service(
         }
     }
 
-    // 8. Construct the poller, start it on the shared shutdown token,
+    // 8. AppState first, then the poller on the shared shutdown token,
     // then serve until that token is cancelled.
-    let poller = Poller::new(store.clone(), engine.clone(), config.clone(), arr_clients.clone(), health.clone(), notify.clone());
     let state = AppState {
-        config,
-        store,
-        engine,
+        config: config.clone(),
+        store: store.clone(),
+        engine: engine.clone(),
         probe,
-        health,
-        notify,
+        health: health.clone(),
+        notify: notify.clone(),
     };
+    let poller = Poller::new(
+        store.clone(),
+        engine.clone(),
+        config.clone(),
+        arr_clients.clone(),
+        health.clone(),
+        notify.clone(),
+    );
     tokio::spawn(poller.run(shutdown.clone()));
     run_server(state, shutdown).await?;
     Ok(())

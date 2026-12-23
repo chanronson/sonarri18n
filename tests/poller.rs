@@ -102,6 +102,18 @@ impl TestClient {
             .insert(file.id, Ok(file));
     }
 
+    fn set_movie_file_error(&self, id: i64, error: ArrError) {
+        self.state
+            .lock()
+            .unwrap()
+            .movie_files
+            .insert(id, Err(error));
+    }
+
+    fn set_movie(&self, movie: Movie) {
+        self.state.lock().unwrap().movies.insert(movie.id, movie);
+    }
+
     fn set_episodes_for_series(&self, series_id: i64, episodes: Vec<Episode>) {
         self.state
             .lock()
@@ -403,8 +415,10 @@ impl Env {
             .mount(&notify_server)
             .await;
 
-        let mut cfg = Config::default();
-        cfg.instances = instances.clone();
+        let mut cfg = Config {
+            instances: instances.clone(),
+            ..Config::default()
+        };
         cfg.notify.url = notify_server.uri();
         cfg.path_map.insert(
             "/media".to_string(),
@@ -663,9 +677,12 @@ async fn sweep_paginates_history_page_fixture_over_http() {
         .unwrap(),
     );
 
-    let mut cfg = Config::default();
-    cfg.instances = vec![sonarr_instance()];
-    cfg.instances[0].base_url = server.uri();
+    let mut instance = sonarr_instance();
+    instance.base_url = server.uri();
+    let mut cfg = Config {
+        instances: vec![instance],
+        ..Config::default()
+    };
     cfg.path_map.insert(
         "/tv".to_string(),
         dir.path().join("tv").to_string_lossy().into_owned(),
@@ -1094,4 +1111,96 @@ async fn poller_dispatches_engine_results_and_health_events() {
         .map(|b| b["event"].as_str().unwrap())
         .collect();
     assert_eq!(events, vec!["instance_unhealthy", "instance_recovered"]);
+}
+
+#[test]
+fn movie_fixture_exposes_movie_file_id() {
+    let movie: Movie = serde_json::from_str(&arr_fixture("movie.json")).unwrap();
+    assert_eq!(movie.movie_file_id, Some(88));
+    let absent: Movie = serde_json::from_str(r#"{"id":9,"title":"No File"}"#).unwrap();
+    assert_eq!(absent.movie_file_id, None);
+    let by_id: Movie = serde_json::from_str(r#"{"id":9,"movieFileId":77}"#).unwrap();
+    assert_eq!(by_id.movie_file_id, Some(77));
+}
+
+#[tokio::test]
+async fn radarr_replacement_via_movie_lookup_revives_not_done_gone() {
+    let env = Env::new(ENG_AUDIO, false, vec![radarr_instance()]).await;
+    let key = make_item_key("radarr-main", InstanceKind::Radarr, 9, &[]);
+    let fp = env
+        .fingerprint(
+            "radarr-main",
+            InstanceKind::Radarr,
+            88,
+            "/media/movie.mkv",
+            100,
+            1_700_000_000,
+        )
+        .await;
+    let mut spec = seed_spec(key.clone(), InstanceKind::Radarr);
+    spec.episode_ids = vec![];
+    spec.file_id = Some(88);
+    spec.path = Some("/media/movie.mkv".to_string());
+    spec.size = Some(100);
+    spec.fingerprint = Some(fp);
+    spec.state = ItemState::DonePass;
+    spec.probe_retries = 2;
+    spec.guard_stops = 1;
+    spec.remediation_attempts = 2;
+    seed_item(&env.store, spec, NOW).await;
+
+    // Old file deleted; GET /movie/9 now reports a different movieFile id.
+    env.client
+        .set_movie_file_error(88, err(ArrErrorKind::NotFound, 404));
+    env.client.set_movie(Movie {
+        id: 9,
+        title: "Test Movie".to_string(),
+        movie_file_id: Some(99),
+        ..Movie::default()
+    });
+    env.client.set_movie_file(MovieFile {
+        id: 99,
+        path: "/media/show2.mkv".to_string(),
+        size: Some(200),
+        mtime: Some(1_700_000_100),
+        languages: vec![],
+        media_info: None,
+    });
+    env.client.set_history_page(history_page(1, 0, vec![]));
+
+    let report = env.poller.sweep_once(NOW + 5_000).await.unwrap();
+    assert_eq!(report.reconciled, 1);
+
+    let row = env.item(&key).await;
+    assert_ne!(row.state, ItemState::DoneGone);
+    assert_eq!(row.file_id, Some(99));
+    assert_eq!(row.path.as_deref(), Some("/media/show2.mkv"));
+    assert_eq!(row.remediation_attempts, 2);
+    assert_eq!(row.probe_retries, 0);
+    assert_eq!(row.guard_stops, 0);
+    assert_eq!(
+        row.state,
+        ItemState::DonePass,
+        "revived item re-probes to Pass"
+    );
+}
+
+#[tokio::test]
+async fn radarr_moviefile_absent_eligible_row_becomes_done_gone() {
+    let env = Env::new(ENG_AUDIO, false, vec![radarr_instance()]).await;
+    let key = make_item_key("radarr-main", InstanceKind::Radarr, 9, &[]);
+    let mut spec = seed_spec(key.clone(), InstanceKind::Radarr);
+    spec.file_id = Some(88);
+    spec.path = Some("/media/movie.mkv".to_string());
+    spec.fingerprint = Some("fp-radarr-gone".to_string());
+    seed_item(&env.store, spec, NOW).await;
+
+    // Stored file 404 and the movie payload carries no current movieFile.
+    env.client
+        .set_movie_file_error(88, err(ArrErrorKind::NotFound, 404));
+    env.client.set_history_page(history_page(1, 0, vec![]));
+
+    env.poller.sweep_once(NOW).await.unwrap();
+    assert_eq!(env.item(&key).await.state, ItemState::DoneGone);
+    assert_eq!(env.notify_bodies().await.len(), 0);
 }
