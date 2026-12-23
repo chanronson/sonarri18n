@@ -24,7 +24,9 @@ fn parse_yaml(relative: &str) -> Value {
 }
 
 fn mapping_get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    value.as_mapping().and_then(|map| map.get(Value::String(key.to_string())))
+    value
+        .as_mapping()
+        .and_then(|map| map.get(Value::String(key.to_string())))
 }
 
 fn str_get<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -143,6 +145,14 @@ fn ci_workflow_pins_permissions_and_builds() {
         ci_text.contains("audit"),
         "ci workflow must run cargo audit"
     );
+    assert!(
+        ci_text.contains("uses: rustsec/audit-check@v2.0.0"),
+        "ci workflow must pin existing cargo-audit action ref v2.0.0"
+    );
+    assert!(
+        !ci_text.contains("uses: rustsec/audit-check@v2\n"),
+        "ci workflow must not pin nonexistent rustsec/audit-check@v2"
+    );
 
     assert_qemu_and_buildx(ci_steps, "ci job");
     let build_steps = build_push_steps(ci_steps);
@@ -187,7 +197,11 @@ fn ci_workflow_pins_permissions_and_builds() {
         "publish job logs in to ghcr.io"
     );
     let publish_build = build_push_steps(publish_steps);
-    assert_eq!(publish_build.len(), 1, "publish job has one build-push step");
+    assert_eq!(
+        publish_build.len(),
+        1,
+        "publish job has one build-push step"
+    );
     let publish_with = mapping_get(publish_build[0], "with").expect("publish build with");
     assert_eq!(
         mapping_get(publish_with, "push").and_then(Value::as_bool),
@@ -238,10 +252,7 @@ fn release_workflow_pins_guard_tags_and_attestations() {
     );
 
     let jobs = jobs(&release);
-    let release_job = jobs
-        .values()
-        .next()
-        .expect("release workflow has a job");
+    let release_job = jobs.values().next().expect("release workflow has a job");
     let release_steps = steps(release_job);
 
     let guard_index = release_steps
