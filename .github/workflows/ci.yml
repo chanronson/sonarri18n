@@ -20,9 +20,14 @@ jobs:
       - run: cargo clippy -- -D warnings
       - run: cargo test
       - run: cargo build --release
+      # Ignored advisories (see ci-setup-report): rsa is only in the lockfile
+      # via sqlx-mysql (feature off, not compiled); libsqlite3-sys CVE needs a
+      # crafted local DB+WAL pair, paths here are operator-controlled.
+      # Proper fix for both is a sqlx bump (Cargo.toml, frozen for this PR).
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0459
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6

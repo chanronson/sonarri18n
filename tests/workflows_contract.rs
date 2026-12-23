@@ -165,6 +165,16 @@ fn ci_workflow_pins_permissions_and_builds() {
         !ci_text.contains("uses: rustsec/audit-check@v2\n"),
         "ci workflow must not pin nonexistent rustsec/audit-check@v2"
     );
+    // Documented audit ignores only: rsa (sqlx-mysql optional dep, feature
+    // off, not compiled) and libsqlite3-sys (crafted local DB+WAL pair;
+    // fix is a sqlx bump). Any change here must update the CI report.
+    let audit_steps = find_uses(ci_steps, "rustsec/audit-check@");
+    assert_eq!(audit_steps.len(), 1, "ci job has one audit-check step");
+    let audit_with = mapping_get(audit_steps[0], "with").expect("audit with");
+    assert_eq!(
+        str_get(audit_with, "ignore"),
+        Some("RUSTSEC-2023-0071,RUSTSEC-2026-0459")
+    );
 
     assert_qemu_and_buildx(ci_steps, "ci job");
     let build_steps = build_push_steps(ci_steps);
