@@ -18,6 +18,7 @@ use crate::evidence::CheckMode;
 use crate::health::InstanceHealthState;
 use crate::instances::TestConnectionResult;
 use crate::lang::{normalise_config_language, ChineseFamily};
+use crate::library::scan_library;
 use crate::live::{load_live_state, LiveState};
 use crate::redact::{redact, RedactSet};
 use crate::server::AppState;
@@ -102,6 +103,7 @@ pub fn routes() -> Router<AppState> {
             put(update_instance).delete(delete_instance),
         )
         .route("/api/poll/now", post(poll_now))
+        .route("/api/library/scan", post(scan_library_now))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1720,4 +1722,42 @@ async fn poll_now(
     require_csrf(&rt, &headers, &session)?;
     state.poll_trigger.notify_one();
     Ok((StatusCode::ACCEPTED, Json(json!({"triggered": true}))))
+}
+
+async fn scan_library_now(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let report = scan_library(&state.engine, &rt.redactor, now_ms()).await;
+    state.poll_trigger.notify_one();
+    let instances: Vec<Value> = report
+        .instances
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "instance": red_string(&entry.instance, &rt.redactor),
+                "kind": entry.kind,
+                "scanned": entry.scanned,
+                "created": entry.created,
+                "revived": entry.revived,
+                "unchanged": entry.unchanged,
+                "failed": entry.failed,
+                "error": entry.error.map(|error| red_string(&error, &rt.redactor)),
+            })
+        })
+        .collect();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "triggered": true,
+            "scanned": report.scanned,
+            "created": report.created,
+            "revived": report.revived,
+            "unchanged": report.unchanged,
+            "failed": report.failed,
+            "instances": instances,
+        })),
+    ))
 }

@@ -28,6 +28,8 @@
     tabPanels: Array.from(document.querySelectorAll(".tab-panel")),
     pollStatus: document.getElementById("poll-status"),
     pollNowBtn: document.getElementById("poll-now-btn"),
+    scanLibraryBtn: document.getElementById("scan-library-btn"),
+    libraryScanStatus: document.getElementById("library-scan-status"),
     currentUser: document.getElementById("current-user"),
     logoutBtn: document.getElementById("logout-btn"),
     errorBanner: document.getElementById("error-banner"),
@@ -165,6 +167,7 @@
     refreshTimer: null,
     refreshing: false,
     actionBusy: false,
+    libraryScanBusy: false,
     settingsDerivationStrategy: "profile_or_config",
   };
 
@@ -315,6 +318,9 @@
     hideDetail();
     clearBanner();
     setText(dom.pollStatus, "");
+    state.libraryScanBusy = false;
+    dom.scanLibraryBtn.disabled = false;
+    setText(dom.libraryScanStatus, "");
   }
 
   function showApp() {
@@ -1498,6 +1504,39 @@
         }
       } finally {
         dom.pollNowBtn.disabled = false;
+      }
+    });
+
+    dom.scanLibraryBtn.addEventListener("click", async () => {
+      if (state.libraryScanBusy) {
+        return;
+      }
+      clearBanner();
+      state.libraryScanBusy = true;
+      dom.scanLibraryBtn.disabled = true;
+      setText(dom.libraryScanStatus, "Scanning library...");
+      try {
+        const data = await api("/api/library/scan", { method: "POST" });
+        const summary = `Library scan: ${data.scanned || 0} scanned, ${data.created || 0} created, ${data.revived || 0} revived, ${data.unchanged || 0} unchanged, ${data.failed || 0} failed.`;
+        const errors = Array.isArray(data.instances)
+          ? data.instances
+              .filter((entry) => entry && typeof entry.error === "string" && entry.error)
+              .map((entry) => `${entry.instance}: ${entry.error}`)
+          : [];
+        if (errors.length > 0) {
+          setText(dom.libraryScanStatus, `${summary} Errors: ${errors.join("; ")}`);
+        } else {
+          setText(dom.libraryScanStatus, summary);
+        }
+        await refreshActiveView(false);
+      } catch (error) {
+        if (error.status !== 401) {
+          setText(dom.libraryScanStatus, "");
+          showError(error.message || "Failed to scan library");
+        }
+      } finally {
+        state.libraryScanBusy = false;
+        dom.scanLibraryBtn.disabled = false;
       }
     });
 

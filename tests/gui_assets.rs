@@ -19,6 +19,8 @@ fn index_has_login_form_and_tabs() {
         "login-password",
         "logout-btn",
         "poll-now-btn",
+        "scan-library-btn",
+        "library-scan-status",
         "override-form",
         "mode-select",
         "delete-confirm-input",
@@ -285,6 +287,7 @@ fn js_requests_all_api_routes() {
         "/force-remediate",
         "/delete-file",
         "/api/poll/now",
+        "/api/library/scan",
     ];
     for route in routes {
         assert!(

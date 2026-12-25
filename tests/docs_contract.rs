@@ -154,6 +154,28 @@ fn readme_documents_force_import() {
 }
 
 #[test]
+fn readme_documents_library_scan() {
+    let text = readme();
+    let required: &[&str] = &[
+        "## Library scan",
+        "Scan library",
+        "`POST /api/library/scan`",
+        "`GET /api/v3/episodefile`",
+        "`GET /api/v3/moviefile`",
+        "`library_scan`",
+        "`DonePass`",
+        "`dry_run` makes no mutating",
+        "`enforce` runs the normal remediation",
+        "does not scan automatically",
+        "missing path",
+        "missing parent ID",
+    ];
+    for needle in required {
+        assert!(text.contains(needle), "README.md must contain {needle:?}");
+    }
+}
+
+#[test]
 fn readme_documents_web_gui() {
     let text = readme();
     let required: &[&str] = &[

@@ -263,7 +263,7 @@ Logout removes the server session and clears the cookie.
 ### Pages and controls
 
 The header has six tabs: Overview, Instances, Items, Overrides, Actions, and Settings.
-The header has a `Poll now` button and a `Log out` button.
+The header has `Poll now`, `Scan library`, and `Log out` buttons.
 The active view refreshes every 5 seconds for Overview, Instances, Items, Overrides, and Actions.
 The Settings tab loads on tab entry and after a save. It does not auto-refresh.
 
@@ -564,6 +564,36 @@ A missing or empty `outputPath` logs a warning and makes no mutation.
 A manual import lookup failure logs a warning and does not delete the queue item.
 The handled-item memory does not survive a restart.
 
+## Library scan
+
+The GUI header has a `Scan library` button.
+It calls `POST /api/library/scan` with a valid session and CSRF header.
+The endpoint returns `202` with scan counts and per-instance results.
+The scan reads `GET /api/v3/episodefile` for each Sonarr instance.
+It reads `GET /api/v3/moviefile` for each Radarr instance.
+It creates missing ledger items as `Pending`.
+It revives eligible existing items as `Pending`.
+It keeps `remediation_attempts`, `download_id`, and `history_id` on revival.
+It does not reset an active lease, `InProgress`, `WaitingAction`, `Pending`, or a `DonePass` item with the same file fingerprint.
+It resets `probe_retries`, resume fields, and verdict fields on revival.
+A changed file fingerprint clears `guard_stops` and installs the new file identity.
+A file with missing path, missing parent ID, missing episode IDs, or failed metadata counts as failed and creates no partial row.
+A file-list error on one instance does not stop scans for other instances.
+The response redacts API keys and other secrets from instance errors.
+The scan makes no mutating *arr call and no Hydra call.
+It wakes the poller after queueing.
+The poller then runs the normal due-work path with the live effective mode.
+`dry_run` makes no mutating *arr or Hydra call.
+A mismatch becomes `WouldRemediate` with intent actions.
+`enforce` runs the normal remediation ladder, guards, and attempt caps.
+The scan sets annotation `library_scan` on scanned items without a `download_id`.
+This annotation lets the normal probe run instead of marking the file `DoneManual`.
+A later webhook or history ingest may refresh the row through the normal path.
+The app does not scan automatically.
+Click `Scan library` to run a scan on demand.
+If the poller is not running, queued rows stay `Pending` until a later poll sweep.
+Large libraries can take time to probe after the scan returns.
+
 ## Health, readiness, and check
 
 `GET /healthz` returns `200` once the server serves requests.
@@ -610,6 +640,8 @@ Exit code `3` means a usage or IO error.
 - Force import handled-item dedup is in memory only and resets on restart.
 - Force import sends no Slack or outbound webhook notification.
 - Force import cannot scan a stuck queue item without `outputPath`.
+- Library scan runs only on demand and has no schedule.
+- A library scan does not merge rows when a Sonarr episode set changes its item key.
 
 ## Releases
 
