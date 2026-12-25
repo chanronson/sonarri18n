@@ -146,6 +146,11 @@ fn loads_defaults_and_enforces_contract() {
     assert!(validate_instance_name("Upper").is_err());
     assert!(validate_instance_name("a.b").is_err());
     assert!(validate_instance_name(&"a".repeat(65)).is_err());
+    let reserved = validate_instance_name("test").unwrap_err();
+    assert!(
+        reserved.to_string().contains("reserved instance name"),
+        "unexpected error: {reserved}"
+    );
 
     // Empty instance list is valid (GUI-only deployments).
     let (_d, e) = env_with_config("instances = []\n", &[("SONARR_API_KEY", "x")]);
@@ -179,6 +184,21 @@ api_key_env = "SONARR_API_KEY"
 "#;
     let (_d, e) = env_with_config(upper, &[("SONARR_API_KEY", "a")]);
     assert!(load_config_with_env(&e).is_err());
+
+    // Reserved name fails config validation too.
+    let reserved = r#"
+[[instances]]
+kind = "sonarr"
+name = "test"
+base_url = "http://a:8989"
+api_key_env = "SONARR_API_KEY"
+"#;
+    let (_d, e) = env_with_config(reserved, &[("SONARR_API_KEY", "a")]);
+    let err = load_config_with_env(&e).unwrap_err();
+    assert!(
+        err.to_string().contains("reserved instance name"),
+        "unexpected error: {err}"
+    );
 
     // Explicit empty default_languages stays empty; instance absent is None,
     // explicit [] is Some([]).

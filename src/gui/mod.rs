@@ -1046,9 +1046,13 @@ fn instance_view(
     })
 }
 
-async fn probe_instance_health(state: &AppState, rt: &GuiRuntime, name: &str) {
+async fn probe_instance_health(
+    state: &AppState,
+    rt: &GuiRuntime,
+    name: &str,
+) -> (bool, Option<String>) {
     let Some(entry) = state.instances.get(name) else {
-        return;
+        return (true, None);
     };
     match entry.client.api_version().await {
         Ok(info) => {
@@ -1074,9 +1078,11 @@ async fn probe_instance_health(state: &AppState, rt: &GuiRuntime, name: &str) {
     match outcome {
         Ok(()) => {
             state.health.record_boot(name, true, None);
+            (true, None)
         }
         Err(error_kind) => {
-            state.health.record_boot(name, false, error_kind);
+            state.health.record_boot(name, false, error_kind.clone());
+            (false, error_kind)
         }
     }
 }
@@ -1157,11 +1163,12 @@ async fn create_instance(
         check_mode,
     );
     state.instances.upsert_config(config, row.api_key.clone());
-    probe_instance_health(&state, &rt, &row.name).await;
+    let (boot_ok, boot_error) = probe_instance_health(&state, &rt, &row.name).await;
     state
         .engine
         .reload_instance_cache(&row.name, now_ms())
         .await;
+    reapply_boot_health(&state, &row.name, boot_ok, boot_error);
     let view = instance_view(&row, &state, &rt.redactor)?;
     Ok(Json(json!({"instance": view})))
 }
@@ -1229,13 +1236,22 @@ async fn update_instance(
         check_mode,
     );
     state.instances.upsert_config(config, row.api_key.clone());
-    probe_instance_health(&state, &rt, &row.name).await;
+    let (boot_ok, boot_error) = probe_instance_health(&state, &rt, &row.name).await;
     state
         .engine
         .reload_instance_cache(&row.name, now_ms())
         .await;
+    reapply_boot_health(&state, &row.name, boot_ok, boot_error);
     let view = instance_view(&row, &state, &rt.redactor)?;
     Ok(Json(json!({"instance": view})))
+}
+
+fn reapply_boot_health(state: &AppState, name: &str, boot_ok: bool, boot_error: Option<String>) {
+    // Cache reload calls the health-wrapped metadata client and can change
+    // the tracker or queue transition events. Restore the boot outcome from
+    // the status probe and drop boot-era events for this instance.
+    state.health.record_boot(name, boot_ok, boot_error);
+    state.health.discard_events_for(name);
 }
 
 async fn delete_instance(

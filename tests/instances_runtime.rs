@@ -60,6 +60,23 @@ fn health_unregister_removes_tracker_and_events() {
     assert!(registry.tracker("instance-b").is_some());
 }
 
+#[test]
+fn discard_events_for_removes_only_target_instance_events() {
+    let registry = HealthRegistry::new(&[
+        instance("instance-a", "http://127.0.0.1:9"),
+        instance("instance-b", "http://127.0.0.1:9"),
+    ]);
+    for _ in 0..3 {
+        registry.record_failure("instance-a", "timeout".into(), 1_000);
+        registry.record_failure("instance-b", "timeout".into(), 1_000);
+    }
+    registry.discard_events_for("instance-a");
+    let events = registry.drain_health_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].instance, "instance-b");
+    assert!(registry.drain_health_events().is_empty());
+}
+
 #[tokio::test]
 async fn manager_upsert_adds_secret_and_wrapped_client() {
     let server = MockServer::start().await;
@@ -279,5 +296,105 @@ async fn test_connection_success_and_failure() {
     assert!(
         error.contains("REDACTED"),
         "failed error missing redaction: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_connection_success_redacts_one_off_and_stored_keys() {
+    let server = MockServer::start().await;
+    let one_off_key = "one-off-echo-key-888";
+    let stored_key = "stored-echo-key-999";
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(header("X-Api-Key", one_off_key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "current": format!("4.0.0-{one_off_key}")
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .and(header("X-Api-Key", one_off_key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "appName": format!("Sonarr {one_off_key}"),
+            "version": format!("4.0.0.{one_off_key}")
+        })))
+        .mount(&server)
+        .await;
+
+    let health = Arc::new(HealthRegistry::new(&[]));
+    let redactor = Arc::new(RedactSet::empty());
+    let manager = InstanceManager::new(health, redactor.clone());
+    let config = instance("temp-instance", &server.uri());
+
+    let result = manager
+        .test_connection(&config, one_off_key.to_string())
+        .await;
+    assert!(result.ok);
+    let version = result.version.expect("version present");
+    let app_name = result.app_name.expect("app name present");
+    assert!(!version.contains(one_off_key), "version leaked: {version}");
+    assert!(
+        !app_name.contains(one_off_key),
+        "app name leaked: {app_name}"
+    );
+    assert!(
+        version.contains("REDACTED"),
+        "version not redacted: {version}"
+    );
+    assert!(
+        app_name.contains("REDACTED"),
+        "app name not redacted: {app_name}"
+    );
+    assert!(!redactor
+        .secrets()
+        .iter()
+        .any(|secret| secret == one_off_key));
+    assert!(manager.get("temp-instance").is_none());
+
+    // The stored-key path uses the shared redaction set.
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(header("X-Api-Key", stored_key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "current": "4.0.0"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .and(header("X-Api-Key", stored_key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "appName": format!("Sonarr {stored_key}"),
+            "version": format!("4.0.0.{stored_key}")
+        })))
+        .mount(&server)
+        .await;
+    let stored_config = instance("stored-instance", &server.uri());
+    manager.upsert_config(stored_config.clone(), stored_key.to_string());
+    assert!(redactor.secrets().iter().any(|secret| secret == stored_key));
+
+    let stored_result = manager
+        .test_connection(&stored_config, stored_key.to_string())
+        .await;
+    assert!(stored_result.ok);
+    let stored_version = stored_result.version.expect("version present");
+    let stored_app_name = stored_result.app_name.expect("app name present");
+    assert!(
+        !stored_version.contains(stored_key),
+        "stored version leaked: {stored_version}"
+    );
+    assert!(
+        !stored_app_name.contains(stored_key),
+        "stored app name leaked: {stored_app_name}"
+    );
+    assert!(
+        stored_version.contains("REDACTED"),
+        "stored version not redacted: {stored_version}"
+    );
+    assert!(
+        stored_app_name.contains("REDACTED"),
+        "stored app name not redacted: {stored_app_name}"
     );
 }

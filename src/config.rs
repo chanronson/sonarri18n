@@ -361,8 +361,12 @@ pub fn effective_port(env: &HashMap<String, String>, config_port: u16) -> u16 {
 }
 
 /// Validates a webhook instance name against `^[a-z0-9][a-z0-9_-]{0,63}$`.
+/// The literal name `test` is reserved for the GUI test-connection route.
 pub fn validate_instance_name(name: &str) -> Result<(), ConfigError> {
     let bytes = name.as_bytes();
+    if name == "test" {
+        return Err(invalid("instance name \"test\" (reserved instance name)"));
+    }
     if bytes.is_empty() || bytes.len() > 64 {
         return Err(invalid(format!(
             "instance name {:?} (length must be 1..=64)",

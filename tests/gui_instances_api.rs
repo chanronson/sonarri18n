@@ -9,7 +9,7 @@ use sonarri18n::config::{Config, InstanceKind};
 use sonarri18n::engine::Engine;
 use sonarri18n::evidence::{CheckMode, EvidenceSource, ReasonCode, Verdict};
 use sonarri18n::gui::runtime_from_config;
-use sonarri18n::health::HealthRegistry;
+use sonarri18n::health::{HealthRegistry, InstanceHealthState};
 use sonarri18n::instances::InstanceManager;
 use sonarri18n::live::LiveState;
 use sonarri18n::notify::NotifyService;
@@ -469,6 +469,7 @@ async fn instance_validation_duplicate_and_name_mismatch() {
     // Invalid fields are 400 with no DB/runtime changes.
     for body in [
         json!({"name": "Bad Name", "kind": "sonarr", "base_url": UNREACHABLE_URL, "api_key": "k"}),
+        json!({"name": "test", "kind": "sonarr", "base_url": UNREACHABLE_URL, "api_key": "k"}),
         json!({"name": "valid-name", "kind": "lidarr", "base_url": UNREACHABLE_URL, "api_key": "k"}),
         json!({"name": "valid-name", "kind": "sonarr", "base_url": "ftp://example.com", "api_key": "k"}),
         json!({"name": "valid-name", "kind": "sonarr", "base_url": UNREACHABLE_URL, "url_base": "sub", "api_key": "k"}),
@@ -1076,6 +1077,246 @@ async fn test_connection_success_failure_and_stored_key() {
     let (status, code) = error_code(empty_stored).await;
     assert_eq!(status, 400);
     assert_eq!(code, "bad_request");
+}
+
+#[tokio::test]
+async fn create_and_update_health_status_failure_survives_metadata_success() {
+    let server = start_server().await;
+    let base = &server.base_url;
+    let arr = MockServer::start().await;
+    let key = "status-failure-key";
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(header("X-Api-Key", key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"current": "4.0.0"})))
+        .mount(&arr)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .and(header("X-Api-Key", key))
+        .respond_with(ResponseTemplate::new(500).set_body_string("status unavailable"))
+        .mount(&arr)
+        .await;
+    for metadata_path in [
+        "/api/v3/language",
+        "/api/v3/qualityprofile",
+        "/api/v3/customformat",
+    ] {
+        let body = if metadata_path == "/api/v3/language" {
+            json!([{"id": 1, "name": "English"}])
+        } else {
+            json!([])
+        };
+        Mock::given(method("GET"))
+            .and(path(metadata_path))
+            .and(header("X-Api-Key", key))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&arr)
+            .await;
+    }
+    let (token, csrf) = login(base).await;
+    let client = reqwest::Client::new();
+
+    let created = create_instance(
+        &client,
+        base,
+        &token,
+        &csrf,
+        instance_body("probe-status-fail", &arr.uri(), Some(key)),
+    )
+    .await;
+    assert_eq!(created.status().as_u16(), 200);
+    let created_body: Value = created.json().await.unwrap();
+    let view = &created_body["instance"];
+    assert_eq!(view["health"], "unreachable");
+    assert_eq!(view["consecutive_failures"], 1);
+    assert!(view["next_poll_at_ms"].is_null());
+    let snapshot = server.health.snapshot("probe-status-fail").unwrap();
+    assert_eq!(snapshot.state, InstanceHealthState::UnhealthyDegraded);
+    assert_eq!(snapshot.consecutive_failures, 1);
+    assert_eq!(snapshot.last_error_kind.as_deref(), Some("http_5xx"));
+    assert_eq!(snapshot.next_poll_at_ms, 0);
+    assert!(
+        server.health.drain_health_events().is_empty(),
+        "create must not queue a health notify event"
+    );
+
+    let updated = client
+        .put(format!("{base}/api/instances/probe-status-fail"))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "kind": "sonarr",
+            "base_url": arr.uri(),
+            "url_base": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status().as_u16(), 200);
+    let updated_body: Value = updated.json().await.unwrap();
+    let view = &updated_body["instance"];
+    assert_eq!(view["health"], "unreachable");
+    assert_eq!(view["consecutive_failures"], 1);
+    assert!(view["next_poll_at_ms"].is_null());
+    let snapshot = server.health.snapshot("probe-status-fail").unwrap();
+    assert_eq!(snapshot.state, InstanceHealthState::UnhealthyDegraded);
+    assert_eq!(snapshot.consecutive_failures, 1);
+    assert_eq!(snapshot.next_poll_at_ms, 0);
+    assert!(
+        server.health.drain_health_events().is_empty(),
+        "update must not queue a health notify event"
+    );
+}
+
+#[tokio::test]
+async fn create_and_update_health_status_success_survives_metadata_failure() {
+    let server = start_server().await;
+    let base = &server.base_url;
+    let arr = MockServer::start().await;
+    let key = "metadata-failure-key";
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(header("X-Api-Key", key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"current": "4.0.0"})))
+        .mount(&arr)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .and(header("X-Api-Key", key))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": "Sonarr",
+            "version": "4.0.0.1234"
+        })))
+        .mount(&arr)
+        .await;
+    for metadata_path in [
+        "/api/v3/language",
+        "/api/v3/qualityprofile",
+        "/api/v3/customformat",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(metadata_path))
+            .and(header("X-Api-Key", key))
+            .respond_with(ResponseTemplate::new(500).set_body_string("metadata failed"))
+            .mount(&arr)
+            .await;
+    }
+    let (token, csrf) = login(base).await;
+    let client = reqwest::Client::new();
+
+    let created = create_instance(
+        &client,
+        base,
+        &token,
+        &csrf,
+        instance_body("probe-meta-fail", &arr.uri(), Some(key)),
+    )
+    .await;
+    assert_eq!(created.status().as_u16(), 200);
+    let created_body: Value = created.json().await.unwrap();
+    let view = &created_body["instance"];
+    assert_eq!(view["health"], "ok");
+    assert_eq!(view["consecutive_failures"], 0);
+    assert!(view["next_poll_at_ms"].is_null());
+    let snapshot = server.health.snapshot("probe-meta-fail").unwrap();
+    assert_eq!(snapshot.state, InstanceHealthState::Healthy);
+    assert_eq!(snapshot.consecutive_failures, 0);
+    assert!(snapshot.last_error_kind.is_none());
+    assert_eq!(snapshot.next_poll_at_ms, 0);
+    assert!(
+        server.health.drain_health_events().is_empty(),
+        "metadata failures during create reload must not queue an unhealthy event"
+    );
+
+    let updated = client
+        .put(format!("{base}/api/instances/probe-meta-fail"))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "kind": "sonarr",
+            "base_url": arr.uri(),
+            "url_base": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status().as_u16(), 200);
+    let updated_body: Value = updated.json().await.unwrap();
+    let view = &updated_body["instance"];
+    assert_eq!(view["health"], "ok");
+    assert_eq!(view["consecutive_failures"], 0);
+    let snapshot = server.health.snapshot("probe-meta-fail").unwrap();
+    assert_eq!(snapshot.state, InstanceHealthState::Healthy);
+    assert_eq!(snapshot.consecutive_failures, 0);
+    assert!(
+        server.health.drain_health_events().is_empty(),
+        "metadata failures during update reload must not queue an unhealthy event"
+    );
+}
+
+#[tokio::test]
+async fn test_connection_success_redacts_one_off_key_in_status_fields() {
+    let server = start_server().await;
+    let base = &server.base_url;
+    let arr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(header("X-Api-Key", TEMP_KEY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "current": format!("4.0.0-{TEMP_KEY}")
+        })))
+        .mount(&arr)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .and(header("X-Api-Key", TEMP_KEY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "appName": format!("Sonarr {TEMP_KEY}"),
+            "version": format!("4.0.0.{TEMP_KEY}")
+        })))
+        .mount(&arr)
+        .await;
+    let (token, csrf) = login(base).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/api/instances/test"))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "name": "temporary-instance",
+            "kind": "sonarr",
+            "base_url": arr.uri(),
+            "api_key": TEMP_KEY
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let text = response.text().await.unwrap();
+    assert!(
+        !text.contains(TEMP_KEY),
+        "test connection response leaked key: {text}"
+    );
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["ok"], true);
+    let version = body["version"].as_str().unwrap();
+    let app_name = body["app_name"].as_str().unwrap();
+    assert!(
+        version.contains("REDACTED"),
+        "version not redacted: {version}"
+    );
+    assert!(
+        app_name.contains("REDACTED"),
+        "app_name not redacted: {app_name}"
+    );
+    assert!(!server
+        .redactor
+        .secrets()
+        .iter()
+        .any(|secret| secret == TEMP_KEY));
+    assert!(server.manager.get("temporary-instance").is_none());
 }
 
 #[tokio::test]

@@ -295,6 +295,16 @@ impl HealthRegistry {
     pub fn drain_health_events(&self) -> Vec<HealthNotifyEvent> {
         std::mem::take(&mut self.inner.lock().unwrap().events)
     }
+
+    /// Drops queued health events for one instance without touching events
+    /// queued for other instances.
+    pub fn discard_events_for(&self, instance: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .events
+            .retain(|event| event.instance != instance);
+    }
 }
 
 /// Delegating [`ArrClient`] that records every call outcome into the shared

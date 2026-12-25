@@ -161,11 +161,21 @@ impl InstanceManager {
         config: &InstanceConfig,
         api_key: String,
     ) -> TestConnectionResult {
+        // Build a temporary redactor for this probe so the one-off key is
+        // sanitized from status fields and errors without entering the
+        // shared redaction set.
+        let probe_redactor = RedactSet::from_values(
+            self.redactor
+                .secrets()
+                .into_iter()
+                .chain(std::iter::once(api_key.clone())),
+        );
         let http = build_http_client(self.http_timeout);
-        let client = HttpArrClient::new(config, api_key, http).with_redactor(self.redactor.clone());
+        let client = HttpArrClient::new(config, api_key, http)
+            .with_redactor(Arc::new(probe_redactor.clone()));
         let api_version = match client.api_version().await {
             Ok(info) => info,
-            Err(error) => return self.failed_connection(error),
+            Err(error) => return failed_connection(error, &probe_redactor),
         };
         match client.status().await {
             Ok(status) => {
@@ -183,22 +193,22 @@ impl InstanceManager {
                 };
                 TestConnectionResult {
                     ok: true,
-                    version,
-                    app_name,
+                    version: version.map(|value| redact(&value, &probe_redactor)),
+                    app_name: app_name.map(|value| redact(&value, &probe_redactor)),
                     error: None,
                 }
             }
-            Err(error) => self.failed_connection(error),
+            Err(error) => failed_connection(error, &probe_redactor),
         }
     }
+}
 
-    fn failed_connection(&self, error: ArrError) -> TestConnectionResult {
-        TestConnectionResult {
-            ok: false,
-            version: None,
-            app_name: None,
-            error: Some(redact(&error.to_string(), &self.redactor)),
-        }
+fn failed_connection(error: ArrError, redactor: &RedactSet) -> TestConnectionResult {
+    TestConnectionResult {
+        ok: false,
+        version: None,
+        app_name: None,
+        error: Some(redact(&error.to_string(), redactor)),
     }
 }
 
