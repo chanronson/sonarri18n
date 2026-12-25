@@ -7,10 +7,243 @@
   <link rel="stylesheet" href="/assets/gui.css">
 </head>
 <body>
-  <main id="app">
-    <h1>sonarri18n</h1>
-    <p>Log in to continue.</p>
-  </main>
+  <div id="login-view" class="login-view">
+    <main class="login-card">
+      <h1>sonarri18n</h1>
+      <p class="muted">Log in to manage the media ledger.</p>
+      <form id="login-form" class="stack">
+        <label for="login-username">Username</label>
+        <input id="login-username" name="username" type="text" autocomplete="username" required>
+        <label for="login-password">Password</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+        <button type="submit">Log in</button>
+        <p id="login-error" class="error" role="alert"></p>
+      </form>
+    </main>
+  </div>
+
+  <div id="app-view" class="app-view hidden">
+    <header class="topbar">
+      <h1>sonarri18n</h1>
+      <nav class="tabs" role="tablist" aria-label="Views">
+        <button type="button" class="tab active" data-tab="overview" role="tab" aria-selected="true">Overview</button>
+        <button type="button" class="tab" data-tab="items" role="tab" aria-selected="false">Items</button>
+        <button type="button" class="tab" data-tab="overrides" role="tab" aria-selected="false">Overrides</button>
+        <button type="button" class="tab" data-tab="actions" role="tab" aria-selected="false">Actions</button>
+      </nav>
+      <div class="header-actions">
+        <span id="poll-status" class="muted"></span>
+        <button type="button" id="poll-now-btn">Poll now</button>
+        <span id="current-user" class="muted"></span>
+        <button type="button" id="logout-btn">Log out</button>
+      </div>
+    </header>
+
+    <div id="error-banner" class="error-banner hidden" role="alert"></div>
+
+    <main id="content" class="content">
+      <section id="tab-overview" class="tab-panel" data-panel="overview">
+        <div id="mode-banner" class="mode-banner"></div>
+        <h2>Instances</h2>
+        <div id="instances-grid" class="cards"></div>
+        <h2>Ledger states</h2>
+        <div id="counts-grid" class="tiles"></div>
+        <h2>Recent actions</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Step</th>
+                <th>Outcome</th>
+                <th>Attempt</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody id="overview-actions-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tab-items" class="tab-panel hidden" data-panel="items">
+        <form id="items-filter-form" class="filters">
+          <label>Instance
+            <input id="filter-instance" type="text" placeholder="sonarr-main">
+          </label>
+          <label>State
+            <input id="filter-state" type="text" placeholder="DonePass">
+          </label>
+          <label>Verdict
+            <input id="filter-verdict" type="text" placeholder="Pass">
+          </label>
+          <button type="submit">Filter</button>
+          <button type="button" id="filter-reset-btn">Reset</button>
+        </form>
+        <div class="items-meta">
+          <p id="items-total" class="muted"></p>
+          <div class="pagination">
+            <button type="button" id="items-prev-btn">Previous</button>
+            <span id="items-page-info" class="muted"></span>
+            <button type="button" id="items-next-btn">Next</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Title</th>
+                <th>Episode</th>
+                <th>Instance</th>
+                <th>State</th>
+                <th>Verdict</th>
+                <th>Reason</th>
+                <th>Attempts</th>
+                <th>Updated</th>
+              </tr>
+            </thead>
+            <tbody id="items-tbody"></tbody>
+          </table>
+        </div>
+
+        <section id="item-detail" class="detail hidden">
+          <div class="detail-header">
+            <h2 id="detail-title">Item detail</h2>
+            <button type="button" id="detail-close-btn">Close</button>
+          </div>
+          <dl id="detail-fields" class="fields"></dl>
+          <div class="controls">
+            <button type="button" id="recheck-btn">Re-check now</button>
+            <button type="button" id="force-btn">Force remediation</button>
+            <button type="button" id="delete-btn" class="danger">Delete file via *arr</button>
+          </div>
+          <p id="detail-notice" class="notice" role="status"></p>
+          <h3>File checks</h3>
+          <div id="detail-files" class="table-wrap"></div>
+          <h3>Actions</h3>
+          <div id="detail-actions" class="table-wrap"></div>
+        </section>
+      </section>
+
+      <section id="tab-overrides" class="tab-panel hidden" data-panel="overrides">
+        <div class="mode-settings">
+          <h2>Engine mode override</h2>
+          <div class="inline-controls">
+            <label for="mode-select">Effective mode</label>
+            <select id="mode-select">
+              <option value="inherit">inherit</option>
+              <option value="dry_run">dry_run</option>
+              <option value="enforce">enforce</option>
+            </select>
+            <button type="button" id="mode-apply-btn">Apply mode</button>
+          </div>
+          <p id="mode-warning" class="warning hidden">Enforce mode will automatically remediate media. Confirm your guards and recycle bin settings before enabling it.</p>
+          <p id="mode-message" class="notice" role="status"></p>
+        </div>
+
+        <h2>Live overrides</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Scope</th>
+                <th>Instance</th>
+                <th>Kind</th>
+                <th>Match type</th>
+                <th>Match value</th>
+                <th>Languages</th>
+                <th>Check mode</th>
+                <th>Updated</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="overrides-tbody"></tbody>
+          </table>
+        </div>
+
+        <h2>Add override</h2>
+        <form id="override-form" class="form-grid">
+          <label>Scope
+            <select id="override-scope">
+              <option value="global">global</option>
+              <option value="instance">instance</option>
+            </select>
+          </label>
+          <label id="override-instance-field" class="hidden">Instance
+            <input id="override-instance" type="text" placeholder="sonarr-main" disabled>
+          </label>
+          <label>Kind
+            <select id="override-kind">
+              <option value="sonarr">sonarr</option>
+              <option value="radarr">radarr</option>
+            </select>
+          </label>
+          <label>Match type
+            <select id="override-match-type">
+              <option value="id">id</option>
+              <option value="title">title</option>
+            </select>
+          </label>
+          <label>Match value
+            <input id="override-match-value" type="text" placeholder="123 or Show Title" required>
+          </label>
+          <label>Languages (comma list)
+            <input id="override-languages" type="text" placeholder="en, ja">
+          </label>
+          <label>Check mode
+            <select id="override-check-mode">
+              <option value="">none</option>
+              <option value="audio">audio</option>
+              <option value="subtitles">subtitles</option>
+              <option value="any">any</option>
+              <option value="all">all</option>
+            </select>
+          </label>
+          <div class="form-actions">
+            <button type="submit">Save override</button>
+          </div>
+          <p id="override-error" class="error" role="alert"></p>
+        </form>
+      </section>
+
+      <section id="tab-actions" class="tab-panel hidden" data-panel="actions">
+        <h2>Recent actions</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Item</th>
+                <th>Title</th>
+                <th>Instance</th>
+                <th>Kind</th>
+                <th>Attempt</th>
+                <th>Step</th>
+                <th>Outcome</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody id="actions-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="delete-dialog" class="dialog">
+    <form id="delete-dialog-form">
+      <h2>Delete file via *arr</h2>
+      <p id="delete-dialog-text"></p>
+      <p class="warning">This asks the instance *arr API to delete the file. Make sure an *arr recycle bin is configured. Type DELETE to confirm.</p>
+      <label for="delete-confirm-input">Confirmation</label>
+      <input id="delete-confirm-input" type="text" autocomplete="off">
+      <p id="delete-dialog-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="delete-cancel-btn">Cancel</button>
+        <button type="submit" id="delete-confirm-btn" class="danger" disabled>Delete</button>
+      </div>
+    </form>
+  </dialog>
+
   <script src="/assets/gui.js"></script>
 </body>
 </html>
