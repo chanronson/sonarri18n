@@ -278,6 +278,13 @@ fn readme_documents_gui_settings() {
         "The token path template is `/webhook/{instance_name}/<token>`.",
         "Replace `<token>` with the saved webhook token before you save the notification.",
         "A copied placeholder path without the real token returns `403`.",
+        // Mode baseline and override precedence.
+        "The effective baseline mode comes from stored runtime settings or `config.toml`.",
+        "`inherit` removes the override and uses the effective baseline mode.",
+        "A set live mode overrides the effective baseline mode.",
+        "\"enforce\" requires explicit opt-in in `config.toml`, the Settings tab, or the Overrides tab.",
+        "Stored runtime settings override `config.toml` engine defaults.",
+        "A live mode override in the Overrides tab still wins over stored runtime settings.",
         // Secret write-only, preserve, and clear rules.
         "Secrets are write-only in the GUI.",
         "The GET response shows `webhook_token_set` and `api_key_set`, never the secret values.",
@@ -337,6 +344,21 @@ fn config_example_documents_seed_only_instances() {
         "GUI is the source of truth after seeding",
         "Remove all [[instances]] entries for a GUI-only deployment",
         "The example starts in GUI-only mode",
+    ];
+    for needle in required {
+        assert!(
+            text.contains(needle),
+            "config.toml.example must contain {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn config_example_documents_gui_runtime_settings() {
+    let text = repo_file("config.toml.example");
+    let required: &[&str] = &[
+        "Runtime settings can be managed from the GUI Settings tab and stored in SQLite.",
+        "config.toml provides initial/bootstrap values.",
     ];
     for needle in required {
         assert!(

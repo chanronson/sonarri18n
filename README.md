@@ -327,8 +327,9 @@ Use container file permissions to protect the database.
 Live overrides are stored in the SQLite database.
 They apply immediately and survive a restart.
 The mode setting accepts `inherit`, `dry_run`, or `enforce`.
-`inherit` removes the override and uses `config.engine.mode`.
-A set live mode overrides `config.engine.mode`.
+The effective baseline mode comes from stored runtime settings or `config.toml`.
+`inherit` removes the override and uses the effective baseline mode.
+A set live mode overrides the effective baseline mode.
 The engine reads the effective mode at each entry and round decision.
 A mode change to `enforce` does not start remediation for existing `WouldRemediate` items.
 Use Re-check now or Force remediation to start a new round.
@@ -490,7 +491,9 @@ No v1 code path calls the Torznab endpoint.
 ## Safety defaults
 
 `engine.mode = "dry_run"` is the shipped default.
-"enforce" requires explicit opt-in in `config.toml`.
+"enforce" requires explicit opt-in in `config.toml`, the Settings tab, or the Overrides tab.
+Stored runtime settings override `config.toml` engine defaults.
+A live mode override in the Overrides tab still wins over stored runtime settings.
 In `dry_run`, a `Fail` verdict records `WouldRemediate`.
 In `dry_run`, the app calls no mutating *arr or Hydra endpoint.
 In `enforce`, the ladder runs mark-failed, delete, search, then Hydra.

@@ -1,3 +1,6 @@
+# Runtime settings can be managed from the GUI Settings tab and stored in SQLite.
+# config.toml provides initial/bootstrap values.
+
 [server]
 host = "0.0.0.0"            # default
 port = 8080                 # default; overridden by SONARRI18N_PORT
