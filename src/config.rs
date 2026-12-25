@@ -308,6 +308,75 @@ impl Default for HydraConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeHydraConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub tv_categories: Vec<u32>,
+    pub movie_categories: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSettings {
+    pub webhook_token: String,
+    pub path_map: BTreeMap<String, String>,
+    pub language: LanguageConfig,
+    pub engine: EngineConfig,
+    pub probe: ProbeConfig,
+    pub remediation: RemediationConfig,
+    pub polling: PollingConfig,
+    pub notify: NotifyConfig,
+    pub force_import: ForceImportConfig,
+    #[serde(default)]
+    pub hydra: Option<RuntimeHydraConfig>,
+}
+
+impl RuntimeSettings {
+    pub fn from_config(config: &Config, hydra_api_key: Option<&str>) -> Self {
+        RuntimeSettings {
+            webhook_token: config.server.webhook_token.clone(),
+            path_map: config.path_map.clone(),
+            language: config.language.clone(),
+            engine: config.engine.clone(),
+            probe: config.probe.clone(),
+            remediation: config.remediation,
+            polling: config.polling.clone(),
+            notify: config.notify.clone(),
+            force_import: config.force_import.clone(),
+            hydra: config.hydra.as_ref().map(|hydra| RuntimeHydraConfig {
+                base_url: hydra.base_url.clone(),
+                api_key: hydra_api_key.unwrap_or("").to_string(),
+                tv_categories: hydra.tv_categories.clone(),
+                movie_categories: hydra.movie_categories.clone(),
+            }),
+        }
+    }
+
+    pub fn validate(&mut self) -> Result<(), ConfigError> {
+        validate_engine(&self.engine)?;
+        validate_language(&mut self.language)?;
+        validate_probe(&mut self.probe)?;
+        validate_polling(&self.polling)?;
+        validate_notify(&self.notify)?;
+        if let Some(hydra) = &self.hydra {
+            validate_http_url("hydra.base_url", &hydra.base_url)?;
+            if hydra.api_key.trim().is_empty() {
+                return Err(invalid("hydra.api_key (must be non-empty)"));
+            }
+            if hydra.tv_categories.is_empty() {
+                return Err(invalid("hydra.tv_categories (must be non-empty)"));
+            }
+            if hydra.movie_categories.is_empty() {
+                return Err(invalid("hydra.movie_categories (must be non-empty)"));
+            }
+        }
+        validate_path_map(&self.path_map)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct OverridesConfig {
@@ -604,33 +673,64 @@ fn resolve_gui_env(
     }
 }
 
+fn validate_engine(engine: &EngineConfig) -> Result<(), ConfigError> {
+    if !(10..=3600).contains(&engine.lease_secs) {
+        return Err(invalid("engine.lease_secs (must be 10..=3600)"));
+    }
+    if engine.command_poll_interval_secs < 1 {
+        return Err(invalid("engine.command_poll_interval_secs (must be >= 1)"));
+    }
+    if engine.command_poll_max_attempts < 1 {
+        return Err(invalid("engine.command_poll_max_attempts (must be >= 1)"));
+    }
+    Ok(())
+}
+
+fn validate_polling(polling: &PollingConfig) -> Result<(), ConfigError> {
+    if polling.interval_secs < 1 {
+        return Err(invalid("polling.interval_secs (must be >= 1)"));
+    }
+    Ok(())
+}
+
+fn validate_notify(notify: &NotifyConfig) -> Result<(), ConfigError> {
+    if !notify.url.is_empty() {
+        validate_http_url("notify.url", &notify.url)?;
+    }
+    if notify.timeout_secs < 1 {
+        return Err(invalid("notify.timeout_secs (must be >= 1)"));
+    }
+    Ok(())
+}
+
+fn validate_path_map(path_map: &BTreeMap<String, String>) -> Result<(), ConfigError> {
+    for (key, value) in path_map {
+        if !key.starts_with('/') {
+            return Err(invalid(format!(
+                "path_map key {:?} (must start with '/')",
+                key
+            )));
+        }
+        if !value.starts_with('/') {
+            return Err(invalid(format!(
+                "path_map value {:?} for {:?} (must start with '/')",
+                value, key
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_config(cfg: &mut Config, env: &HashMap<String, String>) -> Result<(), ConfigError> {
     if cfg.server.port == 0 {
         return Err(invalid("server.port (must be 1..=65535)"));
     }
 
-    if !(10..=3600).contains(&cfg.engine.lease_secs) {
-        return Err(invalid("engine.lease_secs (must be 10..=3600)"));
-    }
-    if cfg.engine.command_poll_interval_secs < 1 {
-        return Err(invalid("engine.command_poll_interval_secs (must be >= 1)"));
-    }
-    if cfg.engine.command_poll_max_attempts < 1 {
-        return Err(invalid("engine.command_poll_max_attempts (must be >= 1)"));
-    }
-
+    validate_engine(&cfg.engine)?;
     validate_language(&mut cfg.language)?;
     validate_probe(&mut cfg.probe)?;
-
-    if cfg.polling.interval_secs < 1 {
-        return Err(invalid("polling.interval_secs (must be >= 1)"));
-    }
-    if !cfg.notify.url.is_empty() {
-        validate_http_url("notify.url", &cfg.notify.url)?;
-    }
-    if cfg.notify.timeout_secs < 1 {
-        return Err(invalid("notify.timeout_secs (must be >= 1)"));
-    }
+    validate_polling(&cfg.polling)?;
+    validate_notify(&cfg.notify)?;
     if cfg.gui.session_ttl_secs == 0 {
         return Err(invalid("gui.session_ttl_secs (must be >= 1)"));
     }
@@ -678,20 +778,7 @@ fn validate_config(cfg: &mut Config, env: &HashMap<String, String>) -> Result<()
         }
     }
 
-    for (key, value) in &cfg.path_map {
-        if !key.starts_with('/') {
-            return Err(invalid(format!(
-                "path_map key {:?} (must start with '/')",
-                key
-            )));
-        }
-        if !value.starts_with('/') {
-            return Err(invalid(format!(
-                "path_map value {:?} for {:?} (must start with '/')",
-                value, key
-            )));
-        }
-    }
+    validate_path_map(&cfg.path_map)?;
 
     let family = cfg.language.chinese_family;
     let overrides = &mut cfg.overrides;

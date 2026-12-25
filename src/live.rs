@@ -1,6 +1,6 @@
 //! Live GUI overrides and engine mode loaded from SQLite (spec §6).
 
-use crate::config::EngineMode;
+use crate::config::{Config, EngineMode, HydraConfig, RuntimeSettings};
 use crate::evidence::CheckMode;
 use crate::lang::LangCode;
 use crate::store::{Store, StoreError};
@@ -35,6 +35,41 @@ pub struct LiveOverrides {
 pub struct LiveState {
     pub mode: Option<EngineMode>,
     pub overrides: LiveOverrides,
+    pub settings: Option<RuntimeSettings>,
+}
+
+impl LiveState {
+    pub fn effective_config(&self, base: &Config) -> Config {
+        let mut config = base.clone();
+        if let Some(settings) = &self.settings {
+            config.server.webhook_token = settings.webhook_token.clone();
+            config.path_map = settings.path_map.clone();
+            config.language = settings.language.clone();
+            config.engine = settings.engine.clone();
+            config.probe = settings.probe.clone();
+            config.remediation = settings.remediation;
+            config.polling = settings.polling.clone();
+            config.notify = settings.notify.clone();
+            config.force_import = settings.force_import.clone();
+            config.hydra = settings.hydra.as_ref().map(|hydra| HydraConfig {
+                base_url: hydra.base_url.clone(),
+                api_key_env: String::new(),
+                tv_categories: hydra.tv_categories.clone(),
+                movie_categories: hydra.movie_categories.clone(),
+            });
+        }
+        if let Some(mode) = self.mode {
+            config.engine.mode = mode;
+        }
+        config
+    }
+
+    pub fn runtime_settings(&self, base: &Config) -> RuntimeSettings {
+        match &self.settings {
+            Some(settings) => settings.clone(),
+            None => RuntimeSettings::from_config(base, None),
+        }
+    }
 }
 
 fn parse_mode(raw: &str) -> Result<EngineMode, StoreError> {
@@ -58,6 +93,18 @@ fn parse_check_mode(raw: &str) -> Result<CheckMode, StoreError> {
 pub async fn load_live_state(store: &Store) -> Result<LiveState, StoreError> {
     let mode = match store.get_gui_setting("engine_mode").await? {
         Some(value) => Some(parse_mode(&value)?),
+        None => None,
+    };
+    let settings = match store.get_gui_setting("runtime_settings").await? {
+        Some(raw) => {
+            let mut settings: RuntimeSettings = serde_json::from_str(&raw).map_err(|error| {
+                StoreError::Invalid(format!("invalid runtime_settings JSON: {error}"))
+            })?;
+            settings.validate().map_err(|error| {
+                StoreError::Invalid(format!("invalid runtime_settings: {error}"))
+            })?;
+            Some(settings)
+        }
         None => None,
     };
     let mut overrides = LiveOverrides::default();
@@ -195,5 +242,9 @@ pub async fn load_live_state(store: &Store) -> Result<LiveState, StoreError> {
             }
         }
     }
-    Ok(LiveState { mode, overrides })
+    Ok(LiveState {
+        mode,
+        overrides,
+        settings,
+    })
 }
