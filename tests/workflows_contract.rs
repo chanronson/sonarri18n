@@ -74,10 +74,10 @@ fn assert_buildx_attestations(step: &Value) {
     );
 }
 
-fn assert_qemu_and_buildx(steps: &[Value], context: &str) {
+fn assert_amd64_buildx(steps: &[Value], context: &str) {
     assert!(
-        !find_uses(steps, "docker/setup-qemu-action@").is_empty(),
-        "{context} must use docker/setup-qemu-action"
+        find_uses(steps, "docker/setup-qemu-action@").is_empty(),
+        "{context} must not use QEMU for the amd64-only build"
     );
     assert!(
         !find_uses(steps, "docker/setup-buildx-action@").is_empty(),
@@ -189,7 +189,7 @@ fn ci_workflow_pins_permissions_and_builds() {
         Some("RUSTSEC-2023-0071,RUSTSEC-2026-0459")
     );
 
-    assert_qemu_and_buildx(ci_steps, "ci job");
+    assert_amd64_buildx(ci_steps, "ci job");
     let build_steps = build_push_steps(ci_steps);
     assert_eq!(build_steps.len(), 1, "ci job has one build-push step");
     let build_with = mapping_get(build_steps[0], "with").expect("build with");
@@ -199,8 +199,8 @@ fn ci_workflow_pins_permissions_and_builds() {
         "PR/non-main CI build must not push"
     );
     let platforms = str_get(build_with, "platforms").expect("platforms");
-    assert!(platforms.contains("linux/amd64"));
-    assert!(platforms.contains("linux/arm64"));
+    assert_eq!(platforms, "linux/amd64");
+    assert!(!platforms.contains("linux/arm64"));
     assert_buildx_attestations(build_steps[0]);
 
     // Main-push publish job with exact condition and explicit permissions.
@@ -231,7 +231,7 @@ fn ci_workflow_pins_permissions_and_builds() {
     );
 
     let publish_steps = steps(publish);
-    assert_qemu_and_buildx(publish_steps, "publish job");
+    assert_amd64_buildx(publish_steps, "publish job");
     assert!(
         !find_uses(publish_steps, "docker/login-action@").is_empty(),
         "publish job logs in to ghcr.io"
@@ -254,8 +254,8 @@ fn ci_workflow_pins_permissions_and_builds() {
         "publish job must tag sha-<short>"
     );
     let platforms = str_get(publish_with, "platforms").expect("publish platforms");
-    assert!(platforms.contains("linux/amd64"));
-    assert!(platforms.contains("linux/arm64"));
+    assert_eq!(platforms, "linux/amd64");
+    assert!(!platforms.contains("linux/arm64"));
     assert_buildx_attestations(publish_build[0]);
 }
 
@@ -321,7 +321,7 @@ fn release_workflow_pins_guard_tags_and_attestations() {
         "guard must receive the pushed tag"
     );
 
-    assert_qemu_and_buildx(release_steps, "release job");
+    assert_amd64_buildx(release_steps, "release job");
     let build_steps = build_push_steps(release_steps);
     assert_eq!(build_steps.len(), 1, "release job has one build-push step");
     let build_with = mapping_get(build_steps[0], "with").expect("release build with");
@@ -330,8 +330,8 @@ fn release_workflow_pins_guard_tags_and_attestations() {
         Some(true)
     );
     let platforms = str_get(build_with, "platforms").expect("platforms");
-    assert!(platforms.contains("linux/amd64"));
-    assert!(platforms.contains("linux/arm64"));
+    assert_eq!(platforms, "linux/amd64");
+    assert!(!platforms.contains("linux/arm64"));
     assert_buildx_attestations(build_steps[0]);
 
     // Tag rules: full X.Y.Z always, X.Y and latest only on stable non-prerelease.

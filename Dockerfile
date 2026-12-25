@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
-# Multi-arch (linux/amd64, linux/arm64): static musl binary + pinned static ffprobe
-# on a pinned debian:trixie-slim runtime. §8.3, §15.
+# linux/amd64 image: static musl binary + pinned static ffprobe on a pinned
+# debian:trixie-slim runtime. §8.3, §15.
+# Arm64 is disabled for now to keep CI builds fast.
 
 FROM rust:1.97.1-alpine@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 AS build
 RUN apk add --no-cache build-base perl
@@ -9,8 +10,7 @@ COPY Cargo.toml ./
 COPY Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
-# sharing=private: multi-arch builds run concurrently and must not share
-# the cargo registry/target caches (concurrent unpack raced on .cargo-ok).
+# sharing=private: keep cargo registry/target caches isolated per build.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=private \
     --mount=type=cache,target=/src/target,sharing=private \
     cargo build --release --locked && mkdir -p /out && cp /src/target/release/sonarri18n /out/sonarri18n
