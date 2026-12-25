@@ -491,6 +491,39 @@ async fn library_list_reads_tolerate_array_envelope_and_single() {
 }
 
 #[test]
+fn episode_tolerates_duplicate_episode_file_and_episode_file_id_fields() {
+    let episode: Episode = serde_json::from_str(
+        r#"{"id":3,"seriesId":7,"seasonNumber":1,"episodeNumber":1,"hasFile":true,"episodeFileId":42,"episodeFile":{"id":42,"path":"/tv/x.mkv"}}"#,
+    )
+    .unwrap();
+    assert_eq!(episode.id, 3);
+    assert_eq!(episode.series_id, Some(7));
+    assert_eq!(episode.season_number, Some(1));
+    assert_eq!(episode.episode_number, Some(1));
+    assert_eq!(episode.episode_file_id, Some(42));
+    assert!(episode.has_file);
+}
+
+#[test]
+fn movie_tolerates_duplicate_movie_file_and_movie_file_id_fields() {
+    let movie: sonarri18n::arr::Movie = serde_json::from_str(
+        r#"{"id":9,"title":"Test Movie","movieFileId":88,"movieFile":{"id":88,"path":"/movies/x.mkv"}}"#,
+    )
+    .unwrap();
+    assert_eq!(movie.id, 9);
+    assert_eq!(movie.title, "Test Movie");
+    assert_eq!(movie.movie_file_id, Some(88));
+
+    let no_file: sonarri18n::arr::Movie =
+        serde_json::from_str(r#"{"id":9,"movieFileId":0,"movieFile":null}"#).unwrap();
+    assert_eq!(no_file.movie_file_id, Some(0));
+
+    let flat_id: sonarri18n::arr::Movie =
+        serde_json::from_str(r#"{"id":9,"movieFileId":77,"movieFile":null}"#).unwrap();
+    assert_eq!(flat_id.movie_file_id, Some(77));
+}
+
+#[test]
 fn history_page_missing_total_records_uses_unknown_sentinel() {
     let page: HistoryPage = serde_json::from_str(
         r#"{"page":1,"pageSize":100,"records":[{"id":1,"date":"2026-12-22T03:00:00Z","eventType":"download","sourceTitle":"X"}]}"#,

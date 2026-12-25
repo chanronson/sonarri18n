@@ -287,46 +287,53 @@ pub struct Series {
     pub year: Option<i32>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Movie {
     #[serde(default)]
     pub id: i64,
     #[serde(default)]
     pub title: String,
-    #[serde(
-        default,
-        rename = "tmdbId",
-        alias = "tmdb_id",
-        deserialize_with = "deserialize_opt_i64"
-    )]
+    #[serde(default, rename = "tmdbId", alias = "tmdb_id")]
     pub tmdb_id: Option<i64>,
     #[serde(default, rename = "imdbId", alias = "imdb_id")]
     pub imdb_id: Option<String>,
-    #[serde(
-        default,
-        rename = "qualityProfileId",
-        alias = "quality_profile_id",
-        deserialize_with = "deserialize_opt_i64"
-    )]
+    #[serde(default, rename = "qualityProfileId", alias = "quality_profile_id")]
     pub quality_profile_id: Option<i64>,
-    #[serde(
-        default,
-        rename = "originalLanguage",
-        alias = "original_language",
-        deserialize_with = "deserialize_opt_language_ref"
-    )]
+    #[serde(default, rename = "originalLanguage", alias = "original_language")]
     pub original_language: Option<LanguageRef>,
-    #[serde(default, deserialize_with = "deserialize_opt_i32")]
+    #[serde(default)]
     pub year: Option<i32>,
-    #[serde(
-        default,
-        rename = "movieFile",
-        alias = "movieFileId",
-        alias = "movie_file_id",
-        alias = "movie_file",
-        deserialize_with = "deserialize_opt_i64"
-    )]
+    #[serde(default, rename = "movieFile", alias = "movieFileId")]
     pub movie_file_id: Option<i64>,
+}
+
+impl<'de> Deserialize<'de> for Movie {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(map) = value.as_object() else {
+            return Ok(Movie::default());
+        };
+        let original_language = map
+            .get("originalLanguage")
+            .or_else(|| map.get("original_language"))
+            .filter(|value| !value.is_null())
+            .and_then(|value| serde_json::from_value::<LanguageRef>(value.clone()).ok());
+        let movie_file_id = get_nested_id(map, &["movieFile", "movie_file"])
+            .or_else(|| get_i64(map, &["movieFileId", "movie_file_id"]));
+        Ok(Movie {
+            id: get_i64(map, &["id"]).unwrap_or(0),
+            title: get_scalar_string(map, &["title"]).unwrap_or_default(),
+            tmdb_id: get_i64(map, &["tmdbId", "tmdb_id"]),
+            imdb_id: get_scalar_string(map, &["imdbId", "imdb_id"]),
+            quality_profile_id: get_i64(map, &["qualityProfileId", "quality_profile_id"]),
+            original_language,
+            year: get_i64(map, &["year"]).map(|year| year as i32),
+            movie_file_id,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,41 +356,48 @@ pub struct EpisodeRef {
     pub episode_number: Option<i32>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Episode {
     #[serde(default)]
     pub id: i64,
-    #[serde(
-        default,
-        rename = "seriesId",
-        alias = "series_id",
-        deserialize_with = "deserialize_opt_i64"
-    )]
+    #[serde(default, rename = "seriesId", alias = "series_id")]
     pub series_id: Option<i64>,
-    #[serde(
-        default,
-        rename = "seasonNumber",
-        alias = "season_number",
-        deserialize_with = "deserialize_opt_i32"
-    )]
+    #[serde(default, rename = "seasonNumber", alias = "season_number")]
     pub season_number: Option<i32>,
-    #[serde(
-        default,
-        rename = "episodeNumber",
-        alias = "episode_number",
-        deserialize_with = "deserialize_opt_i32"
-    )]
+    #[serde(default, rename = "episodeNumber", alias = "episode_number")]
     pub episode_number: Option<i32>,
-    #[serde(
-        default,
-        rename = "episodeFileId",
-        alias = "episode_file_id",
-        alias = "episodeFile",
-        deserialize_with = "deserialize_opt_i64"
-    )]
+    #[serde(default, rename = "episodeFileId", alias = "episode_file_id")]
     pub episode_file_id: Option<i64>,
     #[serde(default, rename = "hasFile", alias = "has_file")]
     pub has_file: bool,
+}
+
+impl<'de> Deserialize<'de> for Episode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(map) = value.as_object() else {
+            return Ok(Episode::default());
+        };
+        let series_id =
+            get_i64(map, &["seriesId", "series_id"]).or_else(|| get_nested_id(map, &["series"]));
+        let episode_file_id = get_nested_id(map, &["episodeFile", "episode_file"])
+            .or_else(|| get_i64(map, &["episodeFileId", "episode_file_id"]));
+        Ok(Episode {
+            id: get_i64(map, &["id"]).unwrap_or(0),
+            series_id,
+            season_number: get_i64(map, &["seasonNumber", "season_number"]).map(|v| v as i32),
+            episode_number: get_i64(map, &["episodeNumber", "episode_number"]).map(|v| v as i32),
+            episode_file_id,
+            has_file: map
+                .get("hasFile")
+                .or_else(|| map.get("has_file"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
