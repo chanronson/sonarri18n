@@ -216,7 +216,12 @@ async fn queue_preserves_links_and_attempts_when_reviving_done_manual() {
     let outcome = env.engine.queue_library_file(&payload, NOW).await.unwrap();
     assert_eq!(outcome, LibraryQueueOutcome::Revived);
 
-    let row = env.store.get_item(&payload.item_key).await.unwrap().unwrap();
+    let row = env
+        .store
+        .get_item(&payload.item_key)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.state, ItemState::Pending);
     assert_eq!(row.download_id.as_deref(), Some("dl-old"));
     assert_eq!(row.history_id, Some(7));
@@ -238,10 +243,7 @@ async fn queue_keeps_done_pass_same_fingerprint_and_pending_rows() {
     let path = "/library/show.mkv";
     let fp = fingerprint(path, 100, 1_700_000_000);
     env.store
-        .upsert_item(
-            &seed(7, &[3, 4], path, &fp, ItemState::DonePass),
-            NOW,
-        )
+        .upsert_item(&seed(7, &[3, 4], path, &fp, ItemState::DonePass), NOW)
         .await
         .unwrap();
 
@@ -308,7 +310,12 @@ async fn queue_revives_changed_fingerprint_and_resets_guard_stops() {
     let outcome = env.engine.queue_library_file(&payload, NOW).await.unwrap();
     assert_eq!(outcome, LibraryQueueOutcome::Revived);
 
-    let row = env.store.get_item(&payload.item_key).await.unwrap().unwrap();
+    let row = env
+        .store
+        .get_item(&payload.item_key)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.state, ItemState::Pending);
     assert_eq!(row.guard_stops, 0);
     assert_eq!(row.remediation_attempts, 2);
@@ -325,8 +332,16 @@ async fn queue_revives_changed_fingerprint_and_resets_guard_stops() {
 async fn queue_leaves_busy_in_progress_and_waiting_rows() {
     let env = Env::new(None).await;
     let cases = [
-        ("/library/busy.mkv", ItemState::InProgress, Some(NOW + 60_000)),
-        ("/library/expired.mkv", ItemState::InProgress, Some(NOW - 1_000)),
+        (
+            "/library/busy.mkv",
+            ItemState::InProgress,
+            Some(NOW + 60_000),
+        ),
+        (
+            "/library/expired.mkv",
+            ItemState::InProgress,
+            Some(NOW - 1_000),
+        ),
         ("/library/waiting.mkv", ItemState::WaitingAction, None),
     ];
     for (index, (path, state, lease_expires_at)) in cases.iter().enumerate() {
@@ -414,7 +429,12 @@ async fn queue_with_download_id_keeps_existing_annotation() {
         .await
         .unwrap();
     assert_eq!(outcome, LibraryQueueOutcome::Revived);
-    let row = env.store.get_item(&payload(path).item_key).await.unwrap().unwrap();
+    let row = env
+        .store
+        .get_item(&payload(path).item_key)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.download_id.as_deref(), Some("dl-old"));
     assert_eq!(row.annotation.as_deref(), Some("keep-me"));
 }
@@ -426,7 +446,12 @@ async fn queue_new_item_with_download_id_keeps_annotation() {
     payload.download_id = Some("dl-new".to_string());
     let outcome = env.engine.queue_library_file(&payload, NOW).await.unwrap();
     assert_eq!(outcome, LibraryQueueOutcome::Created);
-    let row = env.store.get_item(&payload.item_key).await.unwrap().unwrap();
+    let row = env
+        .store
+        .get_item(&payload.item_key)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(row.download_id.as_deref(), Some("dl-new"));
     assert_eq!(row.annotation, None);
 }

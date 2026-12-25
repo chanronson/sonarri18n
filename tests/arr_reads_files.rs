@@ -1,13 +1,13 @@
 mod common;
 
 use common::{arr_fixture, assert_v3_request, fixture_response, v3_stub};
+use serde_json::json;
 use sonarri18n::arr::{
     ArrClient, ArrErrorKind, CustomFormat, Episode, HistoryPage, HistoryQuery, HttpArrClient,
     LanguageRef, QualityProfile, QueueItem, Series,
 };
 use sonarri18n::config::{InstanceConfig, InstanceKind};
 use sonarri18n::evidence::{RawLanguageList, RawStreamLanguage};
-use serde_json::json;
 use wiremock::matchers::path;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -431,7 +431,9 @@ async fn library_list_reads_tolerate_array_envelope_and_single() {
 
     let server = MockServer::start().await;
     Mock::given(path("/api/v3/episodefile"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"records": [episode_object]})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"records": [episode_object]})),
+        )
         .mount(&server)
         .await;
     Mock::given(path("/api/v3/moviefile"))

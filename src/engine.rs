@@ -21,11 +21,11 @@ use crate::hydra::{
     HydraQuery, HYDRA_HTTP_TIMEOUT,
 };
 use crate::instances::InstanceManager;
-use crate::library::{LibraryQueueOutcome, LIBRARY_SCAN_ANNOTATION};
 use crate::lang::{
     language_map_from_entries, language_matches, normalise_language, ChineseFamily, LangCode,
     LanguageMap, MatchClass,
 };
+use crate::library::{LibraryQueueOutcome, LIBRARY_SCAN_ANNOTATION};
 use crate::live::{LiveInstanceOverrides, LiveOverrides, LiveState};
 use crate::probe::{title_language_tokens, ProbeCache, ProbeService};
 use crate::redact::{redact, RedactSet};
@@ -1678,9 +1678,8 @@ impl Engine {
         payload: &DownloadPayload,
         now_ms: i64,
     ) -> Result<ProcessResult, EngineError> {
-        let (expected_json, check_mode, cache_incomplete, identity) = self
-            .prepare_download_payload(payload, now_ms)
-            .await?;
+        let (expected_json, check_mode, cache_incomplete, identity) =
+            self.prepare_download_payload(payload, now_ms).await?;
         let fingerprint = identity.file_fingerprint.clone().unwrap_or_default();
         let seed = self.item_seed(
             payload,
@@ -1758,9 +1757,8 @@ impl Engine {
         payload: &DownloadPayload,
         now_ms: i64,
     ) -> Result<LibraryQueueOutcome, EngineError> {
-        let (expected_json, check_mode, cache_incomplete, identity) = self
-            .prepare_download_payload(payload, now_ms)
-            .await?;
+        let (expected_json, check_mode, cache_incomplete, identity) =
+            self.prepare_download_payload(payload, now_ms).await?;
         let fingerprint = identity.file_fingerprint.clone().unwrap_or_default();
         let mut seed = self.item_seed(
             payload,
@@ -1798,8 +1796,7 @@ impl Engine {
         ) {
             return Ok(LibraryQueueOutcome::Unchanged);
         }
-        let same_fingerprint =
-            existing.file_fingerprint.as_deref() == Some(fingerprint.as_str());
+        let same_fingerprint = existing.file_fingerprint.as_deref() == Some(fingerprint.as_str());
         if same_fingerprint && existing.state == ItemState::DonePass {
             return Ok(LibraryQueueOutcome::Unchanged);
         }

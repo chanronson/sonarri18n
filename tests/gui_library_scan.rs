@@ -237,12 +237,17 @@ async fn start_server(config: Config, arr: Arc<ScriptedArr>) -> TestServer {
     let redactor = Arc::new(new_redact_set(&config, &env));
     let live = Arc::new(RwLock::new(LiveState::default()));
     let engine = Arc::new(
-        Engine::new(store.clone(), config.clone(), probe.clone(), clients.clone())
-            .await
-            .unwrap()
-            .with_health_registry(health.clone())
-            .with_redactor(redactor.clone())
-            .with_live_state(live.clone()),
+        Engine::new(
+            store.clone(),
+            config.clone(),
+            probe.clone(),
+            clients.clone(),
+        )
+        .await
+        .unwrap()
+        .with_health_registry(health.clone())
+        .with_redactor(redactor.clone())
+        .with_live_state(live.clone()),
     );
     let notify = Arc::new(NotifyService::new(config.clone(), store.clone()));
     let poller = Poller::new(
@@ -422,28 +427,16 @@ async fn scan_route_returns_counts_creates_rows_and_triggers_poller() {
     assert_eq!(radarr["kind"], "radarr");
     assert_eq!(radarr["created"], 1);
 
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), waiter)
-            .await
-            .unwrap()
-            .unwrap()
-    );
-    let sonarr_key = make_item_key("sonarr-main", InstanceKind::Sonarr, 7, &[3]);
-    let row = server
-        .store
-        .get_item(&sonarr_key)
+    assert!(tokio::time::timeout(Duration::from_secs(1), waiter)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap());
+    let sonarr_key = make_item_key("sonarr-main", InstanceKind::Sonarr, 7, &[3]);
+    let row = server.store.get_item(&sonarr_key).await.unwrap().unwrap();
     assert_eq!(row.state, ItemState::Pending);
     assert_eq!(row.annotation.as_deref(), Some("library_scan"));
     let radarr_key = make_item_key("radarr-main", InstanceKind::Radarr, 9, &[]);
-    let row = server
-        .store
-        .get_item(&radarr_key)
-        .await
-        .unwrap()
-        .unwrap();
+    let row = server.store.get_item(&radarr_key).await.unwrap().unwrap();
     assert_eq!(row.state, ItemState::Pending);
     assert!(server.arr.mutations().is_empty());
 }
@@ -471,5 +464,8 @@ async fn scan_route_redacts_instance_error() {
     assert!(text.contains("REDACTED"));
     assert!(!text.contains(SONARR_KEY));
     let body: Value = serde_json::from_str(&text).unwrap();
-    assert!(body["instances"][0]["error"].as_str().unwrap().contains("REDACTED"));
+    assert!(body["instances"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("REDACTED"));
 }

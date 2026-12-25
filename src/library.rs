@@ -1,8 +1,6 @@
 //! On-demand Sonarr and Radarr library scanning.
 
-use crate::arr::{
-    ArrClient, ArrError, Episode, EpisodeFile, Movie, MovieFile, Series,
-};
+use crate::arr::{ArrClient, ArrError, Episode, EpisodeFile, Movie, MovieFile, Series};
 use crate::config::{InstanceConfig, InstanceKind};
 use crate::engine::{format_episode_label, DownloadPayload, Engine};
 use crate::redact::{redact, RedactSet};
@@ -131,10 +129,12 @@ async fn map_sonarr_file(
     let mut pairs: Vec<(i64, i64)> = file
         .episodes
         .iter()
-        .filter_map(|episode| match (episode.season_number, episode.episode_number) {
-            (Some(season), Some(number)) => Some((season as i64, number as i64)),
-            _ => None,
-        })
+        .filter_map(
+            |episode| match (episode.season_number, episode.episode_number) {
+                (Some(season), Some(number)) => Some((season as i64, number as i64)),
+                _ => None,
+            },
+        )
         .collect();
     if episode_ids.is_empty() || pairs.is_empty() {
         let series_episodes = cache
@@ -172,10 +172,12 @@ async fn map_sonarr_file(
         if pairs.is_empty() {
             pairs = matching
                 .iter()
-                .filter_map(|episode| match (episode.season_number, episode.episode_number) {
-                    (Some(season), Some(number)) => Some((season as i64, number as i64)),
-                    _ => None,
-                })
+                .filter_map(
+                    |episode| match (episode.season_number, episode.episode_number) {
+                        (Some(season), Some(number)) => Some((season as i64, number as i64)),
+                        _ => None,
+                    },
+                )
                 .collect();
         }
     }
@@ -190,7 +192,12 @@ async fn map_sonarr_file(
     Ok(DownloadPayload {
         kind: InstanceKind::Sonarr,
         instance: instance.name.clone(),
-        item_key: make_item_key(&instance.name, InstanceKind::Sonarr, series_id, &episode_ids),
+        item_key: make_item_key(
+            &instance.name,
+            InstanceKind::Sonarr,
+            series_id,
+            &episode_ids,
+        ),
         media_id: series_id,
         title: series.title,
         episode_label: format_episode_label(&pairs),
@@ -216,7 +223,9 @@ async fn map_radarr_file(
     if file.path.trim().is_empty() {
         return Err("empty path".to_string());
     }
-    let movie_id = file.movie_id.ok_or_else(|| "missing movie id".to_string())?;
+    let movie_id = file
+        .movie_id
+        .ok_or_else(|| "missing movie id".to_string())?;
     let movie = cache
         .movie(client, movie_id)
         .await
@@ -331,11 +340,7 @@ async fn scan_radarr_instance(
 /// Scans every configured instance and queues its library files. Instance
 /// and file failures are isolated and reported; the function never returns
 /// an error.
-pub async fn scan_library(
-    engine: &Engine,
-    redactor: &RedactSet,
-    now_ms: i64,
-) -> LibraryScanReport {
+pub async fn scan_library(engine: &Engine, redactor: &RedactSet, now_ms: i64) -> LibraryScanReport {
     let mut report = LibraryScanReport::default();
     let manager = engine.instance_manager();
     for instance in manager.configs() {

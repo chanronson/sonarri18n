@@ -8,11 +8,11 @@ use sonarri18n::arr::{
 };
 use sonarri18n::config::{Config, EngineMode, InstanceConfig, InstanceKind};
 use sonarri18n::engine::Engine;
+use sonarri18n::evidence::Verdict;
 use sonarri18n::library::{scan_library, LibraryScanReport};
 use sonarri18n::probe::ProbeService;
 use sonarri18n::redact::RedactSet;
 use sonarri18n::store::{make_item_key, ItemState, Store};
-use sonarri18n::evidence::Verdict;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -150,7 +150,11 @@ impl ArrClient for ScanClient {
             .push("mark_failed".to_string());
         Ok(())
     }
-    async fn delete_file(&self, _kind: InstanceKind, _file_id: i64) -> Result<DeleteOutcome, ArrError> {
+    async fn delete_file(
+        &self,
+        _kind: InstanceKind,
+        _file_id: i64,
+    ) -> Result<DeleteOutcome, ArrError> {
         self.state
             .lock()
             .unwrap()
@@ -207,8 +211,10 @@ impl Env {
             "/media".to_string(),
             media_dir.to_string_lossy().into_owned(),
         );
-        cfg.instances.push(instance(InstanceKind::Sonarr, "sonarr-main"));
-        cfg.instances.push(instance(InstanceKind::Radarr, "radarr-main"));
+        cfg.instances
+            .push(instance(InstanceKind::Sonarr, "sonarr-main"));
+        cfg.instances
+            .push(instance(InstanceKind::Radarr, "radarr-main"));
         let ffprobe = match script_body {
             Some(body) => write_ffprobe_script(dir.path(), &ffprobe_json_body(body)),
             None => dir.path().join("missing-ffprobe"),
@@ -235,7 +241,12 @@ impl Env {
     }
 }
 
-fn episode_file(id: i64, series_id: Option<i64>, path: &str, episodes: Vec<EpisodeRef>) -> EpisodeFile {
+fn episode_file(
+    id: i64,
+    series_id: Option<i64>,
+    path: &str,
+    episodes: Vec<EpisodeRef>,
+) -> EpisodeFile {
     EpisodeFile {
         id,
         series_id,
@@ -276,11 +287,7 @@ fn movie(id: i64, title: &str) -> Movie {
 #[tokio::test]
 async fn scan_sonarr_maps_episode_files_and_creates_items() {
     let env = Env::new(EngineMode::DryRun, None).await;
-    env.sonarr
-        .state
-        .lock()
-        .unwrap()
-        .episode_files = vec![
+    env.sonarr.state.lock().unwrap().episode_files = vec![
         episode_file(
             42,
             Some(7),
@@ -295,22 +302,17 @@ async fn scan_sonarr_maps_episode_files_and_creates_items() {
         .unwrap()
         .series
         .insert(7, Ok(series(7, "Test Show")));
-    env.sonarr
-        .state
-        .lock()
-        .unwrap()
-        .episodes_by_series
-        .insert(
-            7,
-            Ok(vec![Episode {
-                id: 5,
-                series_id: Some(7),
-                season_number: Some(2),
-                episode_number: Some(3),
-                episode_file_id: Some(43),
-                has_file: true,
-            }]),
-        );
+    env.sonarr.state.lock().unwrap().episodes_by_series.insert(
+        7,
+        Ok(vec![Episode {
+            id: 5,
+            series_id: Some(7),
+            season_number: Some(2),
+            episode_number: Some(3),
+            episode_file_id: Some(43),
+            has_file: true,
+        }]),
+    );
 
     let report = scan_library(&env.engine, &RedactSet::empty(), NOW).await;
     assert_eq!(
@@ -384,22 +386,26 @@ async fn scan_radarr_maps_movie_files_and_creates_items() {
     assert_eq!(row.title, "Test Movie");
     assert_eq!(row.episode_label, None);
     assert_eq!(row.episode_ids_json, "[]");
-    assert_eq!(row.path.as_deref(), Some("/movies/Test Movie (2021)/Test.Movie.mkv"));
+    assert_eq!(
+        row.path.as_deref(),
+        Some("/movies/Test Movie (2021)/Test.Movie.mkv")
+    );
     assert_eq!(row.expected_json, r#"["en"]"#);
 }
 
 #[tokio::test]
 async fn scan_counts_malformed_files_as_failed_without_rows() {
     let env = Env::new(EngineMode::DryRun, None).await;
-    env.sonarr
-        .state
-        .lock()
-        .unwrap()
-        .episode_files = vec![
+    env.sonarr.state.lock().unwrap().episode_files = vec![
         episode_file(1, Some(7), "", vec![episode_ref(3, 1, 1)]),
         episode_file(2, None, "/tv/no-series.mkv", vec![episode_ref(4, 1, 1)]),
         episode_file(3, Some(7), "/tv/no-episodes.mkv", Vec::new()),
-        episode_file(4, Some(99), "/tv/no-metadata.mkv", vec![episode_ref(5, 1, 1)]),
+        episode_file(
+            4,
+            Some(99),
+            "/tv/no-metadata.mkv",
+            vec![episode_ref(5, 1, 1)],
+        ),
     ];
     env.sonarr
         .state
@@ -407,12 +413,10 @@ async fn scan_counts_malformed_files_as_failed_without_rows() {
         .unwrap()
         .episodes
         .insert(4, Ok(Episode::default()));
-    env.sonarr
-        .state
-        .lock()
-        .unwrap()
-        .series
-        .insert(99, Err(ArrError::new(ArrErrorKind::Http5xx, Some(500), "boom")));
+    env.sonarr.state.lock().unwrap().series.insert(
+        99,
+        Err(ArrError::new(ArrErrorKind::Http5xx, Some(500), "boom")),
+    );
 
     let report = scan_library(&env.engine, &RedactSet::empty(), NOW).await;
     let sonarr = report
@@ -436,11 +440,7 @@ async fn scan_counts_malformed_files_as_failed_without_rows() {
 #[tokio::test]
 async fn scan_isolates_instance_list_errors_and_continues() {
     let env = Env::new(EngineMode::DryRun, None).await;
-    env.sonarr
-        .state
-        .lock()
-        .unwrap()
-        .episode_files_error = Some(ArrError::new(
+    env.sonarr.state.lock().unwrap().episode_files_error = Some(ArrError::new(
         ArrErrorKind::Http5xx,
         Some(500),
         "secret arr-super-secret-111 leaked",
@@ -483,11 +483,7 @@ async fn scan_isolates_instance_list_errors_and_continues() {
 #[tokio::test]
 async fn scan_is_idempotent_for_done_pass_and_revives_done_manual() {
     let env = Env::new(EngineMode::DryRun, None).await;
-    env.sonarr
-        .state
-        .lock()
-        .unwrap()
-        .episode_files = vec![episode_file(
+    env.sonarr.state.lock().unwrap().episode_files = vec![episode_file(
         42,
         Some(7),
         "/tv/Test Show/S01E01.mkv",
@@ -510,7 +506,10 @@ async fn scan_is_idempotent_for_done_pass_and_revives_done_manual() {
     let second = scan_library(&env.engine, &RedactSet::empty(), NOW).await;
     assert_eq!(second.unchanged, 1);
     assert_eq!(second.revived, 0);
-    assert_eq!(env.store.get_item(&key).await.unwrap().unwrap().state, ItemState::DonePass);
+    assert_eq!(
+        env.store.get_item(&key).await.unwrap().unwrap().state,
+        ItemState::DonePass
+    );
 
     row.state = ItemState::DoneManual;
     env.store.save_item(&row, NOW).await.unwrap();
@@ -564,7 +563,11 @@ async fn scanned_mismatch_respects_dry_run_and_enforce() {
     let row = enforce.store.get_item(&key).await.unwrap().unwrap();
     assert_eq!(row.verdict, Some(Verdict::Fail));
     assert!(
-        enforce.sonarr.mutations().iter().any(|step| step == "delete_file"),
+        enforce
+            .sonarr
+            .mutations()
+            .iter()
+            .any(|step| step == "delete_file"),
         "mutations: {:?}",
         enforce.sonarr.mutations()
     );
