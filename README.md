@@ -142,6 +142,14 @@ Never put a secret value in `config.toml`.
 - An empty `notify.url` sends no outbound webhook.
 - A set `notify.url` receives the generic JSON payload from spec §14.
 
+### Force import
+
+- `force_import.enabled` defaults to `true`.
+- With `force_import.enabled = false`, the poller skips force import.
+- Force import uses the live effective engine mode.
+- `dry_run` makes no mutating calls.
+- `enforce` runs the queue mutations.
+
 ### GUI
 
 - `gui.enabled` defaults to `false`.
@@ -440,6 +448,48 @@ The app redacts every secret value on every output path.
 Redaction replaces each secret value with `REDACTED`.
 Redaction covers logs, ledger details, notify payloads, and errors.
 
+## Force import
+
+On each poll sweep, sonarri18n clears stuck queue items before history ingest.
+It runs force import when `force_import.enabled = true`.
+It supports Sonarr and Radarr.
+A queue item is stuck when its tracked state is `warning`, `error`, `importPending`, or `importBlocked`.
+A queue item with status `completed` is also stuck.
+These checks ignore letter case.
+A stuck item without a no-files message and with `outputPath` gets a downloaded scan.
+Sonarr uses the `DownloadedEpisodesScan` command.
+Radarr uses the `DownloadedMoviesScan` command.
+The scan command sets `path`, `downloadClientId`, and `importMode = "move"`.
+
+Force import then looks up manual import candidates for `outputPath` and its parent folder.
+It skips an empty path and `/`.
+It matches a candidate when the candidate path contains `outputPath` or the download ID matches.
+It maps matched candidates to the `ManualImport` command with `importMode = "move"`.
+Sonarr sends `seriesId` and `episodeIds`.
+Radarr sends `movieId`.
+It uses candidate IDs first and then queue item hints.
+
+A status message with `no files` or `eligible for import` deletes the queue item without a scan.
+An empty folder after successful lookups also deletes the queue item.
+A failed candidate lookup never deletes the queue item.
+Every force import queue delete uses `removeFromClient=true` and `blocklist=false`.
+A scan command error logs a warning.
+Force import continues with manual import lookup after a scan error.
+
+Force import follows the live effective engine mode.
+`dry_run` calls read APIs and logs planned actions.
+`dry_run` makes no delete, scan command, or manual import call.
+`enforce` runs the delete, scan command, and manual import calls.
+Force import sends no notification.
+It writes logs only.
+It runs once per poll sweep per instance.
+It keeps handled queue items in memory for each mode.
+A handled item is not processed again in the same mode.
+Force import prunes a handled item when it leaves the queue.
+A missing or empty `outputPath` logs a warning and makes no mutation.
+A manual import lookup failure logs a warning and does not delete the queue item.
+The handled-item memory does not survive a restart.
+
 ## Health, readiness, and check
 
 `GET /healthz` returns `200` once the server serves requests.
@@ -483,6 +533,9 @@ Exit code `3` means a usage or IO error.
 - The app requires a shared filesystem for local probing.
 - `[path_map]` must map each *arr path to the shared filesystem.
 - The ledger has no automatic purge in v1.
+- Force import handled-item dedup is in memory only and resets on restart.
+- Force import sends no Slack or outbound webhook notification.
+- Force import cannot scan a stuck queue item without `outputPath`.
 
 ## Releases
 

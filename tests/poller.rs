@@ -5,10 +5,10 @@ use common::{arr_fixture, ffprobe_json_body, v3_stub, write_ffprobe_script};
 use sonarri18n::arr::{
     ApiVersionInfo, ArrClient, ArrError, ArrErrorKind, ArrLanguage, CommandStatus, CustomFormat,
     DeleteOutcome, Episode, EpisodeFile, EpisodeRef, HistoryPage, HistoryQuery, HistoryRecord,
-    HttpArrClient, LanguageRef, Movie, MovieFile, QualityProfile, QueueItem, ReleasePush,
-    SearchCommand, Series, SystemStatus,
+    HttpArrClient, LanguageRef, ManualImportCandidate, ManualImportFile, Movie, MovieFile,
+    QualityProfile, QueueItem, ReleasePush, SearchCommand, Series, SystemStatus,
 };
-use sonarri18n::config::{Config, InstanceConfig, InstanceKind};
+use sonarri18n::config::{Config, EngineMode, InstanceConfig, InstanceKind};
 use sonarri18n::engine::{format_episode_label, DownloadPayload, Engine};
 use sonarri18n::evidence::CheckMode;
 use sonarri18n::health::{HealthRegistry, HealthyArrClient};
@@ -54,6 +54,28 @@ fn err(kind: ArrErrorKind, status: u16) -> ArrError {
     ArrError::new(kind, Some(status), format!("HTTP {status}"))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum ForceCall {
+    Queue,
+    DeleteQueue {
+        queue_id: i64,
+        remove_from_client: bool,
+        blocklist: bool,
+    },
+    Scan {
+        kind: InstanceKind,
+        path: String,
+        download_client_id: Option<String>,
+        import_mode: String,
+    },
+    Candidates {
+        folder: String,
+    },
+    ManualImport {
+        files: Vec<ManualImportFile>,
+    },
+}
+
 #[derive(Default)]
 struct ClientState {
     languages_fail: bool,
@@ -67,6 +89,10 @@ struct ClientState {
     episodes: HashMap<i64, Episode>,
     series: HashMap<i64, Series>,
     movies: HashMap<i64, Movie>,
+    force_queue: Vec<QueueItem>,
+    manual_import_candidates: HashMap<String, Result<Vec<ManualImportCandidate>, ArrError>>,
+    scan_error: Option<ArrError>,
+    force_calls: Vec<ForceCall>,
 }
 
 #[derive(Default)]
@@ -150,6 +176,26 @@ impl TestClient {
     fn history_calls(&self) -> Vec<HistoryQuery> {
         self.state.lock().unwrap().history_calls.clone()
     }
+
+    fn set_force_queue(&self, queue: Vec<QueueItem>) {
+        self.state.lock().unwrap().force_queue = queue;
+    }
+
+    fn set_manual_import_candidates(&self, folder: &str, candidates: Vec<ManualImportCandidate>) {
+        self.state
+            .lock()
+            .unwrap()
+            .manual_import_candidates
+            .insert(folder.to_string(), Ok(candidates));
+    }
+
+    fn set_scan_error(&self, error: ArrError) {
+        self.state.lock().unwrap().scan_error = Some(error);
+    }
+
+    fn force_calls(&self) -> Vec<ForceCall> {
+        self.state.lock().unwrap().force_calls.clone()
+    }
 }
 
 #[async_trait]
@@ -227,7 +273,9 @@ impl ArrClient for TestClient {
             .unwrap_or_default())
     }
     async fn queue(&self) -> Result<Vec<QueueItem>, ArrError> {
-        Ok(Vec::new())
+        let mut state = self.state.lock().unwrap();
+        state.force_calls.push(ForceCall::Queue);
+        Ok(state.force_queue.clone())
     }
     async fn mark_failed(&self, _id: i64) -> Result<(), ArrError> {
         Err(ArrError::unsupported("mark_failed"))
@@ -246,6 +294,65 @@ impl ArrClient for TestClient {
     }
     async fn release_push(&self, _p: &ReleasePush) -> Result<(), ArrError> {
         Err(ArrError::unsupported("release_push"))
+    }
+    async fn delete_queue_item(
+        &self,
+        queue_id: i64,
+        remove_from_client: bool,
+        blocklist: bool,
+    ) -> Result<(), ArrError> {
+        self.state
+            .lock()
+            .unwrap()
+            .force_calls
+            .push(ForceCall::DeleteQueue {
+                queue_id,
+                remove_from_client,
+                blocklist,
+            });
+        Ok(())
+    }
+    async fn scan_downloaded(
+        &self,
+        kind: InstanceKind,
+        path: &str,
+        download_client_id: Option<&str>,
+        import_mode: &str,
+    ) -> Result<(), ArrError> {
+        let mut state = self.state.lock().unwrap();
+        state.force_calls.push(ForceCall::Scan {
+            kind,
+            path: path.to_string(),
+            download_client_id: download_client_id.map(str::to_string),
+            import_mode: import_mode.to_string(),
+        });
+        match &state.scan_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+    async fn manual_import_candidates(
+        &self,
+        folder: &str,
+    ) -> Result<Vec<ManualImportCandidate>, ArrError> {
+        let mut state = self.state.lock().unwrap();
+        state.force_calls.push(ForceCall::Candidates {
+            folder: folder.to_string(),
+        });
+        match state.manual_import_candidates.get(folder).cloned() {
+            Some(result) => result,
+            None => Ok(Vec::new()),
+        }
+    }
+    async fn manual_import(&self, files: &[ManualImportFile]) -> Result<(), ArrError> {
+        self.state
+            .lock()
+            .unwrap()
+            .force_calls
+            .push(ForceCall::ManualImport {
+                files: files.to_vec(),
+            });
+        Ok(())
     }
 }
 
@@ -436,6 +543,15 @@ struct Env {
 
 impl Env {
     async fn new(body: &str, wrap_health: bool, instances: Vec<InstanceConfig>) -> Env {
+        Env::new_with(body, wrap_health, instances, |_| {}).await
+    }
+
+    async fn new_with(
+        body: &str,
+        wrap_health: bool,
+        instances: Vec<InstanceConfig>,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Env {
         let dir = tempfile::tempdir().unwrap();
         let media_dir = dir.path().join("media");
         std::fs::create_dir_all(&media_dir).unwrap();
@@ -458,6 +574,7 @@ impl Env {
             "/media".to_string(),
             media_dir.to_string_lossy().into_owned(),
         );
+        tweak(&mut cfg);
         let config = Arc::new(cfg);
 
         let script = write_ffprobe_script(dir.path(), &ffprobe_json_body(body));
@@ -1489,5 +1606,153 @@ async fn poller_due_work_failure_retains_ingested_count_in_report() {
         report.errors[0].contains("sonarr-main"),
         "{}",
         report.errors[0]
+    );
+}
+
+fn stuck_sonarr_item() -> QueueItem {
+    QueueItem {
+        id: 77,
+        download_id: Some("dl-force".to_string()),
+        title: "Stuck.Show.S01E01".to_string(),
+        status: Some("completed".to_string()),
+        tracked_download_state: Some("importPending".to_string()),
+        output_path: Some("/downloads/Stuck.Show.S01E01".to_string()),
+        series_id: Some(7),
+        episode_id: Some(3),
+        ..QueueItem::default()
+    }
+}
+
+fn sonarr_manual_candidate() -> ManualImportCandidate {
+    ManualImportCandidate {
+        path: "/downloads/Stuck.Show.S01E01/Stuck.Show.S01E01.mkv".to_string(),
+        folder_path: Some("/downloads/Stuck.Show.S01E01".to_string()),
+        download_id: Some("dl-force".to_string()),
+        series_id: Some(7),
+        episode_ids: vec![3],
+        ..ManualImportCandidate::default()
+    }
+}
+
+#[tokio::test]
+async fn poller_sweep_runs_force_import_in_enforce() {
+    let env = Env::new_with(ENG_AUDIO, false, vec![sonarr_instance()], |cfg| {
+        cfg.engine.mode = EngineMode::Enforce;
+    })
+    .await;
+    env.client.set_force_queue(vec![stuck_sonarr_item()]);
+    env.client.set_manual_import_candidates(
+        "/downloads/Stuck.Show.S01E01",
+        vec![sonarr_manual_candidate()],
+    );
+    env.client.set_history_page(history_page(1, 0, vec![]));
+
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert!(report.failed_instances.is_empty(), "{report:?}");
+    let calls = env.client.force_calls();
+    assert!(
+        calls.iter().any(|call| matches!(
+            call,
+            ForceCall::Scan {
+                kind: InstanceKind::Sonarr,
+                path,
+                download_client_id,
+                import_mode,
+            } if path == "/downloads/Stuck.Show.S01E01"
+                && download_client_id.as_deref() == Some("dl-force")
+                && import_mode == "move"
+        )),
+        "calls: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| matches!(
+            call,
+            ForceCall::ManualImport { files }
+                if files.len() == 1
+                    && files[0].series_id == Some(7)
+                    && files[0].episode_ids == Some(vec![3])
+                    && files[0].import_mode == "move"
+        )),
+        "calls: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, ForceCall::DeleteQueue { .. })),
+        "calls: {calls:?}"
+    );
+    assert_eq!(env.notify_bodies().await.len(), 0);
+}
+
+#[tokio::test]
+async fn poller_sweep_force_import_dry_run_has_no_mutations() {
+    let env = Env::new(ENG_AUDIO, false, vec![sonarr_instance()]).await;
+    env.client.set_force_queue(vec![stuck_sonarr_item()]);
+    env.client.set_manual_import_candidates(
+        "/downloads/Stuck.Show.S01E01",
+        vec![sonarr_manual_candidate()],
+    );
+    env.client.set_history_page(history_page(1, 0, vec![]));
+
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert!(report.failed_instances.is_empty(), "{report:?}");
+    let calls = env.client.force_calls();
+    assert!(
+        calls.iter().any(|call| matches!(
+            call,
+            ForceCall::Candidates { folder } if folder == "/downloads/Stuck.Show.S01E01"
+        )),
+        "calls: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| matches!(
+            call,
+            ForceCall::Scan { .. } | ForceCall::ManualImport { .. } | ForceCall::DeleteQueue { .. }
+        )),
+        "dry-run must not mutate: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn poller_sweep_skips_force_import_when_disabled() {
+    let env = Env::new_with(ENG_AUDIO, false, vec![sonarr_instance()], |cfg| {
+        cfg.force_import.enabled = false;
+    })
+    .await;
+    env.client.set_force_queue(vec![stuck_sonarr_item()]);
+    env.client.set_manual_import_candidates(
+        "/downloads/Stuck.Show.S01E01",
+        vec![sonarr_manual_candidate()],
+    );
+    env.client.set_history_page(history_page(1, 0, vec![]));
+
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert!(report.failed_instances.is_empty(), "{report:?}");
+    assert!(
+        env.client.force_calls().is_empty(),
+        "disabled force import must not call the client: {:?}",
+        env.client.force_calls()
+    );
+}
+
+#[tokio::test]
+async fn poller_sweep_force_import_error_does_not_fail_sweep() {
+    let env = Env::new_with(ENG_AUDIO, false, vec![sonarr_instance()], |cfg| {
+        cfg.engine.mode = EngineMode::Enforce;
+    })
+    .await;
+    env.client.set_force_queue(vec![stuck_sonarr_item()]);
+    env.client.set_scan_error(err(ArrErrorKind::Http5xx, 500));
+    env.client.set_history_page(history_page(1, 0, vec![]));
+
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert!(report.failed_instances.is_empty(), "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    let calls = env.client.force_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call, ForceCall::Scan { .. })),
+        "calls: {calls:?}"
     );
 }

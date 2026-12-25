@@ -185,6 +185,7 @@ fn docker_assets_match_runtime_contract() {
         "remediation",
         "polling",
         "notify",
+        "force_import",
         "path_map",
         "overrides",
     ] {
@@ -223,6 +224,7 @@ fn docker_assets_match_runtime_contract() {
     let config = load_config_with_env(&env).expect("base example config boots");
     assert!(config.hydra.is_none());
     assert!(config.gui.enabled);
+    assert!(config.force_import.enabled);
 
     // .env.example documents all keys and allows empty NZBHYDRA_API_KEY.
     let env_example = asset(".env.example");

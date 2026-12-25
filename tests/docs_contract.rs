@@ -50,6 +50,7 @@ fn readme_documents_ac9_operations() {
         "polling.initial_lookback_hours` defaults to `24`",
         "notify.timeout_secs` defaults to `10`",
         "notify.url` defaults to `\"\"`",
+        "force_import.enabled` defaults to `true`",
         "language.accept_forced_subtitles` defaults to `false`",
         "language.accept_hearing_impaired` defaults to `true`",
         "language.require_default_stream_match` defaults to `false`",
@@ -125,6 +126,31 @@ fn readme_documents_ac9_operations() {
         !text.contains("Repository scaffold placeholder"),
         "README.md still contains the scaffold placeholder"
     );
+}
+
+#[test]
+fn readme_documents_force_import() {
+    let text = readme();
+    let required: &[&str] = &[
+        "## Force import",
+        "`DownloadedEpisodesScan`",
+        "`DownloadedMoviesScan`",
+        "`ManualImport`",
+        "`importMode = \"move\"`",
+        "`seriesId` and `episodeIds`",
+        "`movieId`",
+        "`removeFromClient=true` and `blocklist=false`",
+        "`dry_run` makes no delete, scan command, or manual import call",
+        "Force import sends no notification",
+        "once per poll sweep per instance",
+        "handled queue items in memory",
+        "missing or empty `outputPath`",
+        "does not delete the queue item",
+        "`no files` or `eligible for import`",
+    ];
+    for needle in required {
+        assert!(text.contains(needle), "README.md must contain {needle:?}");
+    }
 }
 
 #[test]

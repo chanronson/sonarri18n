@@ -3,8 +3,9 @@
 use crate::arr::{
     ArrClient, ArrError, ArrErrorKind, EpisodeFile, HistoryQuery, HistoryRecord, MovieFile,
 };
-use crate::config::{Config, InstanceConfig, InstanceKind};
+use crate::config::{Config, EngineMode, InstanceConfig, InstanceKind};
 use crate::engine::{format_episode_label, DownloadPayload, Engine, ProcessResult};
+use crate::force_import::ForceImporter;
 use crate::health::{HealthNotifyKind, HealthRegistry};
 use crate::notify::{NotifyError, NotifyService};
 use crate::store::{make_item_key, FileIdentity, ItemRow, ItemState, Store, StoreError};
@@ -94,6 +95,7 @@ pub struct Poller {
     config: Arc<Config>,
     health: Arc<HealthRegistry>,
     notify: Arc<NotifyService>,
+    force_import: ForceImporter,
     queue: ProcessResultQueue,
     trigger: Arc<Notify>,
 }
@@ -113,6 +115,7 @@ impl Poller {
             config,
             health,
             notify,
+            force_import: ForceImporter::new(),
             queue: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             trigger: Arc::new(Notify::new()),
         }
@@ -131,8 +134,8 @@ impl Poller {
         self.queue.lock().await.push(result);
     }
 
-    /// One full sweep: history ingest (oldest-first, cursor last),
-    /// per-item reconciliation, then due-work processing, per instance.
+    /// One full sweep: force import, history ingest (oldest-first, cursor
+    /// last), per-item reconciliation, then due-work processing, per instance.
     /// Per-instance failures (including the history pagination cap) are
     /// isolated: they are logged, listed in the report, and never abort
     /// the sweep for the remaining instances.
@@ -163,6 +166,20 @@ impl Poller {
                 self.engine
                     .refresh_instance_cache_at(&instance.name, now_ms)
                     .await;
+            }
+            if self.config.force_import.enabled {
+                let enforce = self.engine.effective_mode() == EngineMode::Enforce;
+                if let Err(error) = self
+                    .force_import
+                    .process_instance(&instance, &client, enforce)
+                    .await
+                {
+                    tracing::warn!(
+                        instance = %instance.name,
+                        error = %error,
+                        "force import failed for instance; continuing"
+                    );
+                }
             }
             // Staged phases: counts from a completed phase are merged into
             // the report immediately, so a later-phase failure retains the
