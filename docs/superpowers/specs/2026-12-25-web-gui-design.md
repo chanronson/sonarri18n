@@ -1,0 +1,327 @@
+# sonarri18n — Web GUI Design (Full Controls)
+
+- Status: APPROVED (2026-12-25).
+- Supersedes spec NG4 (no web UI) for this feature only.
+- Existing spec remains authoritative elsewhere:
+  `docs/superpowers/specs/2026-12-22-sonarri18n-design.md`.
+
+## 1. Intent
+
+Give the operator a browser view of ledger items, health, actions, and
+live overrides. Give full controls with explicit confirmation: enable
+enforce mode, re-check an item, force a remediation round, poll now,
+delete a file through *arr, and edit live overrides. No Node toolchain.
+One Rust binary and image.
+
+## 2. Goals, non-goals, anti-goals
+
+### Goals
+
+- G1. Login form with username and password from env vars.
+- G2. Embedded HTML/CSS/JS served by axum; no separate frontend build.
+- G3. Overview: mode, instances, health, counts, recent items/actions.
+- G4. Items: filters, detail (verdict, reason, evidence, expected,
+  actions, file checks), and controls (re-check, force remediation,
+  delete file through *arr).
+- G5. Live overrides stored in SQLite: engine mode (`dry_run`/`enforce`/
+  inherit), per-title languages and check modes by ID or title, global
+  or instance scope. Apply immediately; survive restart.
+- G6. All controls require auth and CSRF header; destructive calls need
+  explicit confirm; secrets never reach browser JSON or logs.
+
+### Non-goals
+
+- NG1. No raw config.toml editor; config stays read-only.
+- NG2. No logs viewer in v1; show the `actions` audit table and item state.
+- NG3. No edits to polling intervals, Hydra, notify, path_map, or probe
+  settings from the GUI; those stay in config files.
+- NG4. No multi-user accounts, roles, or password reset flows.
+
+### Anti-goals
+
+- AG1. A browser request causes mutation without valid session + CSRF.
+- AG2. Secrets (API keys, webhook token, GUI password) appear in any
+  GUI response, action detail, or log.
+- AG3. A control bypasses engine guards, attempt caps, or recycle-bin
+  warnings.
+- AG4. GUI data can inject HTML or script (XSS).
+
+## 3. Approaches
+
+- **Chosen: embedded vanilla HTML/CSS/JS assets in the Rust binary.**
+  axum serves `include_str!` assets. No Node build. Direct access to
+  AppState, store, engine, health.
+- Rejected: server-rendered templates (poor live updates, more route
+  code for controls).
+- Rejected: separate React/Vite SPA (extra build chain, no gain).
+
+## 4. Configuration
+
+Add optional section to config (`deny_unknown_fields`):
+
+```toml
+[gui]
+enabled = false                       # default false; example config true
+username_env = "SONARRI18N_GUI_USERNAME"
+password_env = "SONARRI18N_GUI_PASSWORD"
+session_ttl_secs = 86400              # > 0; default 86400
+```
+
+Validation:
+
+- When `enabled = true`, both named env vars exist in the env map and
+  are non-empty; else boot fails fast (`ConfigError::Validation`).
+- `session_ttl_secs` must be > 0.
+- GUI password env value enters `Config::secret_values` and the shared
+  redaction set (AG2). Username is not a secret.
+- Absent `[gui]` keeps v1 behavior: no GUI routes mounted; `/` → 404.
+- Example config and compose enable the GUI and pass both env vars from
+  `.env`. `.env.example` documents them.
+
+## 5. Authentication and session
+
+- Routes exist only when `gui.enabled = true`.
+- Credentials: env values resolved at boot into memory. Compare with a
+  constant-time byte comparison (existing pattern). Failed login waits
+  300 ms before replying. No lockout in v1 (documented limit).
+- `POST /api/auth/login` body `{"username":"...","password":"..."}`.
+  - 200: create 256-bit random session token; set cookie
+    `sonarri18n_gui_session=<token>; HttpOnly; SameSite=Strict; Path=/`
+    (no `Secure` flag; TLS is a reverse-proxy concern, documented).
+    Response `{"authenticated":true,"username":"...","csrf_token":"..."}`.
+  - 401 bad credentials.
+- Sessions live in server memory (`Mutex<HashMap<token, Session>>`),
+  expire after `session_ttl_secs` (checked on access, expired pruned).
+  Restart logs users out. Each session carries a random 256-bit
+  `csrf_token`.
+- `GET /api/auth/session` → 200 `{"authenticated":true,"username":"...",
+  "csrf_token":"..."}` or 401.
+- `POST /api/auth/logout` → removes session; clears cookie; 200.
+- All `/api/*` routes except login require a valid session cookie →
+  else 401. All mutating methods (POST/PUT/DELETE) except login require
+  header `X-CSRF-Token` equal to the session's `csrf_token` → else 403.
+- Random tokens: use OS randomness (`rand` crate or `getrandom`; pinned
+  new dependency in Cargo.toml is allowed for this feature). Hex-encoded.
+
+## 6. Live overrides and mode
+
+### Storage (`migrations/0003_gui.sql`, idempotent `IF NOT EXISTS`)
+
+```sql
+CREATE TABLE IF NOT EXISTS gui_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gui_overrides (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL,            -- 'global' | 'instance'
+  instance TEXT NOT NULL DEFAULT '',  -- '' for global; configured name for instance
+  kind TEXT NOT NULL,             -- 'sonarr' | 'radarr'
+  match_type TEXT NOT NULL,       -- 'id' | 'title'
+  match_value TEXT NOT NULL,      -- digit id for 'id'; title for 'title'
+  languages_json TEXT,            -- JSON array of normalised codes, or NULL
+  check_mode TEXT,                -- 'audio'|'subtitles'|'any'|'all' or NULL
+  updated_at INTEGER NOT NULL,
+  UNIQUE(scope, instance, kind, match_type, match_value)
+);
+```
+
+- `gui_settings` key `engine_mode` stores `dry_run` or `enforce`. Absent
+  means inherit `config.engine.mode`.
+- Validation on write: scope/kind/match_type enums; instance scope needs
+  an existing configured instance of that kind; id match_value digits;
+  title non-empty; languages (if present) non-empty and normalise via
+  `normalise_config_language` (invalid → 400); check_mode valid; at least
+  one of languages/check_mode present.
+- Runtime state `LiveState { mode: Option<EngineMode>, overrides:
+  LiveOverrides }` lives in `Arc<RwLock<LiveState>>` shared by Engine
+  and GUI server. Boot loads it from `gui_settings` + `gui_overrides`.
+  Every GUI write updates SQLite and the shared state in the same
+  handler before returning 200.
+
+### Precedence (highest first)
+
+- Mode: live `engine_mode` if set, else `config.engine.mode`. Effective
+  mode is read at each engine entry and round decision.
+- Language and check_mode overrides: same §7 total order as config,
+  with live consulted before config at each rank:
+  1. instance ID (live, then config)
+  2. global ID (live, then config)
+  3. instance title (live, then config)
+  4. global title (live, then config)
+  5. profile
+  6. original language (if enabled)
+  7. instance default
+  8. global default
+  9. none → `Unknown(no_expected_language)`
+- Title match is case-insensitive exact title (same as config).
+- Live override with `languages = null` only affects check_mode; it does
+  not consume the language rank.
+- `derive_languages` existing signature stays for compatibility; add
+  `derive_languages_with_live(..., live: &LiveOverrides)` and have the
+  old function call it with empty live. Engine uses the live version.
+
+## 7. Engine controls
+
+Add public Engine methods (all take `now_ms`):
+
+- `gui_recheck(item_key, now_ms) -> Result<ProcessResult, EngineError>`:
+  refuse when item is leased/`InProgress` (409 at API). Otherwise reset
+  `state=Pending`, `next_action_at=None`, clear lease/step fields, keep
+  `remediation_attempts`, set `probe_retries=0`, then run normal
+  `process_item`. Does not bypass guards. Works in either mode.
+- `gui_force_remediate(item_key, now_ms)`: effective mode must be
+  `Enforce` (else API 409 `dry_run_active`). Refuse when leased/
+  `InProgress`. Clear lease/step fields, set `state=Pending`,
+  `next_action_at=now_ms`, keep `remediation_attempts`; run
+  `process_item`. Existing round-start guard, cap, and cooldown rules
+  still apply (cap reached → normal `DoneExhausted`).
+- `gui_delete_file(item_key, now_ms) -> Result<DeleteOutcome, EngineError>`:
+  requires `file_id`; calls the instance *arr client `delete_file`
+  (`AlreadyGone` counts success). Records an `actions` row step
+  `delete_file`, outcome mapped (`success`/`no_op`/`rejected`/`error`),
+  `detail_json = {"source":"gui"}` (redacted). Does not change item
+  state. Allowed in either mode because it is an explicit operator
+  action, but API requires `confirm: "DELETE"`. Never unlinks files
+  locally.
+- `POST /api/poll/now`: shared `Arc<tokio::sync::Notify>` trigger wakes
+  the poller loop for an immediate sweep; 202 `{"triggered":true}`.
+  Poller `run` selects on shutdown token, notify, and interval sleep.
+
+## 8. HTTP API
+
+All JSON. All `/api/*` require session (except login) and mutations
+require CSRF header. Errors: `{"error":"<code>","message":"<text>"}`
+with codes `unauthorized` 401, `forbidden` 403, `not_found` 404,
+`bad_request` 400, `conflict` 409, `internal` 500. Messages redacted.
+
+### Static
+
+- `GET /` → `index.html` (login form or app shell; auth checked by JS).
+- `GET /assets/gui.css`, `GET /assets/gui.js` → embedded assets.
+
+### Auth
+
+- `POST /api/auth/login`, `GET /api/auth/session`,
+  `POST /api/auth/logout` per §5.
+
+### Read
+
+- `GET /api/overview` →
+  ```json
+  {
+    "mode": "dry_run"|"enforce",
+    "mode_source": "live"|"config",
+    "config_mode": "dry_run"|"enforce",
+    "gui": {"enabled": true, "session_ttl_secs": 86400},
+    "instances": [{"name":"sonarr-main","kind":"sonarr",
+      "base_url":"http://...","health":"ok"|"unreachable",
+      "consecutive_failures":0,"next_poll_at_ms":null}],
+    "counts": {"Pass":12,"Fail":2,"Unknown":1},
+    "recent_actions": [ActionView...]
+  }
+  ```
+  Counts come from ledger grouped by state (all items). `health` uses
+  `HealthRegistry::snapshot` (`Healthy` ok; others unreachable).
+- `GET /api/items?instance=&state=&verdict=&limit=&offset=` →
+  `{"items":[ItemView...],"total":N}`. Default limit 100, max 500.
+  `ItemView`: `item_key, instance, kind, media_id, title,
+  episode_label, path, state, verdict, reason, evidence_source,
+  expected (array), check_mode, probe_retries, remediation_attempts,
+  guard_stops, next_action_at, cache_incomplete, annotation,
+  updated_at`.
+- `GET /api/items/{item_key}` →
+  `{"item": ItemView, "files":[FileCheckView...],
+  "actions":[ActionView...]}`. `ActionView`: `id, attempt_no, step,
+  outcome, detail_json (redacted), at`.
+- `GET /api/actions?limit=` → recent actions across items:
+  `{"actions":[{...,"item_key","title","kind","instance"}]}`.
+- `GET /api/overrides` →
+  `{"mode_override":"dry_run"|"enforce"|null,
+  "overrides":[{id,scope,instance,kind,match_type,match_value,
+  languages:[...]|null,check_mode:...|null,updated_at}]}`.
+- Config summary comes inside `/api/overview` only (`config_mode`,
+  instances). No API keys or env secrets ever serialized.
+
+### Mutations
+
+- `POST /api/overrides/mode` body `{"mode":"dry_run"|"enforce"|"inherit"}`
+  → set/delete `engine_mode` in DB + LiveState; 200 with `/api/overrides`
+  shape.
+- `POST /api/overrides` body `{scope,instance?,kind,match_type,
+  match_value,languages?,check_mode?}` → upsert; 200 with created/updated
+  row.
+- `DELETE /api/overrides/{id}` → 200 `{"deleted":true}` or 404.
+- `POST /api/items/{item_key}/recheck` → 200 `{"item": ItemView,
+  "notifications":[...]}`; 409 `item_busy` if leased/InProgress.
+- `POST /api/items/{item_key}/force-remediate` → 200 same shape; 409
+  `dry_run_active` or `item_busy`, 404 unknown item.
+- `POST /api/items/{item_key}/delete-file` body `{"confirm":"DELETE"}`
+  → 200 `{"outcome":"deleted"|"already_gone"|"rejected"|"error",
+  "message": "..."}`; 400 `confirm_required` if confirm missing/wrong;
+  409 `no_file_id`; 404 unknown item.
+- `POST /api/poll/now` → 202 `{"triggered":true}`.
+
+## 9. GUI pages and behavior
+
+Single-page app, vanilla JS, no external CDN (offline friendly).
+
+- **Login view:** username, password, submit; error text; CSRF not needed
+  for login.
+- **Shell:** header `sonarri18n`, tabs Overview, Items, Overrides,
+  Actions; logout button.
+- **Overview:** mode banner (`ENFORCE` highlighted, shows live vs
+  config); instance cards with health; state count tiles; recent actions.
+- **Items:** filter inputs (instance, state, verdict); table of title,
+  episode, instance, state, verdict, reason, attempts, updated; click
+  opens detail panel; detail shows all ItemView fields, expected vs
+  audio/subtitles not stored separately (show evidence_source,
+  corroboration in detail if present), actions list, buttons: Re-check
+  now, Force remediation, Delete file via *arr. Delete opens confirm
+  dialog requiring typing `DELETE`. Buttons disabled while request runs.
+- **Overrides:** effective mode selector (`inherit`/`dry_run`/`enforce`)
+  with warning text on enforce; override table with delete; add form:
+  scope, instance (when instance), kind, match type, match value,
+  languages comma list, check mode. Errors shown inline.
+- **Actions:** recent actions table with detail_json pretty text.
+- Refresh active view every 5 seconds; use `textContent` only for data
+  (no `innerHTML` with server data).
+
+## 10. Safety, redaction, and tests
+
+- Reuse `redact()` on all action detail/error messages before output.
+  Never serialize config secrets. Never log session tokens, CSRF tokens,
+  or passwords. RedactingMakeWriter covers logs.
+- Session cookie HttpOnly, SameSite=Strict. CSRF double check on all
+  mutations. Logout invalidates server session.
+- GUI delete requires confirm string and records audit action; effective
+  mode unrelated. README documents recycle-bin prerequisite.
+- Tests:
+  - Config `[gui]` defaults, validation failures, secret_values includes
+    password env value.
+  - Store migration + live override CRUD + item list/filter/actions view
+    queries.
+  - Auth: login ok/bad, 401/403 matrix (no cookie, bad cookie, missing
+    CSRF, wrong CSRF), logout invalidation, expiry.
+  - Overview/items/actions/overrides JSON contracts with temp store and
+    mock clients; secrets absent.
+  - Engine live override precedence (instance ID > global ID > instance
+    title > global title above config), check_mode override, mode
+    override dry_run↔enforce; recheck/force/delete controls incl caps and
+    409 dry_run_active; poll trigger wakes poller.
+  - Frontend asset content test: required tab labels, login form ids,
+    confirm `DELETE`, no `innerHTML` usage.
+  - Redaction test: password and arr keys never in GUI JSON or actions.
+
+## 11. Deployment and docs
+
+- `config.toml.example`: add `[gui] enabled = true` with default env
+  names.
+- `.env.example`: add `SONARRI18N_GUI_USERNAME=` and
+  `SONARRI18N_GUI_PASSWORD=`.
+- `docker-compose.yml`: pass both env vars with `${VAR:?...}` required
+  when GUI is enabled in example config.
+- README: new "Web GUI" section with login, pages, live overrides,
+  controls, security notes (TLS proxy, no lockout), and warning that GUI
+  delete needs *arr recycle bin.
