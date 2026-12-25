@@ -178,6 +178,8 @@ fn config() -> Config {
     let mut config = Config::default();
     config.gui.enabled = true;
     config.gui.session_ttl_secs = 3600;
+    // These tests use explicit per-item expected values only.
+    config.language.default_languages.clear();
     config.instances.push(instance(
         InstanceKind::Sonarr,
         "sonarr-main",

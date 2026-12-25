@@ -13,7 +13,7 @@ use sonarri18n::engine::{
     derive_languages, derive_languages_with_live, resolve_check_mode, resolve_check_mode_with_live,
     DerivationInput, DownloadPayload, Engine, EngineError,
 };
-use sonarri18n::evidence::CheckMode;
+use sonarri18n::evidence::{CheckMode, ReasonCode, Verdict};
 use sonarri18n::lang::language_map_from_entries;
 use sonarri18n::lang::ChineseFamily;
 use sonarri18n::live::{load_live_state, LiveOverrides, LiveState};
@@ -34,6 +34,7 @@ struct ArrState {
     delete_result: Option<Result<DeleteOutcome, ArrError>>,
     delete_calls: Vec<(InstanceKind, i64)>,
     fail_languages: bool,
+    fail_series: bool,
     history: HistoryPage,
     queue: Vec<QueueItem>,
     mutating_log: Vec<String>,
@@ -72,6 +73,10 @@ impl ScriptedArr {
         self.state.lock().unwrap().fail_languages = fail;
     }
 
+    fn set_fail_series(&self, fail: bool) {
+        self.state.lock().unwrap().fail_series = fail;
+    }
+
     fn set_delete_result(&self, result: Result<DeleteOutcome, ArrError>) {
         self.state.lock().unwrap().delete_result = Some(result);
     }
@@ -106,6 +111,13 @@ impl ArrClient for ScriptedArr {
         Ok(Vec::new())
     }
     async fn series(&self, _id: i64) -> Result<Series, ArrError> {
+        if self.state.lock().unwrap().fail_series {
+            return Err(ArrError::new(
+                ArrErrorKind::Connection,
+                None,
+                "series unavailable",
+            ));
+        }
         Ok(Series::default())
     }
     async fn movie(&self, _id: i64) -> Result<Movie, ArrError> {
@@ -1064,6 +1076,127 @@ async fn delete_file_result_action_outcomes_and_already_gone() {
     }
     assert_eq!(rig.arr.delete_calls(), calls_before);
     assert_eq!(rig.actions(&no_file.item_key).await.len(), action_count);
+}
+
+#[tokio::test]
+async fn gui_recheck_rederives_existing_item_with_live_overrides() {
+    let rig = Rig::new(EngineMode::DryRun, |_| {}).await;
+    let p = rig.payload(7, &[1], "dl-1");
+    let mut row = rig.accept(&p, NOW).await;
+    assert_eq!(row.expected_json, r#"["en"]"#);
+    assert_eq!(row.check_mode, CheckMode::Any);
+    assert_eq!(row.verdict, Some(Verdict::Fail));
+    assert_eq!(row.state, ItemState::WouldRemediate);
+
+    // Stable existing item with stale stored expected set.
+    row.expected_json = r#"["en"]"#.to_string();
+    row.check_mode = CheckMode::Any;
+    row.verdict = Some(Verdict::Pass);
+    row.reason = Some(ReasonCode::Ok);
+    row.state = ItemState::DonePass;
+    row.probe_retries = 0;
+    rig.save(&row).await;
+    {
+        let mut guard = rig.live.write().unwrap();
+        guard
+            .overrides
+            .sonarr_ids
+            .insert("7".to_string(), vec!["ja".to_string()]);
+    }
+    rig.engine.gui_recheck(&p.item_key, NOW + 10).await.unwrap();
+    let mut row = rig.item(&p.item_key).await;
+    assert_eq!(row.expected_json, r#"["ja"]"#);
+    assert_eq!(row.check_mode, CheckMode::Any);
+    assert_eq!(row.verdict, Some(Verdict::Pass));
+    assert_eq!(row.state, ItemState::DonePass);
+
+    // A live check-mode override also refreshes and changes the verdict:
+    // audio-only file has no subtitles, so subtitles mode is Unknown.
+    row.verdict = Some(Verdict::Pass);
+    row.state = ItemState::DonePass;
+    rig.save(&row).await;
+    {
+        let mut guard = rig.live.write().unwrap();
+        guard
+            .overrides
+            .sonarr_check_mode_ids
+            .insert("7".to_string(), CheckMode::Subtitles);
+    }
+    rig.engine.gui_recheck(&p.item_key, NOW + 20).await.unwrap();
+    let row = rig.item(&p.item_key).await;
+    assert_eq!(row.expected_json, r#"["ja"]"#);
+    assert_eq!(row.check_mode, CheckMode::Subtitles);
+    assert_eq!(row.verdict, Some(Verdict::Unknown));
+    assert_eq!(row.state, ItemState::DoneUnknown);
+    assert_eq!(row.probe_retries, 0);
+}
+
+#[tokio::test]
+async fn gui_force_remediate_rederives_existing_item_with_live_overrides() {
+    let rig = Rig::new(EngineMode::Enforce, |cfg| {
+        cfg.remediation.mark_failed = true;
+    })
+    .await;
+    let p = rig.payload(7, &[1], "dl-1");
+    let mut row = rig.accept(&p, NOW).await;
+    assert_eq!(row.verdict, Some(Verdict::Fail));
+    assert_eq!(row.state, ItemState::WaitingAction);
+    assert_eq!(rig.arr.mutating_calls(), vec!["mark_failed"]);
+
+    // Stable existing item with stale stored expected/check mode.
+    row.expected_json = r#"["en"]"#.to_string();
+    row.check_mode = CheckMode::Any;
+    row.verdict = Some(Verdict::Pass);
+    row.reason = Some(ReasonCode::Ok);
+    row.state = ItemState::DonePass;
+    rig.save(&row).await;
+    {
+        let mut guard = rig.live.write().unwrap();
+        guard
+            .overrides
+            .sonarr_ids
+            .insert("7".to_string(), vec!["ja".to_string()]);
+        guard
+            .overrides
+            .sonarr_check_mode_ids
+            .insert("7".to_string(), CheckMode::Audio);
+    }
+    rig.engine
+        .gui_force_remediate(&p.item_key, NOW + 100)
+        .await
+        .unwrap();
+    let row = rig.item(&p.item_key).await;
+    assert_eq!(row.expected_json, r#"["ja"]"#);
+    assert_eq!(row.check_mode, CheckMode::Audio);
+    assert_eq!(row.verdict, Some(Verdict::Pass));
+    assert_eq!(row.state, ItemState::DonePass);
+    assert_eq!(rig.arr.mutating_calls(), vec!["mark_failed"]);
+}
+
+#[tokio::test]
+async fn gui_recheck_fails_closed_when_rederivation_fails() {
+    let rig = Rig::new(EngineMode::DryRun, |_| {}).await;
+    let p = rig.payload(7, &[1], "dl-1");
+    let mut row = rig.accept(&p, NOW).await;
+    row.expected_json = r#"["en"]"#.to_string();
+    row.verdict = Some(Verdict::Pass);
+    row.state = ItemState::DonePass;
+    rig.save(&row).await;
+    {
+        let mut guard = rig.live.write().unwrap();
+        guard
+            .overrides
+            .sonarr_ids
+            .insert("7".to_string(), vec!["ja".to_string()]);
+    }
+    rig.arr.set_fail_series(true);
+    rig.engine.gui_recheck(&p.item_key, NOW + 10).await.unwrap();
+    let row = rig.item(&p.item_key).await;
+    assert!(row.expected_json.trim().is_empty() || row.expected_json == "[]");
+    assert!(row.cache_incomplete);
+    assert_eq!(row.verdict, Some(Verdict::Unknown));
+    assert_eq!(row.reason, Some(ReasonCode::NoExpectedLanguage));
+    assert_eq!(row.state, ItemState::DoneUnknown);
 }
 
 #[tokio::test]

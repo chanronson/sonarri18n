@@ -3757,6 +3757,49 @@ impl Engine {
                     .is_none_or(|expires| expires >= now_ms))
     }
 
+    /// Re-derives expected languages and check mode for a GUI explicit
+    /// action with the current live overrides. On any derivation failure
+    /// (incomplete cache, *arr fetch error, unresolved profile) fail
+    /// closed: expected empty with `cache_incomplete` set, matching the
+    /// incomplete-cache ingress semantics. Check mode still resolves from
+    /// live/config maps because it does not depend on profile data.
+    async fn refresh_derivation_for_gui(&self, item: &mut ItemRow) {
+        match self.rederive_for_item(item).await {
+            Ok(derivation) => {
+                item.expected_json = expected_to_json(derivation.expected.as_ref());
+                item.check_mode = derivation.check_mode;
+                item.cache_incomplete = false;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    instance = %item.instance,
+                    item = %item.item_key,
+                    error = %error,
+                    "GUI re-derivation incomplete; failing closed"
+                );
+                if let Some(instance) = self.config.instance_by_name(&item.instance) {
+                    let input = DerivationInput {
+                        kind: item.kind,
+                        media_id: item.media_id,
+                        tvdb_id: (item.kind == InstanceKind::Sonarr).then_some(item.media_id),
+                        tmdb_id: (item.kind == InstanceKind::Radarr).then_some(item.media_id),
+                        title: item.title.clone(),
+                        original_language: None,
+                    };
+                    let live = self.read_live_state();
+                    item.check_mode = resolve_check_mode_with_live(
+                        &input,
+                        &self.config,
+                        instance,
+                        &live.overrides,
+                    );
+                }
+                item.expected_json = expected_to_json(None);
+                item.cache_incomplete = true;
+            }
+        }
+    }
+
     /// GUI explicit re-check (§7): refuses leased/InProgress items, resets
     /// state to Pending with probe retries cleared, keeps remediation
     /// attempts, then runs the normal processing path.
@@ -3773,6 +3816,7 @@ impl Engine {
         if Self::gui_item_busy(&item, now_ms) {
             return Err(EngineError::Conflict("item_busy".to_string()));
         }
+        self.refresh_derivation_for_gui(&mut item).await;
         item.state = ItemState::Pending;
         item.next_action_at = None;
         item.probe_retries = 0;
@@ -3801,6 +3845,7 @@ impl Engine {
         if Self::gui_item_busy(&item, now_ms) {
             return Err(EngineError::Conflict("item_busy".to_string()));
         }
+        self.refresh_derivation_for_gui(&mut item).await;
         item.state = ItemState::Pending;
         item.next_action_at = Some(now_ms);
         clear_lease(&mut item);
