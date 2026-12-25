@@ -41,6 +41,8 @@ struct ScanState {
     movies: HashMap<i64, Result<Movie, ArrError>>,
     episodes: HashMap<i64, Result<Episode, ArrError>>,
     episodes_by_series: HashMap<i64, Result<Vec<Episode>, ArrError>>,
+    languages_error: Option<ArrError>,
+    languages_calls: usize,
     mutations: Vec<String>,
 }
 
@@ -69,6 +71,11 @@ impl ArrClient for ScanClient {
         Ok(SystemStatus::default())
     }
     async fn languages(&self) -> Result<Vec<ArrLanguage>, ArrError> {
+        let mut state = self.state.lock().unwrap();
+        state.languages_calls += 1;
+        if let Some(error) = &state.languages_error {
+            return Err(error.clone());
+        }
         Ok(vec![ArrLanguage {
             id: 1,
             name: "English".to_string(),
@@ -570,5 +577,101 @@ async fn scanned_mismatch_respects_dry_run_and_enforce() {
             .any(|step| step == "delete_file"),
         "mutations: {:?}",
         enforce.sonarr.mutations()
+    );
+}
+
+#[tokio::test]
+async fn scan_rejects_non_positive_ids_and_missing_episode_ids() {
+    let env = Env::new(EngineMode::DryRun, None).await;
+    env.sonarr.state.lock().unwrap().episode_files = vec![
+        episode_file(
+            1,
+            Some(7),
+            "/tv/bad-episode.mkv",
+            vec![EpisodeRef::default()],
+        ),
+        episode_file(2, Some(0), "/tv/bad-series.mkv", vec![episode_ref(3, 1, 1)]),
+        episode_file(0, Some(7), "/tv/bad-file.mkv", vec![episode_ref(4, 1, 1)]),
+    ];
+    env.sonarr
+        .state
+        .lock()
+        .unwrap()
+        .series
+        .insert(7, Ok(series(7, "Test Show")));
+    env.radarr.state.lock().unwrap().movie_files = vec![MovieFile {
+        id: 88,
+        movie_id: Some(0),
+        path: "/movies/bad.mkv".to_string(),
+        size: Some(10),
+        mtime: Some(1),
+        ..MovieFile::default()
+    }];
+
+    let report = scan_library(&env.engine, &RedactSet::empty(), NOW).await;
+    assert_eq!(report.created, 0);
+    assert_eq!(report.failed, 4);
+    let sonarr = report
+        .instances
+        .iter()
+        .find(|entry| entry.instance == "sonarr-main")
+        .unwrap();
+    assert_eq!(sonarr.scanned, 3);
+    assert_eq!(sonarr.failed, 3);
+    let radarr = report
+        .instances
+        .iter()
+        .find(|entry| entry.instance == "radarr-main")
+        .unwrap();
+    assert_eq!(radarr.scanned, 1);
+    assert_eq!(radarr.failed, 1);
+    for (media_id, episode_ids) in [(7, vec![0]), (0, vec![3]), (7, vec![4])] {
+        let key = make_item_key("sonarr-main", InstanceKind::Sonarr, media_id, &episode_ids);
+        assert!(env.store.get_item(&key).await.unwrap().is_none());
+    }
+    let key = make_item_key("radarr-main", InstanceKind::Radarr, 0, &[]);
+    assert!(env.store.get_item(&key).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn scan_refreshes_incomplete_cache_once_per_instance() {
+    let env = Env::new(EngineMode::DryRun, None).await;
+    {
+        let mut state = env.sonarr.state.lock().unwrap();
+        state.languages_error = Some(ArrError::new(
+            ArrErrorKind::Http5xx,
+            Some(500),
+            "languages unavailable",
+        ));
+    }
+    assert!(
+        !env.engine
+            .refresh_instance_cache_at("sonarr-main", NOW)
+            .await
+    );
+    env.sonarr.state.lock().unwrap().languages_calls = 0;
+    env.sonarr.state.lock().unwrap().episode_files = (0..3)
+        .map(|index| {
+            episode_file(
+                40 + index,
+                Some(7),
+                &format!("/tv/Test Show/S01E0{}.mkv", index + 1),
+                vec![episode_ref(3 + index, 1, index as i32 + 1)],
+            )
+        })
+        .collect();
+    env.sonarr
+        .state
+        .lock()
+        .unwrap()
+        .series
+        .insert(7, Ok(series(7, "Test Show")));
+
+    let report = scan_library(&env.engine, &RedactSet::empty(), NOW).await;
+    assert_eq!(report.created, 3);
+    assert_eq!(
+        env.sonarr.state.lock().unwrap().languages_calls,
+        1,
+        "scan must refresh an incomplete cache once, not once per file"
     );
 }

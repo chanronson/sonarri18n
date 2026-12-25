@@ -112,12 +112,18 @@ async fn map_sonarr_file(
     if file.path.trim().is_empty() {
         return Err("empty path".to_string());
     }
-    let mut series_id = file.series_id;
+    if file.id <= 0 {
+        return Err("missing file id".to_string());
+    }
+    let mut series_id = file.series_id.filter(|id| *id > 0);
     if series_id.is_none() {
         for episode in &file.episodes {
+            if episode.id <= 0 {
+                continue;
+            }
             if let Ok(found) = cache.episode(client, episode.id).await {
-                if found.series_id.is_some() {
-                    series_id = found.series_id;
+                if let Some(found_series_id) = found.series_id.filter(|id| *id > 0) {
+                    series_id = Some(found_series_id);
                     break;
                 }
             }
@@ -125,7 +131,12 @@ async fn map_sonarr_file(
     }
     let series_id = series_id.ok_or_else(|| "missing series id".to_string())?;
 
-    let mut episode_ids: Vec<i64> = file.episodes.iter().map(|episode| episode.id).collect();
+    let mut episode_ids: Vec<i64> = file
+        .episodes
+        .iter()
+        .map(|episode| episode.id)
+        .filter(|id| *id > 0)
+        .collect();
     let mut pairs: Vec<(i64, i64)> = file
         .episodes
         .iter()
@@ -167,7 +178,11 @@ async fn map_sonarr_file(
                 .collect()
         };
         if episode_ids.is_empty() {
-            episode_ids = matching.iter().map(|episode| episode.id).collect();
+            episode_ids = matching
+                .iter()
+                .map(|episode| episode.id)
+                .filter(|id| *id > 0)
+                .collect();
         }
         if pairs.is_empty() {
             pairs = matching
@@ -223,8 +238,12 @@ async fn map_radarr_file(
     if file.path.trim().is_empty() {
         return Err("empty path".to_string());
     }
+    if file.id <= 0 {
+        return Err("missing file id".to_string());
+    }
     let movie_id = file
         .movie_id
+        .filter(|id| *id > 0)
         .ok_or_else(|| "missing movie id".to_string())?;
     let movie = cache
         .movie(client, movie_id)
@@ -354,6 +373,11 @@ pub async fn scan_library(engine: &Engine, redactor: &RedactSet, now_ms: i64) ->
             report.instances.push(entry);
             continue;
         };
+        if !engine.cache_complete(&instance.name) {
+            engine
+                .refresh_instance_cache_at(&instance.name, now_ms)
+                .await;
+        }
         let result = match instance.kind {
             InstanceKind::Sonarr => {
                 scan_sonarr_instance(

@@ -1589,6 +1589,7 @@ impl Engine {
         &self,
         payload: &DownloadPayload,
         now_ms: i64,
+        refresh_cache: bool,
     ) -> Result<(String, CheckMode, bool, FileIdentity), EngineError> {
         let instance = self
             .instance_config(&payload.instance)
@@ -1598,7 +1599,8 @@ impl Engine {
         }
         // Webhook-only deployments get no sweep-start refresh: retry an
         // incomplete cache synchronously at entry (failure stays incomplete).
-        if !self.cache_complete(&payload.instance) {
+        // Library scans refresh once per instance before queueing files.
+        if refresh_cache && !self.cache_complete(&payload.instance) {
             self.refresh_instance_cache_at(&payload.instance, now_ms)
                 .await;
         }
@@ -1679,7 +1681,7 @@ impl Engine {
         now_ms: i64,
     ) -> Result<ProcessResult, EngineError> {
         let (expected_json, check_mode, cache_incomplete, identity) =
-            self.prepare_download_payload(payload, now_ms).await?;
+            self.prepare_download_payload(payload, now_ms, true).await?;
         let fingerprint = identity.file_fingerprint.clone().unwrap_or_default();
         let seed = self.item_seed(
             payload,
@@ -1757,8 +1759,9 @@ impl Engine {
         payload: &DownloadPayload,
         now_ms: i64,
     ) -> Result<LibraryQueueOutcome, EngineError> {
-        let (expected_json, check_mode, cache_incomplete, identity) =
-            self.prepare_download_payload(payload, now_ms).await?;
+        let (expected_json, check_mode, cache_incomplete, identity) = self
+            .prepare_download_payload(payload, now_ms, false)
+            .await?;
         let fingerprint = identity.file_fingerprint.clone().unwrap_or_default();
         let mut seed = self.item_seed(
             payload,
