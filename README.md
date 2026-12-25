@@ -222,7 +222,8 @@ The server sets the `sonarri18n_gui_session` cookie.
 The cookie has `HttpOnly; SameSite=Strict; Path=/` and no `Secure` flag.
 Terminate TLS at a reverse proxy.
 All `/api/*` routes except login require a valid session cookie.
-All mutating requests require the `X-CSRF-Token` header.
+All authenticated mutating requests require the `X-CSRF-Token` header.
+Login is exempt.
 The header value must equal the session CSRF token.
 Logout removes the server session and clears the cookie.
 
@@ -240,7 +241,7 @@ The active view refreshes every 5 seconds.
 Item controls:
 
 - **Re-check now:** resets probe retries and runs the normal item path. It works in either mode. It refuses a busy item with `409 item_busy`.
-- **Force remediation:** requires an effective `enforce` mode. The UI asks for confirmation. Existing guards, attempt caps, and cooldowns still apply. In `dry_run` it returns `409 dry_run_active`. A busy item returns `409 item_busy`.
+- **Force remediation:** requires an effective `enforce` mode. The UI asks for confirmation. It sets `next_action_at` to now and skips the pending wait. Existing guards and attempt caps still apply. In `dry_run` it returns `409 dry_run_active`. A busy item returns `409 item_busy`.
 - **Delete file via *arr:** calls only the *arr API and records a `delete_file` action. The dialog requires typing `DELETE`. It never unlinks local files. It works in either mode. An item with no file id returns `409 no_file_id`.
 
 The Overrides page shows this warning on enforce:
@@ -306,7 +307,7 @@ Use a strong password and restrict network access.
 The GUI password is redacted from logs, API errors, and action details.
 API keys are redacted from all GUI JSON, action details, and errors.
 The server never sends secrets to the browser.
-All GUI writes require a valid session and the `X-CSRF-Token` header.
+All GUI writes except login require a valid session and the `X-CSRF-Token` header.
 The GUI deletes files through the *arr API only.
 
 ## Sonarr and Radarr webhook setup
