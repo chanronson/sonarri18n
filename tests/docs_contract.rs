@@ -210,7 +210,7 @@ fn readme_documents_gui_instances() {
     let required: &[&str] = &[
         // Dedicated Instances section in the Web GUI docs.
         "### GUI instances",
-        "The header has five tabs: Overview, Instances, Items, Overrides, and Actions.",
+        "The header has six tabs: Overview, Instances, Items, Overrides, Actions, and Settings.",
         "The Instances tab sits between Overview and Items.",
         "Create, update, and delete changes apply live without a restart.",
         // DB source of truth and first-boot seeding.
@@ -242,6 +242,63 @@ fn readme_documents_gui_instances() {
     for needle in required {
         assert!(text.contains(needle), "README.md must contain {needle:?}");
     }
+}
+
+#[test]
+fn readme_documents_gui_settings() {
+    let text = readme();
+    let required: &[&str] = &[
+        // Settings tab placement and SQLite storage.
+        "### Settings",
+        "The header has six tabs: Overview, Instances, Items, Overrides, Actions, and Settings.",
+        "The Settings tab sits after Actions.",
+        "Runtime settings are stored in the SQLite database.",
+        "The app stores them in `gui_settings` key `runtime_settings`.",
+        "Settings apply immediately and survive a restart.",
+        "`config.toml` only supplies bootstrap settings before the first save.",
+        "The Settings tab never edits `server.host`, `server.port`, or GUI credentials.",
+        // Form sections.
+        "**Webhook:** sets the token, clears the token, and shows exact webhook paths.",
+        "maps one `source = target` entry per line.",
+        "**Language:** sets default languages, fallback flags, stream match, and Chinese family.",
+        "**Engine:** sets mode, check mode, retries, delays, caps, and lease.",
+        "**Probe:** sets enabled, timeout, concurrency, extensions, and fallback flags.",
+        "**Remediation:** sets mark failed, delete file, *arr search, and Hydra fallback.",
+        "**Polling:** sets enabled, interval, and initial lookback.",
+        "**Force import:** sets the force import enabled flag.",
+        "**Notify:** sets the notify URL and timeout.",
+        "**Hydra:** sets enabled, base URL, API key, and TV and movie categories.",
+        // Webhook path list.
+        "The webhook path list shows one exact path for each configured instance.",
+        "With a token set, each path ends with the token.",
+        "The token path template is `/webhook/{instance_name}/<token>`.",
+        // Secret write-only, preserve, and clear rules.
+        "Secrets are write-only in the GUI.",
+        "The GET response shows `webhook_token_set` and `api_key_set`, never the secret values.",
+        "The browser never receives existing secret values.",
+        "A blank webhook token field keeps the current token.",
+        "The clear webhook token checkbox removes the current token.",
+        "A non-empty webhook token field replaces the current token.",
+        "A saved webhook token takes effect immediately.",
+        "A blank Hydra API key field keeps the existing key when one exists.",
+        "Enabling Hydra with no existing or new key returns `400`.",
+        "Disabling Hydra removes the stored Hydra configuration.",
+        "New secrets enter the redaction set immediately.",
+        "The API returns `400` on validation failure and makes no change.",
+    ];
+    for needle in required {
+        assert!(text.contains(needle), "README.md must contain {needle:?}");
+    }
+    assert!(
+        !text.contains(
+            "Polling intervals, Hydra, notify, path_map, and probe settings stay in config files."
+        ),
+        "README.md must not claim runtime settings stay in config files"
+    );
+    assert!(
+        !text.contains("five tabs"),
+        "README.md must not claim the GUI has five tabs"
+    );
 }
 
 #[test]

@@ -36,6 +36,7 @@
         <button type="button" class="tab" data-tab="items" role="tab" aria-selected="false">Items</button>
         <button type="button" class="tab" data-tab="overrides" role="tab" aria-selected="false">Overrides</button>
         <button type="button" class="tab" data-tab="actions" role="tab" aria-selected="false">Actions</button>
+        <button type="button" class="tab" data-tab="settings" role="tab" aria-selected="false">Settings</button>
       </nav>
       <div class="header-actions">
         <span id="poll-status" class="muted"></span>
@@ -293,6 +294,228 @@
             <tbody id="actions-tbody"></tbody>
           </table>
         </div>
+      </section>
+
+      <section id="tab-settings" class="tab-panel hidden" data-panel="settings">
+        <h2>Settings</h2>
+        <p class="muted">Runtime settings apply live without a restart. Secrets are write-only.</p>
+        <form id="settings-form" class="settings-form">
+          <section class="settings-section">
+            <h3>Webhook</h3>
+            <div class="settings-grid">
+              <label>Webhook token
+                <input id="settings-webhook-token" type="password" autocomplete="new-password" placeholder="No token set">
+              </label>
+              <label class="checkbox-label">
+                <input id="settings-webhook-clear" type="checkbox">
+                Clear webhook token
+              </label>
+            </div>
+            <div id="settings-webhook-paths" class="settings-paths"></div>
+          </section>
+
+          <section class="settings-section">
+            <h3>Path map</h3>
+            <label>Path map (one source = target per line)
+              <textarea id="settings-path-map" rows="5" placeholder="/tv = /media/tv"></textarea>
+            </label>
+          </section>
+
+          <section class="settings-section">
+            <h3>Language</h3>
+            <div class="settings-grid">
+              <label>Default languages (comma list)
+                <input id="settings-language-default" type="text" placeholder="en">
+              </label>
+              <label>Chinese family
+                <select id="settings-language-chinese">
+                  <option value="macrolanguage">macrolanguage</option>
+                  <option value="strict">strict</option>
+                </select>
+              </label>
+            </div>
+            <div class="settings-checks">
+              <label class="checkbox-label">
+                <input id="settings-language-original" type="checkbox">
+                Use original language fallback
+              </label>
+              <label class="checkbox-label">
+                <input id="settings-language-forced" type="checkbox">
+                Accept forced subtitles
+              </label>
+              <label class="checkbox-label">
+                <input id="settings-language-hi" type="checkbox">
+                Accept hearing impaired
+              </label>
+              <label class="checkbox-label">
+                <input id="settings-language-default-stream" type="checkbox">
+                Require default stream match
+              </label>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h3>Engine</h3>
+            <div class="settings-grid">
+              <label>Mode
+                <select id="settings-engine-mode">
+                  <option value="dry_run">dry_run</option>
+                  <option value="enforce">enforce</option>
+                </select>
+              </label>
+              <label>Check mode
+                <select id="settings-engine-check-mode">
+                  <option value="audio">audio</option>
+                  <option value="subtitles">subtitles</option>
+                  <option value="any">any</option>
+                  <option value="all">all</option>
+                </select>
+              </label>
+              <label>Unknown retries
+                <input id="settings-engine-unknown-retries" type="number" min="0" step="1">
+              </label>
+              <label>Probe retry delay (seconds)
+                <input id="settings-engine-probe-retry-delay" type="number" min="0" step="1">
+              </label>
+              <label>Max attempts
+                <input id="settings-engine-max-attempts" type="number" min="0" step="1">
+              </label>
+              <label>Attempt cooldown (seconds)
+                <input id="settings-engine-attempt-cooldown" type="number" min="0" step="1">
+              </label>
+              <label>Post-failure search delay (seconds)
+                <input id="settings-engine-post-failure-delay" type="number" min="0" step="1">
+              </label>
+              <label>Search grab delay (seconds)
+                <input id="settings-engine-search-grab-delay" type="number" min="0" step="1">
+              </label>
+              <label>Command poll interval (seconds)
+                <input id="settings-engine-command-poll-interval" type="number" min="1" step="1">
+              </label>
+              <label>Command poll max attempts
+                <input id="settings-engine-command-poll-max" type="number" min="1" step="1">
+              </label>
+              <label>Lease (seconds)
+                <input id="settings-engine-lease" type="number" min="10" max="3600" step="1">
+              </label>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h3>Probe</h3>
+            <div class="settings-grid">
+              <label>Timeout (seconds)
+                <input id="settings-probe-timeout" type="number" min="1" step="1">
+              </label>
+              <label>Concurrency
+                <input id="settings-probe-concurrency" type="number" min="1" step="1">
+              </label>
+              <label>Extensions (comma list)
+                <input id="settings-probe-extensions" type="text" placeholder="mkv, mp4">
+              </label>
+            </div>
+            <div class="settings-checks">
+              <label class="checkbox-label">
+                <input id="settings-probe-enabled" type="checkbox">
+                Probe enabled
+              </label>
+              <label class="checkbox-label">
+                <input id="settings-probe-mediainfo" type="checkbox">
+                Allow MediaInfo fallback
+              </label>
+              <label class="checkbox-label">
+                <input id="settings-probe-filename" type="checkbox">
+                Allow filename fallback
+              </label>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h3>Remediation</h3>
+            <div class="settings-checks">
+              <label class="checkbox-label">
+                <input id="settings-remediation-mark-failed" type="checkbox">
+                Mark failed
+              </label>
+              <label class="checkbox-label">
+                <input id="settings-remediation-delete" type="checkbox">
+                Delete wrong file
+              </label>
+              <label class="checkbox-label">
+                <input id="settings-remediation-arr-search" type="checkbox">
+                *arr search
+              </label>
+              <label class="checkbox-label">
+                <input id="settings-remediation-hydra" type="checkbox">
+                Hydra fallback
+              </label>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h3>Polling and force import</h3>
+            <div class="settings-grid">
+              <label>Polling interval (seconds)
+                <input id="settings-polling-interval" type="number" min="1" step="1">
+              </label>
+              <label>Initial lookback (hours)
+                <input id="settings-polling-lookback" type="number" min="0" step="1">
+              </label>
+            </div>
+            <div class="settings-checks">
+              <label class="checkbox-label">
+                <input id="settings-polling-enabled" type="checkbox">
+                Polling enabled
+              </label>
+              <label class="checkbox-label">
+                <input id="settings-force-import-enabled" type="checkbox">
+                Force import enabled
+              </label>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h3>Notify</h3>
+            <div class="settings-grid">
+              <label>Notify URL
+                <input id="settings-notify-url" type="text" placeholder="notify.local/hook">
+              </label>
+              <label>Notify timeout (seconds)
+                <input id="settings-notify-timeout" type="number" min="1" step="1">
+              </label>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h3>Hydra</h3>
+            <div class="settings-checks">
+              <label class="checkbox-label">
+                <input id="settings-hydra-enabled" type="checkbox">
+                Hydra enabled
+              </label>
+            </div>
+            <div class="settings-grid">
+              <label>Base URL
+                <input id="settings-hydra-base-url" type="text" placeholder="hydra:5076">
+              </label>
+              <label>API key
+                <input id="settings-hydra-api-key" type="password" autocomplete="new-password" placeholder="API key required when enabled">
+              </label>
+              <label>TV categories (comma list)
+                <input id="settings-hydra-tv-categories" type="text" placeholder="5030, 5040">
+              </label>
+              <label>Movie categories (comma list)
+                <input id="settings-hydra-movie-categories" type="text" placeholder="2000">
+              </label>
+            </div>
+          </section>
+
+          <div class="form-actions">
+            <button type="submit" id="settings-save-btn">Save settings</button>
+          </div>
+          <p id="settings-status" class="notice" role="status"></p>
+          <p id="settings-error" class="error" role="alert"></p>
+        </form>
       </section>
     </main>
   </div>

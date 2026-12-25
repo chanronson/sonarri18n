@@ -28,10 +28,134 @@ fn index_has_login_form_and_tabs() {
         let needle = format!("id=\"{id}\"");
         assert!(html.contains(&needle), "index.html must contain {needle}");
     }
-    for label in ["Overview", "Instances", "Items", "Overrides", "Actions"] {
+    for label in [
+        "Overview",
+        "Instances",
+        "Items",
+        "Overrides",
+        "Actions",
+        "Settings",
+    ] {
         assert!(
             html.contains(label),
             "index.html must contain tab label {label:?}"
+        );
+    }
+}
+
+#[test]
+fn index_has_settings_tab_and_fields() {
+    let html = asset("index.html");
+    for needle in [
+        "id=\"tab-settings\"",
+        "data-tab=\"settings\"",
+        "data-panel=\"settings\"",
+        "id=\"settings-form\"",
+        ">Settings</button>",
+    ] {
+        assert!(html.contains(needle), "index.html must contain {needle}");
+    }
+    let required_ids = [
+        "settings-webhook-token",
+        "settings-webhook-clear",
+        "settings-webhook-paths",
+        "settings-path-map",
+        "settings-language-default",
+        "settings-language-original",
+        "settings-language-forced",
+        "settings-language-hi",
+        "settings-language-default-stream",
+        "settings-language-chinese",
+        "settings-engine-mode",
+        "settings-engine-check-mode",
+        "settings-engine-unknown-retries",
+        "settings-engine-probe-retry-delay",
+        "settings-engine-max-attempts",
+        "settings-engine-attempt-cooldown",
+        "settings-engine-post-failure-delay",
+        "settings-engine-search-grab-delay",
+        "settings-engine-command-poll-interval",
+        "settings-engine-command-poll-max",
+        "settings-engine-lease",
+        "settings-probe-enabled",
+        "settings-probe-timeout",
+        "settings-probe-concurrency",
+        "settings-probe-extensions",
+        "settings-probe-mediainfo",
+        "settings-probe-filename",
+        "settings-remediation-mark-failed",
+        "settings-remediation-delete",
+        "settings-remediation-arr-search",
+        "settings-remediation-hydra",
+        "settings-polling-enabled",
+        "settings-polling-interval",
+        "settings-polling-lookback",
+        "settings-force-import-enabled",
+        "settings-notify-url",
+        "settings-notify-timeout",
+        "settings-hydra-enabled",
+        "settings-hydra-base-url",
+        "settings-hydra-api-key",
+        "settings-hydra-tv-categories",
+        "settings-hydra-movie-categories",
+        "settings-save-btn",
+        "settings-status",
+        "settings-error",
+    ];
+    for id in required_ids {
+        let needle = format!("id=\"{id}\"");
+        assert!(html.contains(&needle), "index.html must contain {needle}");
+    }
+    let actions = html
+        .find("data-tab=\"actions\"")
+        .expect("index.html must contain the Actions tab");
+    let settings = html
+        .find("data-tab=\"settings\"")
+        .expect("index.html must contain the Settings tab");
+    assert!(settings > actions, "Settings tab must follow Actions");
+}
+
+#[test]
+fn js_requests_settings_route_and_handles_secrets() {
+    let js = asset("gui.js");
+    for needle in [
+        "/api/settings",
+        "async function loadSettings()",
+        "function renderSettings(data)",
+        "dom.settingsForm.addEventListener(\"submit\"",
+        "dom.settingsWebhookPaths.replaceChildren",
+        "settings-save-btn",
+        "settings-webhook-token",
+        "settings-webhook-clear",
+        "settings-webhook-paths",
+        "clear_webhook_token",
+        "webhook_token: webhookToken || null",
+        "api_key: hydraApiKey || null",
+        "await loadSettings();",
+    ] {
+        assert!(
+            js.contains(needle),
+            "gui.js must contain settings behavior: {needle:?}"
+        );
+    }
+    assert!(
+        !js.contains("innerHTML"),
+        "gui.js must not contain the string innerHTML"
+    );
+}
+
+#[test]
+fn css_has_settings_styles() {
+    let css = asset("gui.css");
+    for needle in [
+        ".settings-form",
+        ".settings-section",
+        ".settings-paths",
+        "textarea",
+    ] {
+        assert!(
+            css.contains(needle),
+            "gui.css must contain settings style {needle:?}"
         );
     }
 }
@@ -108,6 +232,7 @@ fn js_requests_all_api_routes() {
         "/api/actions",
         "/api/overrides",
         "/api/overrides/mode",
+        "/api/settings",
         "/recheck",
         "/force-remediate",
         "/delete-file",

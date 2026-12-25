@@ -93,6 +93,54 @@
     overrideCheckMode: document.getElementById("override-check-mode"),
     overrideError: document.getElementById("override-error"),
     actionsTbody: document.getElementById("actions-tbody"),
+    settingsForm: document.getElementById("settings-form"),
+    settingsWebhookToken: document.getElementById("settings-webhook-token"),
+    settingsWebhookClear: document.getElementById("settings-webhook-clear"),
+    settingsWebhookPaths: document.getElementById("settings-webhook-paths"),
+    settingsPathMap: document.getElementById("settings-path-map"),
+    settingsLanguageDefault: document.getElementById("settings-language-default"),
+    settingsLanguageOriginal: document.getElementById("settings-language-original"),
+    settingsLanguageForced: document.getElementById("settings-language-forced"),
+    settingsLanguageHi: document.getElementById("settings-language-hi"),
+    settingsLanguageDefaultStream: document.getElementById("settings-language-default-stream"),
+    settingsLanguageChinese: document.getElementById("settings-language-chinese"),
+    settingsEngineMode: document.getElementById("settings-engine-mode"),
+    settingsEngineCheckMode: document.getElementById("settings-engine-check-mode"),
+    settingsEngineUnknownRetries: document.getElementById("settings-engine-unknown-retries"),
+    settingsEngineProbeRetryDelay: document.getElementById("settings-engine-probe-retry-delay"),
+    settingsEngineMaxAttempts: document.getElementById("settings-engine-max-attempts"),
+    settingsEngineAttemptCooldown: document.getElementById("settings-engine-attempt-cooldown"),
+    settingsEnginePostFailureDelay: document.getElementById("settings-engine-post-failure-delay"),
+    settingsEngineSearchGrabDelay: document.getElementById("settings-engine-search-grab-delay"),
+    settingsEngineCommandPollInterval: document.getElementById(
+      "settings-engine-command-poll-interval",
+    ),
+    settingsEngineCommandPollMax: document.getElementById("settings-engine-command-poll-max"),
+    settingsEngineLease: document.getElementById("settings-engine-lease"),
+    settingsProbeEnabled: document.getElementById("settings-probe-enabled"),
+    settingsProbeTimeout: document.getElementById("settings-probe-timeout"),
+    settingsProbeConcurrency: document.getElementById("settings-probe-concurrency"),
+    settingsProbeExtensions: document.getElementById("settings-probe-extensions"),
+    settingsProbeMediainfo: document.getElementById("settings-probe-mediainfo"),
+    settingsProbeFilename: document.getElementById("settings-probe-filename"),
+    settingsRemediationMarkFailed: document.getElementById("settings-remediation-mark-failed"),
+    settingsRemediationDelete: document.getElementById("settings-remediation-delete"),
+    settingsRemediationArrSearch: document.getElementById("settings-remediation-arr-search"),
+    settingsRemediationHydra: document.getElementById("settings-remediation-hydra"),
+    settingsPollingEnabled: document.getElementById("settings-polling-enabled"),
+    settingsPollingInterval: document.getElementById("settings-polling-interval"),
+    settingsPollingLookback: document.getElementById("settings-polling-lookback"),
+    settingsForceImportEnabled: document.getElementById("settings-force-import-enabled"),
+    settingsNotifyUrl: document.getElementById("settings-notify-url"),
+    settingsNotifyTimeout: document.getElementById("settings-notify-timeout"),
+    settingsHydraEnabled: document.getElementById("settings-hydra-enabled"),
+    settingsHydraBaseUrl: document.getElementById("settings-hydra-base-url"),
+    settingsHydraApiKey: document.getElementById("settings-hydra-api-key"),
+    settingsHydraTvCategories: document.getElementById("settings-hydra-tv-categories"),
+    settingsHydraMovieCategories: document.getElementById("settings-hydra-movie-categories"),
+    settingsSaveBtn: document.getElementById("settings-save-btn"),
+    settingsStatus: document.getElementById("settings-status"),
+    settingsError: document.getElementById("settings-error"),
     deleteDialog: document.getElementById("delete-dialog"),
     deleteDialogForm: document.getElementById("delete-dialog-form"),
     deleteDialogText: document.getElementById("delete-dialog-text"),
@@ -117,6 +165,7 @@
     refreshTimer: null,
     refreshing: false,
     actionBusy: false,
+    settingsDerivationStrategy: "profile_or_config",
   };
 
   function setText(node, value) {
@@ -343,7 +392,7 @@
   }
 
   async function switchTab(tab) {
-    if (!["overview", "instances", "items", "overrides", "actions"].includes(tab)) {
+    if (!["overview", "instances", "items", "overrides", "actions", "settings"].includes(tab)) {
       return;
     }
     state.activeTab = tab;
@@ -356,7 +405,11 @@
     for (const panel of dom.tabPanels) {
       panel.classList.toggle("hidden", panel.dataset.panel !== tab);
     }
-    await refreshActiveView(true);
+    if (tab === "settings") {
+      await loadSettings();
+    } else {
+      await refreshActiveView(true);
+    }
   }
 
   async function enterApp() {
@@ -1059,6 +1112,323 @@
     dom.actionsTbody.replaceChildren(...rows);
   }
 
+  function setInputNumber(node, value) {
+    node.value = value === null || value === undefined ? "" : String(value);
+  }
+
+  function parseCategoryList(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return [];
+    }
+    const categories = [];
+    for (const part of trimmed.split(",")) {
+      const token = part.trim();
+      if (!token) {
+        continue;
+      }
+      if (!/^\d+$/.test(token)) {
+        return null;
+      }
+      const value = Number(token);
+      if (!Number.isSafeInteger(value)) {
+        return null;
+      }
+      categories.push(value);
+    }
+    return categories;
+  }
+
+  function parsePathMap(raw) {
+    const map = {};
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        continue;
+      }
+      const equals = trimmed.indexOf("=");
+      if (equals === -1) {
+        return null;
+      }
+      const source = trimmed.slice(0, equals).trim();
+      const target = trimmed.slice(equals + 1).trim();
+      if (!source || !target) {
+        return null;
+      }
+      map[source] = target;
+    }
+    return map;
+  }
+
+  function parseIntegerInput(node, label, errors) {
+    const raw = node.value.trim();
+    if (!/^\d+$/.test(raw)) {
+      errors.push(`${label} must be a non-negative whole number.`);
+      return 0;
+    }
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value)) {
+      errors.push(`${label} must be a safe whole number.`);
+      return 0;
+    }
+    return value;
+  }
+
+  function renderWebhookPaths(server) {
+    const template = server.webhook_path_template || "/webhook/{instance_name}";
+    const nodes = [make("p", "muted", `Webhook path template: ${template}`)];
+    const paths = Array.isArray(server.webhook_paths) ? server.webhook_paths : [];
+    if (paths.length === 0) {
+      nodes.push(make("p", "muted", "No configured instances."));
+    } else {
+      for (const entry of paths) {
+        const row = make("div", "settings-path-row");
+        row.appendChild(make("span", "settings-path-instance", entry.instance));
+        row.appendChild(make("code", "", entry.path));
+        nodes.push(row);
+      }
+    }
+    dom.settingsWebhookPaths.replaceChildren(...nodes);
+  }
+
+  function renderSettings(data) {
+    const server = data.server || {};
+    const pathMap = data.path_map || {};
+    const language = data.language || {};
+    const engine = data.engine || {};
+    const probe = data.probe || {};
+    const remediation = data.remediation || {};
+    const polling = data.polling || {};
+    const forceImport = data.force_import || {};
+    const notify = data.notify || {};
+    const hydra = data.hydra || {};
+
+    dom.settingsWebhookToken.value = "";
+    dom.settingsWebhookToken.placeholder = server.webhook_token_set
+      ? "Token is set; leave blank to keep"
+      : "No token set";
+    dom.settingsWebhookClear.checked = false;
+    renderWebhookPaths(server);
+
+    dom.settingsPathMap.value = Object.entries(pathMap)
+      .map(([source, target]) => `${source} = ${target}`)
+      .join("\n");
+
+    state.settingsDerivationStrategy = language.derivation_strategy || "profile_or_config";
+    dom.settingsLanguageDefault.value = Array.isArray(language.default_languages)
+      ? language.default_languages.join(", ")
+      : "";
+    dom.settingsLanguageOriginal.checked = Boolean(language.use_original_language_fallback);
+    dom.settingsLanguageForced.checked = Boolean(language.accept_forced_subtitles);
+    dom.settingsLanguageHi.checked = Boolean(language.accept_hearing_impaired);
+    dom.settingsLanguageDefaultStream.checked = Boolean(language.require_default_stream_match);
+    dom.settingsLanguageChinese.value = language.chinese_family || "macrolanguage";
+
+    dom.settingsEngineMode.value = engine.mode || "dry_run";
+    dom.settingsEngineCheckMode.value = engine.check_mode || "any";
+    setInputNumber(dom.settingsEngineUnknownRetries, engine.unknown_retries);
+    setInputNumber(dom.settingsEngineProbeRetryDelay, engine.probe_retry_delay_secs);
+    setInputNumber(dom.settingsEngineMaxAttempts, engine.max_attempts);
+    setInputNumber(dom.settingsEngineAttemptCooldown, engine.attempt_cooldown_secs);
+    setInputNumber(dom.settingsEnginePostFailureDelay, engine.post_failure_search_delay_secs);
+    setInputNumber(dom.settingsEngineSearchGrabDelay, engine.search_grab_delay_secs);
+    setInputNumber(dom.settingsEngineCommandPollInterval, engine.command_poll_interval_secs);
+    setInputNumber(dom.settingsEngineCommandPollMax, engine.command_poll_max_attempts);
+    setInputNumber(dom.settingsEngineLease, engine.lease_secs);
+
+    dom.settingsProbeEnabled.checked = Boolean(probe.enabled);
+    setInputNumber(dom.settingsProbeTimeout, probe.timeout_secs);
+    setInputNumber(dom.settingsProbeConcurrency, probe.concurrency);
+    dom.settingsProbeExtensions.value = Array.isArray(probe.extensions)
+      ? probe.extensions.join(", ")
+      : "";
+    dom.settingsProbeMediainfo.checked = Boolean(probe.allow_mediainfo_fallback);
+    dom.settingsProbeFilename.checked = Boolean(probe.allow_filename_fallback);
+
+    dom.settingsRemediationMarkFailed.checked = Boolean(remediation.mark_failed);
+    dom.settingsRemediationDelete.checked = Boolean(remediation.delete_wrong_file);
+    dom.settingsRemediationArrSearch.checked = Boolean(remediation.arr_search);
+    dom.settingsRemediationHydra.checked = Boolean(remediation.hydra_fallback);
+
+    dom.settingsPollingEnabled.checked = Boolean(polling.enabled);
+    setInputNumber(dom.settingsPollingInterval, polling.interval_secs);
+    setInputNumber(dom.settingsPollingLookback, polling.initial_lookback_hours);
+    dom.settingsForceImportEnabled.checked = Boolean(forceImport.enabled);
+
+    dom.settingsNotifyUrl.value = notify.url || "";
+    setInputNumber(dom.settingsNotifyTimeout, notify.timeout_secs);
+
+    dom.settingsHydraEnabled.checked = Boolean(hydra.enabled);
+    dom.settingsHydraBaseUrl.value = hydra.base_url || "";
+    dom.settingsHydraApiKey.value = "";
+    dom.settingsHydraApiKey.placeholder = hydra.api_key_set
+      ? "API key is set; leave blank to keep"
+      : "API key required when enabled";
+    dom.settingsHydraTvCategories.value = Array.isArray(hydra.tv_categories)
+      ? hydra.tv_categories.join(", ")
+      : "";
+    dom.settingsHydraMovieCategories.value = Array.isArray(hydra.movie_categories)
+      ? hydra.movie_categories.join(", ")
+      : "";
+  }
+
+  async function loadSettings() {
+    setText(dom.settingsStatus, "");
+    setText(dom.settingsError, "");
+    try {
+      const data = await api("/api/settings");
+      renderSettings(data);
+    } catch (error) {
+      if (error.status !== 401) {
+        setText(dom.settingsError, error.message || "Failed to load settings");
+      }
+    }
+  }
+
+  function buildSettingsPayload() {
+    const pathMap = parsePathMap(dom.settingsPathMap.value);
+    if (pathMap === null) {
+      return { error: "Each path map line must use source = target." };
+    }
+    const tvCategories = parseCategoryList(dom.settingsHydraTvCategories.value);
+    if (tvCategories === null) {
+      return { error: "Hydra TV categories must be comma-separated integers." };
+    }
+    const movieCategories = parseCategoryList(dom.settingsHydraMovieCategories.value);
+    if (movieCategories === null) {
+      return { error: "Hydra movie categories must be comma-separated integers." };
+    }
+    const errors = [];
+    const engine = {
+      mode: dom.settingsEngineMode.value,
+      check_mode: dom.settingsEngineCheckMode.value,
+      unknown_retries: parseIntegerInput(
+        dom.settingsEngineUnknownRetries,
+        "Unknown retries",
+        errors,
+      ),
+      probe_retry_delay_secs: parseIntegerInput(
+        dom.settingsEngineProbeRetryDelay,
+        "Probe retry delay",
+        errors,
+      ),
+      max_attempts: parseIntegerInput(dom.settingsEngineMaxAttempts, "Max attempts", errors),
+      attempt_cooldown_secs: parseIntegerInput(
+        dom.settingsEngineAttemptCooldown,
+        "Attempt cooldown",
+        errors,
+      ),
+      post_failure_search_delay_secs: parseIntegerInput(
+        dom.settingsEnginePostFailureDelay,
+        "Post-failure search delay",
+        errors,
+      ),
+      search_grab_delay_secs: parseIntegerInput(
+        dom.settingsEngineSearchGrabDelay,
+        "Search grab delay",
+        errors,
+      ),
+      command_poll_interval_secs: parseIntegerInput(
+        dom.settingsEngineCommandPollInterval,
+        "Command poll interval",
+        errors,
+      ),
+      command_poll_max_attempts: parseIntegerInput(
+        dom.settingsEngineCommandPollMax,
+        "Command poll max attempts",
+        errors,
+      ),
+      lease_secs: parseIntegerInput(dom.settingsEngineLease, "Lease", errors),
+    };
+    const probe = {
+      enabled: dom.settingsProbeEnabled.checked,
+      timeout_secs: parseIntegerInput(dom.settingsProbeTimeout, "Probe timeout", errors),
+      concurrency: parseIntegerInput(dom.settingsProbeConcurrency, "Probe concurrency", errors),
+      extensions: parseLanguageList(dom.settingsProbeExtensions.value),
+      allow_mediainfo_fallback: dom.settingsProbeMediainfo.checked,
+      allow_filename_fallback: dom.settingsProbeFilename.checked,
+    };
+    const polling = {
+      enabled: dom.settingsPollingEnabled.checked,
+      interval_secs: parseIntegerInput(dom.settingsPollingInterval, "Polling interval", errors),
+      initial_lookback_hours: parseIntegerInput(
+        dom.settingsPollingLookback,
+        "Initial lookback",
+        errors,
+      ),
+    };
+    const notify = {
+      url: dom.settingsNotifyUrl.value.trim(),
+      timeout_secs: parseIntegerInput(dom.settingsNotifyTimeout, "Notify timeout", errors),
+    };
+    if (errors.length > 0) {
+      return { error: errors[0] };
+    }
+    const webhookToken = dom.settingsWebhookToken.value;
+    const hydraApiKey = dom.settingsHydraApiKey.value;
+    return {
+      payload: {
+        webhook_token: webhookToken || null,
+        clear_webhook_token: dom.settingsWebhookClear.checked,
+        path_map: pathMap,
+        language: {
+          derivation_strategy: state.settingsDerivationStrategy || "profile_or_config",
+          default_languages: parseLanguageList(dom.settingsLanguageDefault.value),
+          use_original_language_fallback: dom.settingsLanguageOriginal.checked,
+          accept_forced_subtitles: dom.settingsLanguageForced.checked,
+          accept_hearing_impaired: dom.settingsLanguageHi.checked,
+          require_default_stream_match: dom.settingsLanguageDefaultStream.checked,
+          chinese_family: dom.settingsLanguageChinese.value,
+        },
+        engine,
+        probe,
+        remediation: {
+          mark_failed: dom.settingsRemediationMarkFailed.checked,
+          delete_wrong_file: dom.settingsRemediationDelete.checked,
+          arr_search: dom.settingsRemediationArrSearch.checked,
+          hydra_fallback: dom.settingsRemediationHydra.checked,
+        },
+        polling,
+        notify,
+        force_import: {
+          enabled: dom.settingsForceImportEnabled.checked,
+        },
+        hydra: {
+          enabled: dom.settingsHydraEnabled.checked,
+          base_url: dom.settingsHydraBaseUrl.value.trim(),
+          api_key: hydraApiKey || null,
+          tv_categories: tvCategories,
+          movie_categories: movieCategories,
+        },
+      },
+    };
+  }
+
+  async function saveSettings() {
+    clearBanner();
+    setText(dom.settingsError, "");
+    setText(dom.settingsStatus, "");
+    const built = buildSettingsPayload();
+    if (built.error) {
+      setText(dom.settingsError, built.error);
+      return;
+    }
+    dom.settingsSaveBtn.disabled = true;
+    setText(dom.settingsStatus, "Saving settings...");
+    try {
+      const data = await api("/api/settings", { method: "PUT", body: built.payload });
+      renderSettings(data);
+      setText(dom.settingsStatus, "Settings saved.");
+    } catch (error) {
+      if (error.status !== 401) {
+        setText(dom.settingsStatus, "");
+        setText(dom.settingsError, error.message || "Failed to save settings");
+      }
+    } finally {
+      dom.settingsSaveBtn.disabled = false;
+    }
+  }
+
   function bindEvents() {
     dom.loginForm.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -1373,6 +1743,11 @@
       } finally {
         dom.modeApplyBtn.disabled = false;
       }
+    });
+
+    dom.settingsForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      await saveSettings();
     });
 
     dom.overrideScope.addEventListener("change", updateOverrideScope);

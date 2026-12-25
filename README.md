@@ -39,10 +39,10 @@ Set both GUI login values when `[gui].enabled = true`.
 The example config enables the GUI.
 The compose example requires both GUI values from `.env`.
 
-Edit `config.toml`.
+Edit `config.toml` for bootstrap settings.
 Add Sonarr and Radarr instances in the GUI.
 Use `[[instances]]` only for first-boot seeding.
-Set `[path_map]` so each *arr path maps to a local path.
+Set the initial `[path_map]` in `config.toml`, or edit it in the Settings tab.
 Keep the media mount read-only.
 
 Build a local image or pull the published image.
@@ -83,12 +83,20 @@ The app takes config API key secrets from environment variables only.
 Each `api_key_env` value names an environment variable.
 Never put a secret value in `config.toml`.
 
+These runtime settings start from `config.toml` defaults.
+The Settings tab stores runtime settings in the SQLite database.
+Saved runtime settings replace the editable `config.toml` sections.
+`config.toml` only supplies bootstrap settings before the first save.
+Bootstrap settings include `server.host`, `server.port`, GUI env names, baseline overrides, and seed instances.
+The GUI never changes `server.host`, `server.port`, or GUI credentials.
+
 ### Server
 
 - `server.host` defaults to `"0.0.0.0"`.
 - `server.port` defaults to `8080`.
 - `server.webhook_token` defaults to `""`.
 - Set `server.webhook_token` to require the token URL form.
+- You can also set or clear the webhook token in the Settings tab.
 
 ### Engine
 
@@ -204,6 +212,7 @@ It sends the API key in the `X-Api-Key` header.
 - An empty category list fails validation.
 - The app calls the Hydra Usenet `/api` endpoint only.
 - The app never calls `/internalapi`.
+- The Settings tab can enable and configure Hydra at runtime.
 
 ### Path map and overrides
 
@@ -253,7 +262,7 @@ Logout removes the server session and clears the cookie.
 
 ### Pages and controls
 
-The header has five tabs: Overview, Instances, Items, Overrides, and Actions.
+The header has six tabs: Overview, Instances, Items, Overrides, Actions, and Settings.
 The header has a `Poll now` button and a `Log out` button.
 The active view refreshes every 5 seconds.
 
@@ -262,6 +271,7 @@ The active view refreshes every 5 seconds.
 - **Items:** filters by instance, state, and verdict. It opens item detail with file checks, actions, and item controls.
 - **Overrides:** sets the live engine mode, adds and deletes live overrides, and shows the enforce warning.
 - **Actions:** lists recent actions with their detail text.
+- **Settings:** edits runtime settings, shows webhook paths, and stores secrets write-only.
 
 Item controls:
 
@@ -346,9 +356,50 @@ It then uses the instance default `check_mode` and `engine.check_mode`.
 
 The GUI does not edit `config.toml`.
 Instance connections live in SQLite, not `config.toml`.
-Polling intervals, Hydra, notify, path_map, and probe settings stay in config files.
+Runtime settings live in SQLite and are edited in the Settings tab.
 The GUI has no log viewer in v1.
 The Actions page shows the audit table.
+
+### Settings
+
+The Settings tab sits after Actions.
+Runtime settings are stored in the SQLite database.
+The app stores them in `gui_settings` key `runtime_settings`.
+Settings apply immediately and survive a restart.
+`config.toml` only supplies bootstrap settings before the first save.
+The Settings tab never edits `server.host`, `server.port`, or GUI credentials.
+Bootstrap settings also include baseline overrides and seed instances.
+
+The Settings form has these sections:
+
+- **Webhook:** sets the token, clears the token, and shows exact webhook paths.
+- **Path map:** maps one `source = target` entry per line.
+- **Language:** sets default languages, fallback flags, stream match, and Chinese family.
+- **Engine:** sets mode, check mode, retries, delays, caps, and lease.
+- **Probe:** sets enabled, timeout, concurrency, extensions, and fallback flags.
+- **Remediation:** sets mark failed, delete file, *arr search, and Hydra fallback.
+- **Polling:** sets enabled, interval, and initial lookback.
+- **Force import:** sets the force import enabled flag.
+- **Notify:** sets the notify URL and timeout.
+- **Hydra:** sets enabled, base URL, API key, and TV and movie categories.
+
+The webhook path list shows one exact path for each configured instance.
+Copy each path into the matching Sonarr or Radarr notification.
+With a token set, each path ends with the token.
+The token path template is `/webhook/{instance_name}/<token>`.
+
+Secrets are write-only in the GUI.
+The GET response shows `webhook_token_set` and `api_key_set`, never the secret values.
+The browser never receives existing secret values.
+A blank webhook token field keeps the current token.
+The clear webhook token checkbox removes the current token.
+A non-empty webhook token field replaces the current token.
+A saved webhook token takes effect immediately.
+A blank Hydra API key field keeps the existing key when one exists.
+Enabling Hydra with no existing or new key returns `400`.
+Disabling Hydra removes the stored Hydra configuration.
+New secrets enter the redaction set immediately.
+The API returns `400` on validation failure and makes no change.
 
 ### Polling trigger
 
@@ -390,9 +441,13 @@ The server returns `400` for bad JSON.
 The server returns `403` for a wrong or missing token.
 
 Set `server.webhook_token` before you publish the port.
+The Settings tab can set the webhook token without a restart.
+The Settings tab shows exact webhook paths for each configured instance.
 With a token set, use `/webhook/<name>/<token>` in each notification.
 With no token set, use only the bare `/webhook/<name>` form.
 With no token set, the token URL form returns `404`.
+The server accepts only the current webhook token.
+The server rejects an old token after a change or clear.
 Never log the webhook token.
 Run the service on a trusted network behind a reverse proxy with TLS.
 Never expose the port publicly without the token.
@@ -454,6 +509,9 @@ A manual import records `SkippedManual` and never remediates.
 The app takes config API key secrets from environment variables only.
 Config files name secrets through `api_key_env`.
 GUI instance API keys are write-only in the GUI and stored in SQLite.
+Runtime webhook and Hydra secrets are write-only in the GUI.
+Runtime settings secrets are stored in SQLite under `/data`.
+The database is not encrypted at rest.
 The app redacts every secret value on every output path.
 Redaction replaces each secret value with `REDACTED`.
 Redaction covers logs, ledger details, notify payloads, and errors.
