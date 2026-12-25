@@ -437,6 +437,41 @@ pub struct ActionRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiInstanceRow {
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub url_base: String,
+    pub api_key: String,
+    pub default_languages_json: Option<String>,
+    pub check_mode: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiInstanceSeed {
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub url_base: String,
+    pub api_key: String,
+    pub default_languages_json: Option<String>,
+    pub check_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiInstanceWrite {
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub url_base: String,
+    pub api_key: Option<String>,
+    pub default_languages_json: Option<String>,
+    pub check_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuiOverrideRow {
     pub id: i64,
     pub scope: String,
@@ -559,6 +594,23 @@ fn to_u32(value: i64, column: &str) -> Result<u32, StoreError> {
     u32::try_from(value).map_err(|_| invalid(format!("column {column} out of range: {value}")))
 }
 
+const GUI_INSTANCE_COLUMNS: &str = "name, kind, base_url, url_base, api_key, \
+    default_languages_json, check_mode, created_at, updated_at";
+
+fn gui_instance_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<GuiInstanceRow, StoreError> {
+    Ok(GuiInstanceRow {
+        name: row.try_get("name")?,
+        kind: row.try_get("kind")?,
+        base_url: row.try_get("base_url")?,
+        url_base: row.try_get("url_base")?,
+        api_key: row.try_get("api_key")?,
+        default_languages_json: row.try_get("default_languages_json")?,
+        check_mode: row.try_get("check_mode")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
 fn gui_override_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<GuiOverrideRow, StoreError> {
     Ok(GuiOverrideRow {
         id: row.try_get("id")?,
@@ -671,6 +723,10 @@ impl Store {
         // Migration 0003 (GUI): every statement is idempotent
         // (`CREATE TABLE IF NOT EXISTS`).
         sqlx::raw_sql(include_str!("../migrations/0003_gui.sql"))
+            .execute(&pool)
+            .await?;
+        // Migration 0004 (GUI instances): idempotent `CREATE TABLE IF NOT EXISTS`.
+        sqlx::raw_sql(include_str!("../migrations/0004_instances.sql"))
             .execute(&pool)
             .await?;
         Ok(Store { pool })
@@ -1189,6 +1245,159 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    pub async fn seed_gui_instances_if_needed(
+        &self,
+        seeds: &[GuiInstanceSeed],
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let marker: Option<String> =
+            sqlx::query_scalar("SELECT value FROM meta WHERE key='instances_seeded'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        if marker.is_some() {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM gui_instances")
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut seeded = false;
+        if existing == 0 && !seeds.is_empty() {
+            for seed in seeds {
+                sqlx::query(
+                    "INSERT INTO gui_instances (name, kind, base_url, url_base, api_key, \
+                     default_languages_json, check_mode, created_at, updated_at) \
+                     VALUES (?,?,?,?,?,?,?,?,?)",
+                )
+                .bind(&seed.name)
+                .bind(&seed.kind)
+                .bind(&seed.base_url)
+                .bind(&seed.url_base)
+                .bind(&seed.api_key)
+                .bind(&seed.default_languages_json)
+                .bind(&seed.check_mode)
+                .bind(now_ms)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+            seeded = true;
+        }
+        sqlx::query(
+            "INSERT INTO meta(key, value, updated_at) VALUES ('instances_seeded','1',?) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, \
+             updated_at=excluded.updated_at",
+        )
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(seeded)
+    }
+
+    pub async fn list_gui_instances(&self) -> Result<Vec<GuiInstanceRow>, StoreError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {GUI_INSTANCE_COLUMNS} FROM gui_instances ORDER BY name"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut instances = Vec::with_capacity(rows.len());
+        for row in rows {
+            instances.push(gui_instance_from_row(&row)?);
+        }
+        Ok(instances)
+    }
+
+    pub async fn get_gui_instance(&self, name: &str) -> Result<Option<GuiInstanceRow>, StoreError> {
+        let row = sqlx::query(&format!(
+            "SELECT {GUI_INSTANCE_COLUMNS} FROM gui_instances WHERE name=?"
+        ))
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(gui_instance_from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn upsert_gui_instance(
+        &self,
+        write: &GuiInstanceWrite,
+        now_ms: i64,
+    ) -> Result<GuiInstanceRow, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing_key: Option<String> =
+            sqlx::query_scalar("SELECT api_key FROM gui_instances WHERE name=?")
+                .bind(&write.name)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match existing_key {
+            Some(old_key) => {
+                let api_key = match write.api_key.as_deref() {
+                    Some(key) if !key.is_empty() => key.to_string(),
+                    _ => old_key,
+                };
+                sqlx::query(
+                    "UPDATE gui_instances SET kind=?, base_url=?, url_base=?, api_key=?, \
+                     default_languages_json=?, check_mode=?, updated_at=? WHERE name=?",
+                )
+                .bind(&write.kind)
+                .bind(&write.base_url)
+                .bind(&write.url_base)
+                .bind(&api_key)
+                .bind(&write.default_languages_json)
+                .bind(&write.check_mode)
+                .bind(now_ms)
+                .bind(&write.name)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                let Some(api_key) = write.api_key.as_deref().filter(|key| !key.is_empty()) else {
+                    return Err(invalid(format!(
+                        "api_key required to create instance {:?}",
+                        write.name
+                    )));
+                };
+                sqlx::query(
+                    "INSERT INTO gui_instances (name, kind, base_url, url_base, api_key, \
+                     default_languages_json, check_mode, created_at, updated_at) \
+                     VALUES (?,?,?,?,?,?,?,?,?)",
+                )
+                .bind(&write.name)
+                .bind(&write.kind)
+                .bind(&write.base_url)
+                .bind(&write.url_base)
+                .bind(api_key)
+                .bind(&write.default_languages_json)
+                .bind(&write.check_mode)
+                .bind(now_ms)
+                .bind(now_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        let row = sqlx::query(&format!(
+            "SELECT {GUI_INSTANCE_COLUMNS} FROM gui_instances WHERE name=?"
+        ))
+        .bind(&write.name)
+        .fetch_one(&mut *tx)
+        .await?;
+        let result = gui_instance_from_row(&row)?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub async fn delete_gui_instance(&self, name: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM gui_instances WHERE name=?")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn list_gui_overrides(&self) -> Result<Vec<GuiOverrideRow>, StoreError> {

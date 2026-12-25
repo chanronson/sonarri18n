@@ -147,9 +147,10 @@ fn loads_defaults_and_enforces_contract() {
     assert!(validate_instance_name("a.b").is_err());
     assert!(validate_instance_name(&"a".repeat(65)).is_err());
 
-    // Empty instance list fails.
+    // Empty instance list is valid (GUI-only deployments).
     let (_d, e) = env_with_config("instances = []\n", &[("SONARR_API_KEY", "x")]);
-    assert!(load_config_with_env(&e).is_err());
+    let cfg = load_config_with_env(&e).unwrap();
+    assert!(cfg.instances.is_empty());
 
     // Duplicate names fail.
     let dup = r#"
@@ -307,6 +308,32 @@ check_mode_titles = {{ "Example Series" = "any" }}
         "http://radarr:7878/api/v3"
     );
     assert_eq!(example.overrides.sonarr_ids["12345"], vec!["zh-hans"]);
+}
+
+#[test]
+fn instance_api_key_resolves_env_and_missing() {
+    let (_d, env) = env_with_minimal(&[("SONARR_API_KEY", "s3cr3t")]);
+    let cfg = load_config_with_env(&env).unwrap();
+    assert_eq!(
+        cfg.instance_api_key("sonarr-main", &env).unwrap(),
+        Some("s3cr3t".to_string())
+    );
+    assert_eq!(cfg.instance_api_key("missing", &env).unwrap(), None);
+    assert_eq!(
+        cfg.instance_api_key("missing", &HashMap::new()).unwrap(),
+        None
+    );
+
+    let (_d, missing_env) = env_with_minimal(&[]);
+    let cfg = load_config_with_env(&missing_env).unwrap_err();
+    assert!(matches!(
+        cfg,
+        sonarri18n::config::ConfigError::Validation(_)
+    ));
+
+    let mut parsed: sonarri18n::config::Config = toml::from_str(&minimal_toml()).unwrap();
+    parsed.instances[0].api_key_env = "ABSENT_KEY".to_string();
+    assert!(parsed.instance_api_key("sonarr-main", &env).is_err());
 }
 
 #[test]

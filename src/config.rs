@@ -619,9 +619,6 @@ fn validate_config(cfg: &mut Config, env: &HashMap<String, String>) -> Result<()
     }
     cfg.gui_credentials(env)?;
 
-    if cfg.instances.is_empty() {
-        return Err(invalid("instances (at least one instance is required)"));
-    }
     let mut names = HashSet::new();
     for instance in &mut cfg.instances {
         validate_instance_name(&instance.name)?;
@@ -840,6 +837,19 @@ pub fn map_media_path(path_map: &BTreeMap<String, String>, path: &str) -> Option
 impl Config {
     pub fn instance_by_name(&self, name: &str) -> Option<&InstanceConfig> {
         self.instances.iter().find(|instance| instance.name == name)
+    }
+
+    /// Resolves the configured API key for `name` from `env`. Returns
+    /// `Ok(None)` when no config instance has that name.
+    pub fn instance_api_key(
+        &self,
+        name: &str,
+        env: &HashMap<String, String>,
+    ) -> Result<Option<String>, ConfigError> {
+        match self.instance_by_name(name) {
+            None => Ok(None),
+            Some(instance) => resolve_secret(&instance.api_key_env, env).map(Some),
+        }
     }
 
     /// Resolves the GUI credentials from `env` when `[gui].enabled` is true.
