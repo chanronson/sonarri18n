@@ -150,6 +150,11 @@ impl ScriptedClient {
         self
     }
 
+    fn with_scan_error(mut self, error: ArrError) -> Self {
+        self.scan_error = Some(error);
+        self
+    }
+
     fn set_queue(&self, queue: Result<Vec<QueueItem>, ArrError>) {
         *self.queue.lock().unwrap() = queue;
     }
@@ -567,10 +572,17 @@ async fn sonarr_stuck_item_issues_scan_and_manual_import() {
         Call::Scan {
             kind: InstanceKind::Sonarr,
             path: folder.to_string(),
-            download_client_id: None,
+            download_client_id: Some("guid-sonarr-force".to_string()),
             import_mode: "move".to_string(),
         }
     );
+    let Call::Scan {
+        download_client_id, ..
+    } = &calls[0]
+    else {
+        panic!("expected scan call, got {:?}", calls[0]);
+    };
+    assert_eq!(download_client_id.as_deref(), Some("guid-sonarr-force"));
     assert_eq!(
         calls[1],
         Call::Candidates {
@@ -629,7 +641,7 @@ async fn radarr_stuck_item_issues_scan_and_manual_import() {
         Call::Scan {
             kind: InstanceKind::Radarr,
             path: folder.to_string(),
-            download_client_id: None,
+            download_client_id: Some("guid-radarr-force".to_string()),
             import_mode: "move".to_string(),
         }
     );
@@ -982,6 +994,102 @@ async fn leaving_queue_prunes_handled_state() {
         "item must be reprocessed after pruning: {:?}",
         fake.calls()
     );
+}
+
+#[tokio::test]
+async fn scan_error_still_proceeds_to_manual_import() {
+    let folder = "/downloads/complete/Test.Show.S01E01";
+    let path = "/downloads/complete/Test.Show.S01E01/Test.Show.S01E01.1080p.mkv";
+    let mut item = stuck_item(710);
+    item.output_path = Some(folder.to_string());
+    item.series_id = Some(7);
+    item.episode_id = Some(3);
+    item.download_id = Some("guid-sonarr-force".to_string());
+
+    let fake = Arc::new(
+        ScriptedClient::new(vec![item])
+            .with_scan_error(ArrError::new(
+                ArrErrorKind::Rejected,
+                Some(400),
+                "scan command rejected",
+            ))
+            .with_candidates(
+                folder,
+                vec![sonarr_candidate(path, folder, 7, &[3], "guid-sonarr-force")],
+            ),
+    );
+    let client: Arc<dyn ArrClient> = fake.clone();
+    let importer = ForceImporter::new();
+    let report = importer
+        .process_instance(&sonarr_instance(), &client, true)
+        .await
+        .unwrap();
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 3, "calls: {calls:?}");
+    assert!(matches!(calls[0], Call::Scan { .. }));
+    assert_eq!(
+        calls[1],
+        Call::Candidates {
+            folder: folder.to_string(),
+        }
+    );
+    assert!(
+        matches!(&calls[2], Call::ManualImport { files } if files.len() == 1),
+        "expected manual import after scan error, got {:?}",
+        calls[2]
+    );
+    assert_eq!(report.failures, 1);
+    assert_eq!(report.manual_imports, 1);
+    assert_eq!(report.deleted, 0);
+}
+
+#[tokio::test]
+async fn parent_scan_path_finds_candidates() {
+    let folder = "/downloads/complete/Test.Show.S01E01";
+    let parent = "/downloads/complete";
+    let path = "/downloads/complete/Test.Show.S01E01/Test.Show.S01E01.1080p.mkv";
+    let mut item = stuck_item(711);
+    item.output_path = Some(folder.to_string());
+    item.series_id = Some(7);
+    item.episode_id = Some(3);
+    item.download_id = Some("guid-sonarr-force".to_string());
+
+    // The folder path read returns empty; only the parent path has candidates.
+    let fake = Arc::new(ScriptedClient::new(vec![item]).with_candidates(
+        parent,
+        vec![sonarr_candidate(path, folder, 7, &[3], "guid-sonarr-force")],
+    ));
+    let client: Arc<dyn ArrClient> = fake.clone();
+    let importer = ForceImporter::new();
+    let report = importer
+        .process_instance(&sonarr_instance(), &client, true)
+        .await
+        .unwrap();
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 4, "calls: {calls:?}");
+    assert!(matches!(&calls[0], Call::Scan { path, .. } if path == folder));
+    assert_eq!(
+        calls[1],
+        Call::Candidates {
+            folder: folder.to_string(),
+        }
+    );
+    assert_eq!(
+        calls[2],
+        Call::Candidates {
+            folder: parent.to_string(),
+        }
+    );
+    assert!(
+        matches!(&calls[3], Call::ManualImport { files } if files.len() == 1),
+        "expected manual import from parent scan path, got {:?}",
+        calls[3]
+    );
+    assert_eq!(report.manual_imports, 1);
+    assert_eq!(report.deleted, 0);
+    assert_eq!(report.failures, 0);
 }
 
 #[tokio::test]

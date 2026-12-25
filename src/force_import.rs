@@ -42,8 +42,14 @@ impl ForceImporter {
                 .handled
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let handled = guard.entry(instance.name.clone()).or_default();
-            handled.retain(|(queue_id, _)| present.contains(queue_id));
+            let empty = {
+                let handled = guard.entry(instance.name.clone()).or_default();
+                handled.retain(|(queue_id, _)| present.contains(queue_id));
+                handled.is_empty()
+            };
+            if empty {
+                guard.remove(&instance.name);
+            }
         }
 
         let mut report = ForceImportReport::default();
@@ -96,7 +102,12 @@ impl ForceImporter {
                     "force import issuing downloaded scan command"
                 );
                 if let Err(error) = client
-                    .scan_downloaded(instance.kind, output_path, None, "move")
+                    .scan_downloaded(
+                        instance.kind,
+                        output_path,
+                        item.download_id.as_deref(),
+                        "move",
+                    )
                     .await
                 {
                     report.failures += 1;
