@@ -10,8 +10,8 @@ pub use auth::{
 
 use crate::config::{
     validate_instance_name, Config, ConfigError, EngineConfig, EngineMode, ForceImportConfig,
-    HydraConfig, InstanceConfig, InstanceKind, LanguageConfig, NotifyConfig, PollingConfig,
-    ProbeConfig, RemediationConfig, RuntimeHydraConfig, RuntimeSettings,
+    InstanceConfig, InstanceKind, LanguageConfig, NotifyConfig, PollingConfig, ProbeConfig,
+    RemediationConfig, RuntimeHydraConfig, RuntimeSettings,
 };
 use crate::engine::{EngineError, ProcessResult};
 use crate::evidence::CheckMode;
@@ -804,16 +804,16 @@ fn redact_value(value: &mut Value, redactor: &RedactSet) {
 }
 
 fn settings_body(state: &AppState, redactor: &RedactSet) -> Value {
-    let (live, effective) = {
+    let (live, baseline) = {
         let live = state
             .live
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let effective = live.effective_config(&state.config);
-        (live, effective)
+        let baseline = live.runtime_settings(&state.config);
+        (live, baseline)
     };
-    let webhook_token_set = !effective.server.webhook_token.is_empty();
+    let webhook_token_set = !baseline.webhook_token.is_empty();
     let suffix = if webhook_token_set { "/<token>" } else { "" };
     let webhook_path_template = format!("/webhook/{{instance_name}}{suffix}");
     let webhook_paths: Vec<Value> = state
@@ -827,8 +827,16 @@ fn settings_body(state: &AppState, redactor: &RedactSet) -> Value {
             })
         })
         .collect();
-    let hydra_enabled = effective.hydra.is_some();
-    let hydra_cfg = effective.hydra.unwrap_or_else(HydraConfig::default);
+    let hydra_enabled = baseline.hydra.is_some();
+    let hydra_cfg = baseline
+        .hydra
+        .clone()
+        .unwrap_or_else(|| RuntimeHydraConfig {
+            base_url: String::new(),
+            api_key: String::new(),
+            tv_categories: vec![5030, 5040],
+            movie_categories: vec![2000],
+        });
     let hydra_api_key_set = match &live.settings {
         Some(settings) => settings
             .hydra
@@ -842,14 +850,14 @@ fn settings_body(state: &AppState, redactor: &RedactSet) -> Value {
             "webhook_path_template": webhook_path_template,
             "webhook_paths": webhook_paths,
         },
-        "path_map": effective.path_map,
-        "language": effective.language,
-        "engine": effective.engine,
-        "probe": effective.probe,
-        "remediation": effective.remediation,
-        "polling": effective.polling,
-        "notify": effective.notify,
-        "force_import": effective.force_import,
+        "path_map": baseline.path_map,
+        "language": baseline.language,
+        "engine": baseline.engine,
+        "probe": baseline.probe,
+        "remediation": baseline.remediation,
+        "polling": baseline.polling,
+        "notify": baseline.notify,
+        "force_import": baseline.force_import,
         "hydra": {
             "enabled": hydra_enabled,
             "base_url": hydra_cfg.base_url,

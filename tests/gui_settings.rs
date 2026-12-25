@@ -1105,6 +1105,10 @@ async fn overview_reports_settings_mode_and_live_override() {
     assert_eq!(overridden["mode"], "dry_run");
     assert_eq!(overridden["mode_source"], "live");
     assert_eq!(overridden["config_mode"], "enforce");
+
+    // A live override must not leak into the stored baseline settings form.
+    let settings: Value = get_settings(base, &token).await.json().await.unwrap();
+    assert_eq!(settings["engine"]["mode"], "enforce");
 }
 
 #[tokio::test]
