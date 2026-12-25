@@ -10,7 +10,7 @@ use sonarri18n::config::{load_config_with_env, Config, EngineMode};
 use sonarri18n::engine::Engine;
 use sonarri18n::gui::runtime_from_config;
 use sonarri18n::health::{HealthRegistry, HealthyArrClient};
-use sonarri18n::live::LiveState;
+use sonarri18n::live::load_live_state;
 use sonarri18n::notify::NotifyService;
 use sonarri18n::poller::Poller;
 use sonarri18n::probe::ProbeService;
@@ -21,7 +21,6 @@ use sonarri18n::server::{
     run_check, run_healthcheck, run_server_with_redactor, AppState, ServerError,
 };
 use sonarri18n::store::Store;
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -120,6 +119,10 @@ async fn run_service(
 
     // 2. Open the store and run embedded migrations.
     let store = Arc::new(Store::open(Path::new(DB_PATH)).await?);
+    // Invalid stored live state (bad mode, override row, or languages JSON)
+    // must fail boot rather than silently fall back.
+    let live_state = load_live_state(&store).await?;
+    let live = Arc::new(RwLock::new(live_state));
 
     // 3. Construct the shared probe service (kept as `state.probe`).
     let probe = Arc::new(ProbeService::from_config(&config)?.with_redactor(redact_set.clone()));
@@ -211,7 +214,8 @@ async fn run_service(
     )
     .await?
     .with_health_registry(health.clone())
-    .with_redactor(redact_set.clone());
+    .with_redactor(redact_set.clone())
+    .with_live_state(live.clone());
     let hydra = sonarri18n::hydra::hydra_client_from_config(&config, env)?
         .map(|client| Arc::new((*client).clone().with_redactor(redact_set.clone())));
     let engine = Arc::new(engine.with_hydra(hydra));
@@ -240,10 +244,17 @@ async fn run_service(
         }
     }
 
-    // 8. AppState first, then the poller on the shared shutdown token,
-    // then serve until that token is cancelled.
-    let live = Arc::new(RwLock::new(LiveState::default()));
-    let poll_trigger: Arc<Notify> = Arc::new(Notify::new());
+    // 8. Build the poller first so its trigger handle is shared with the
+    // GUI runtime and AppState, then serve until shutdown is cancelled.
+    let poller = Poller::new(
+        store.clone(),
+        engine.clone(),
+        config.clone(),
+        arr_clients.clone(),
+        health.clone(),
+        notify.clone(),
+    );
+    let poll_trigger = poller.trigger_handle();
     let gui = runtime_from_config(
         &config,
         env,
@@ -262,14 +273,6 @@ async fn run_service(
         poll_trigger,
         gui,
     };
-    let poller = Poller::new(
-        store.clone(),
-        engine.clone(),
-        config.clone(),
-        arr_clients.clone(),
-        health.clone(),
-        notify.clone(),
-    );
     tokio::spawn(poller.run(shutdown.clone()));
     run_server_with_redactor(state, redact_set, shutdown).await?;
     Ok(())

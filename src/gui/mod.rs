@@ -9,16 +9,20 @@ pub use auth::{
 };
 
 use crate::config::{Config, ConfigError, EngineMode};
+use crate::engine::{EngineError, ProcessResult};
 use crate::health::InstanceHealthState;
-use crate::live::LiveState;
+use crate::lang::normalise_config_language;
+use crate::live::{load_live_state, LiveState};
 use crate::redact::{redact, RedactSet};
 use crate::server::AppState;
-use crate::store::{ActionRow, ActionWithItem, FileCheckRow, GuiOverrideRow, ItemFilter, ItemRow};
+use crate::store::{
+    ActionRow, ActionWithItem, FileCheckRow, GuiOverrideRow, GuiOverrideWrite, ItemFilter, ItemRow,
+};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -71,8 +75,17 @@ pub fn routes() -> Router<AppState> {
         .route("/api/overview", get(overview))
         .route("/api/items", get(list_items))
         .route("/api/items/{item_key}", get(item_detail))
+        .route("/api/items/{item_key}/recheck", post(recheck_item))
+        .route(
+            "/api/items/{item_key}/force-remediate",
+            post(force_remediate_item),
+        )
+        .route("/api/items/{item_key}/delete-file", post(delete_item_file))
         .route("/api/actions", get(list_actions))
-        .route("/api/overrides", get(list_overrides))
+        .route("/api/overrides", get(list_overrides).post(write_override))
+        .route("/api/overrides/mode", post(set_mode_override))
+        .route("/api/overrides/{id}", delete(delete_override))
+        .route("/api/poll/now", post(poll_now))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -556,28 +569,342 @@ async fn list_actions(
     Ok(Json(json!({"actions": actions})))
 }
 
-async fn list_overrides(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
-    let (_session, rt) = require_auth(&state, &headers, now_ms())?;
+async fn overrides_json(state: &AppState, rt: &GuiRuntime) -> Result<Value, ApiError> {
     let rows = state
         .store
         .list_gui_overrides()
         .await
-        .map_err(|error| store_error(&rt, error))?;
+        .map_err(|error| store_error(rt, error))?;
     let mut overrides = Vec::with_capacity(rows.len());
     for row in &rows {
         overrides.push(override_view(row, &rt.redactor)?);
     }
-    let mode_override = rt
+    let mode_override = state
         .live
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .mode
         .map(mode_str);
-    Ok(Json(json!({
+    Ok(json!({
         "mode_override": mode_override,
         "overrides": overrides,
+    }))
+}
+
+async fn list_overrides(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (_session, rt) = require_auth(&state, &headers, now_ms())?;
+    Ok(Json(overrides_json(&state, &rt).await?))
+}
+
+fn bad_request(rt: &GuiRuntime, message: &str) -> ApiError {
+    ApiError::bad_request(redact(message, &rt.redactor))
+}
+
+async fn reload_live(state: &AppState, rt: &GuiRuntime) -> Result<(), ApiError> {
+    let loaded = load_live_state(&state.store)
+        .await
+        .map_err(|error| store_error(rt, error))?;
+    *state
+        .live
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = loaded;
+    Ok(())
+}
+
+fn engine_error(rt: &GuiRuntime, error: EngineError) -> ApiError {
+    match error {
+        EngineError::ItemNotFound(_) => ApiError::not_found(),
+        EngineError::Conflict(code) => match code.as_str() {
+            "item_busy" => ApiError::new(StatusCode::CONFLICT, "item_busy", "item is busy"),
+            "dry_run_active" => {
+                ApiError::new(StatusCode::CONFLICT, "dry_run_active", "dry run is active")
+            }
+            "no_file_id" => {
+                ApiError::new(StatusCode::CONFLICT, "no_file_id", "item has no file id")
+            }
+            _ => ApiError::internal(&rt.redactor, format!("conflict: {code}")),
+        },
+        other => ApiError::internal(&rt.redactor, other.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ModeBody {
+    mode: String,
+}
+
+async fn set_mode_override(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<ModeBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let Json(body) = body.map_err(|_| bad_request(&rt, "invalid request body"))?;
+    let value = match body.mode.as_str() {
+        "dry_run" | "enforce" | "inherit" => body.mode,
+        _ => return Err(bad_request(&rt, "invalid mode")),
+    };
+    let stored = if value == "inherit" {
+        None
+    } else {
+        Some(value.as_str())
+    };
+    state
+        .store
+        .set_gui_setting("engine_mode", stored, now_ms())
+        .await
+        .map_err(|error| store_error(&rt, error))?;
+    reload_live(&state, &rt).await?;
+    Ok(Json(overrides_json(&state, &rt).await?))
+}
+
+#[derive(Deserialize)]
+struct OverrideWriteBody {
+    scope: String,
+    #[serde(default)]
+    instance: Option<String>,
+    kind: String,
+    match_type: String,
+    match_value: String,
+    #[serde(default)]
+    languages: Option<Vec<String>>,
+    #[serde(default)]
+    check_mode: Option<String>,
+}
+
+async fn write_override(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<OverrideWriteBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let Json(body) = body.map_err(|_| bad_request(&rt, "invalid request body"))?;
+
+    let scope = match body.scope.as_str() {
+        "global" | "instance" => body.scope,
+        _ => return Err(bad_request(&rt, "invalid scope")),
+    };
+    let kind = match body.kind.as_str() {
+        "sonarr" | "radarr" => body.kind,
+        _ => return Err(bad_request(&rt, "invalid kind")),
+    };
+    let match_type = match body.match_type.as_str() {
+        "id" | "title" => body.match_type,
+        _ => return Err(bad_request(&rt, "invalid match_type")),
+    };
+    match match_type.as_str() {
+        "id" => {
+            if body.match_value.is_empty()
+                || !body.match_value.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(bad_request(&rt, "invalid id match_value"));
+            }
+        }
+        "title" => {
+            if body.match_value.trim().is_empty() {
+                return Err(bad_request(&rt, "title match_value must not be empty"));
+            }
+        }
+        _ => unreachable!(),
+    }
+    let instance = if scope == "instance" {
+        let name = body.instance.as_deref().unwrap_or("");
+        let Some(configured) = state.config.instance_by_name(name) else {
+            return Err(bad_request(&rt, "unknown instance"));
+        };
+        if enum_string(&configured.kind) != kind {
+            return Err(bad_request(&rt, "instance kind mismatch"));
+        }
+        name.to_string()
+    } else {
+        String::new()
+    };
+
+    let languages_json = match body.languages {
+        Some(raw_languages) => {
+            if raw_languages.is_empty() {
+                return Err(bad_request(&rt, "languages must not be empty"));
+            }
+            let family = state.config.language.chinese_family;
+            let mut codes = Vec::with_capacity(raw_languages.len());
+            for raw in &raw_languages {
+                let code = normalise_config_language(raw, family)
+                    .ok_or_else(|| bad_request(&rt, "invalid language"))?;
+                codes.push(code);
+            }
+            Some(
+                serde_json::to_string(&codes)
+                    .map_err(|error| ApiError::internal(&rt.redactor, error.to_string()))?,
+            )
+        }
+        None => None,
+    };
+    let check_mode = match body.check_mode {
+        Some(raw) => match raw.as_str() {
+            "audio" | "subtitles" | "any" | "all" => Some(raw),
+            _ => return Err(bad_request(&rt, "invalid check_mode")),
+        },
+        None => None,
+    };
+    if languages_json.is_none() && check_mode.is_none() {
+        return Err(bad_request(
+            &rt,
+            "at least one of languages or check_mode is required",
+        ));
+    }
+
+    let write = GuiOverrideWrite {
+        scope,
+        instance,
+        kind,
+        match_type,
+        match_value: body.match_value,
+        languages_json,
+        check_mode,
+    };
+    let row = state
+        .store
+        .upsert_gui_override(&write, now_ms())
+        .await
+        .map_err(|error| store_error(&rt, error))?;
+    reload_live(&state, &rt).await?;
+    let view = override_view(&row, &rt.redactor)?;
+    Ok(Json(json!({"override": view})))
+}
+
+async fn delete_override(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(ApiError::not_found());
+    };
+    let deleted = state
+        .store
+        .delete_gui_override(id)
+        .await
+        .map_err(|error| store_error(&rt, error))?;
+    if !deleted {
+        return Err(ApiError::not_found());
+    }
+    reload_live(&state, &rt).await?;
+    Ok(Json(json!({"deleted": true})))
+}
+
+async fn item_action_response(
+    state: &AppState,
+    rt: &GuiRuntime,
+    item_key: &str,
+    result: ProcessResult,
+) -> Result<Json<Value>, ApiError> {
+    let row = state
+        .store
+        .get_item(item_key)
+        .await
+        .map_err(|error| store_error(rt, error))?
+        .ok_or_else(ApiError::not_found)?;
+    let notifications: Vec<Value> = result
+        .notifications
+        .iter()
+        .map(|trigger| {
+            json!({
+                "event": trigger.event.as_str(),
+                "state": red_string(&trigger.state, &rt.redactor),
+                "reason": red_string(&trigger.reason, &rt.redactor),
+                "actions": trigger
+                    .actions
+                    .iter()
+                    .map(|action| red_string(action, &rt.redactor))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "item": item_view(&row, &rt.redactor)?,
+        "notifications": notifications,
     })))
+}
+
+async fn recheck_item(
+    State(state): State<AppState>,
+    Path(item_key): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let result = state
+        .engine
+        .gui_recheck(&item_key, now_ms())
+        .await
+        .map_err(|error| engine_error(&rt, error))?;
+    item_action_response(&state, &rt, &item_key, result).await
+}
+
+async fn force_remediate_item(
+    State(state): State<AppState>,
+    Path(item_key): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let result = state
+        .engine
+        .gui_force_remediate(&item_key, now_ms())
+        .await
+        .map_err(|error| engine_error(&rt, error))?;
+    item_action_response(&state, &rt, &item_key, result).await
+}
+
+#[derive(Deserialize)]
+struct DeleteFileBody {
+    #[serde(default)]
+    confirm: Option<String>,
+}
+
+async fn delete_item_file(
+    State(state): State<AppState>,
+    Path(item_key): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<DeleteFileBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let confirmed = match body {
+        Ok(Json(body)) => body.confirm.as_deref() == Some("DELETE"),
+        Err(_) => false,
+    };
+    if !confirmed {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "confirm_required",
+            "delete confirmation required",
+        ));
+    }
+    let result = state
+        .engine
+        .gui_delete_file(&item_key, now_ms())
+        .await
+        .map_err(|error| engine_error(&rt, error))?;
+    Ok(Json(json!({
+        "outcome": result.outcome,
+        "message": red_string(&result.message, &rt.redactor),
+    })))
+}
+
+async fn poll_now(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    state.poll_trigger.notify_one();
+    Ok((StatusCode::ACCEPTED, Json(json!({"triggered": true}))))
 }

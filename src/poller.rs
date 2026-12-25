@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 pub type ProcessResultQueue = Arc<tokio::sync::Mutex<Vec<ProcessResult>>>;
@@ -95,6 +96,7 @@ pub struct Poller {
     health: Arc<HealthRegistry>,
     notify: Arc<NotifyService>,
     queue: ProcessResultQueue,
+    trigger: Arc<Notify>,
 }
 
 impl Poller {
@@ -114,11 +116,17 @@ impl Poller {
             health,
             notify,
             queue: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            trigger: Arc::new(Notify::new()),
         }
     }
 
     pub fn process_result_queue(&self) -> ProcessResultQueue {
         self.queue.clone()
+    }
+
+    /// Shared handle used by `POST /api/poll/now` to wake the poller loop.
+    pub fn trigger_handle(&self) -> Arc<Notify> {
+        self.trigger.clone()
     }
 
     async fn enqueue(&self, result: ProcessResult) {
@@ -229,29 +237,39 @@ impl Poller {
         }
     }
 
-    /// Periodic sweep loop until `shutdown` is cancelled.
+    /// Periodic sweep loop until `shutdown` is cancelled. When polling is
+    /// disabled, only explicit triggers run a sweep+drain+flush cycle.
     pub async fn run(self, shutdown: CancellationToken) {
-        if !self.config.polling.enabled {
-            shutdown.cancelled().await;
-            return;
-        }
+        let polling_enabled = self.config.polling.enabled;
         let interval = Duration::from_secs(self.config.polling.interval_secs.max(1));
+        let mut sweep_now = polling_enabled;
         loop {
             if shutdown.is_cancelled() {
                 return;
             }
-            let now_ms = Utc::now().timestamp_millis();
-            if let Err(err) = self.sweep_once(now_ms).await {
-                tracing::warn!(error = %err, "poll sweep failed");
+            if sweep_now {
+                let now_ms = Utc::now().timestamp_millis();
+                if let Err(err) = self.sweep_once(now_ms).await {
+                    tracing::warn!(error = %err, "poll sweep failed");
+                }
+                if let Err(err) = self.drain_notifications().await {
+                    tracing::warn!(error = %err, "notification drain failed");
+                }
+                self.flush_health().await;
             }
-            if let Err(err) = self.drain_notifications().await {
-                tracing::warn!(error = %err, "notification drain failed");
+            if polling_enabled {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = self.trigger.notified() => {}
+                    _ = tokio::time::sleep(interval) => {}
+                }
+            } else {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = self.trigger.notified() => {}
+                }
             }
-            self.flush_health().await;
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(interval) => {}
-            }
+            sweep_now = true;
         }
     }
 
