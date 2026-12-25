@@ -22,12 +22,18 @@ Do not commit `.env`.
 SONARR_API_KEY=<sonarr-api-key>
 RADARR_API_KEY=<radarr-api-key>
 NZBHYDRA_API_KEY=
+SONARRI18N_GUI_USERNAME=<gui-username>
+SONARRI18N_GUI_PASSWORD=<gui-password>
 ```
 
 Leave `NZBHYDRA_API_KEY` empty while the config has no `[hydra]` section.
 A config without a `[hydra]` section disables the Hydra fallback.
 The app ignores an empty `NZBHYDRA_API_KEY` in that state.
 It validates the Hydra secret only when `[hydra]` is present.
+
+Set both GUI login values when `[gui].enabled = true`.
+The example config enables the GUI.
+The compose example requires both GUI values from `.env`.
 
 Edit `config.toml`.
 Set each `[[instances]]` entry for your Sonarr and Radarr instances.
@@ -135,6 +141,22 @@ Never put a secret value in `config.toml`.
 - An empty `notify.url` sends no outbound webhook.
 - A set `notify.url` receives the generic JSON payload from spec §14.
 
+### GUI
+
+- `gui.enabled` defaults to `false`.
+- `gui.username_env` defaults to `"SONARRI18N_GUI_USERNAME"`.
+- `gui.password_env` defaults to `"SONARRI18N_GUI_PASSWORD"`.
+- `gui.session_ttl_secs` defaults to `86400`.
+- `gui.session_ttl_secs` must be greater than `0`.
+- With `gui.enabled = true`, both named env values must be non-empty.
+- A missing or empty GUI credential fails startup validation.
+- The example config sets `gui.enabled = true`.
+- The compose example requires both GUI environment variables.
+- With `gui.enabled = false`, `/`, `/assets/*`, and `/api/*` return `404`.
+- The GUI password env value is a secret and enters the redaction set.
+- The GUI username is not a secret.
+- The GUI API never serializes config secrets.
+
 ### Instances
 
 Each `[[instances]]` entry sets these keys:
@@ -172,6 +194,120 @@ It sends the API key in the `X-Api-Key` header.
 - The override instance name must equal a configured `[[instances]].name`.
 - `QUEUE_GUARD_MAX_STOPS = 3` is fixed.
 - No config key changes `QUEUE_GUARD_MAX_STOPS`.
+
+## Web GUI
+
+The GUI is a single-page app embedded in the binary.
+It uses no Node toolchain and no external CDN.
+Open `http://<host>:8080/` in a browser.
+The login form takes the username and password from the env values.
+Set both values in `.env`:
+
+```dotenv
+SONARRI18N_GUI_USERNAME=<gui-username>
+SONARRI18N_GUI_PASSWORD=<gui-password>
+```
+
+The example config sets `[gui].enabled = true`.
+With `gui.enabled = false`, `/`, `/assets/*`, and all `/api/*` routes return `404`.
+
+### Login, session, and logout
+
+Log in with `POST /api/auth/login`.
+A failed login waits 300 ms before it returns `401`.
+The GUI has no lockout in v1.
+Restart the server to clear all sessions.
+A session expires after `gui.session_ttl_secs`.
+The server sets the `sonarri18n_gui_session` cookie.
+The cookie has `HttpOnly; SameSite=Strict; Path=/` and no `Secure` flag.
+Terminate TLS at a reverse proxy.
+All `/api/*` routes except login require a valid session cookie.
+All mutating requests require the `X-CSRF-Token` header.
+The header value must equal the session CSRF token.
+Logout removes the server session and clears the cookie.
+
+### Pages and controls
+
+The header has four tabs: Overview, Items, Overrides, and Actions.
+The header has a `Poll now` button and a `Log out` button.
+The active view refreshes every 5 seconds.
+
+- **Overview:** shows the effective mode banner, instance health cards, ledger state counts, and recent actions.
+- **Items:** filters by instance, state, and verdict. It opens item detail with file checks, actions, and item controls.
+- **Overrides:** sets the live engine mode, adds and deletes live overrides, and shows the enforce warning.
+- **Actions:** lists recent actions with their detail text.
+
+Item controls:
+
+- **Re-check now:** resets probe retries and runs the normal item path. It works in either mode. It refuses a busy item with `409 item_busy`.
+- **Force remediation:** requires an effective `enforce` mode. The UI asks for confirmation. Existing guards, attempt caps, and cooldowns still apply. In `dry_run` it returns `409 dry_run_active`. A busy item returns `409 item_busy`.
+- **Delete file via *arr:** calls only the *arr API and records a `delete_file` action. The dialog requires typing `DELETE`. It never unlinks local files. It works in either mode. An item with no file id returns `409 no_file_id`.
+
+The Overrides page shows this warning on enforce:
+"Enforce mode will automatically remediate media. Confirm your guards and recycle bin settings before enabling it."
+
+Enable the *arr recycle bin before you use the delete control.
+Without a recycle bin, deletion is permanent.
+The delete dialog repeats this recycle-bin requirement.
+
+### Live overrides
+
+Live overrides are stored in the SQLite database.
+They apply immediately and survive a restart.
+The mode setting accepts `inherit`, `dry_run`, or `enforce`.
+`inherit` removes the override and uses `config.engine.mode`.
+A set live mode overrides `config.engine.mode`.
+The engine reads the effective mode at each entry and round decision.
+A mode change to `enforce` does not start remediation for existing `WouldRemediate` items.
+Use Re-check now or Force remediation to start a new round.
+
+Overrides use a scope (`global` or `instance`), a kind (`sonarr` or `radarr`), and a match type (`id` or `title`).
+An instance override requires a configured instance of that kind.
+Kind maps never cross-match.
+Title lookup is a case-insensitive exact title match.
+An override needs non-empty languages, a valid check mode, or both.
+Invalid override input returns `400`.
+
+Language and check mode overrides follow this total order:
+
+1. instance ID (live, then config)
+2. global ID (live, then config)
+3. instance title (live, then config)
+4. global title (live, then config)
+5. profile
+6. original language (if enabled)
+7. instance default
+8. global default
+9. none (`Unknown(no_expected_language)`)
+
+Check mode uses the same live-then-config ID and title ranks.
+It then uses the instance default `check_mode` and `engine.check_mode`.
+
+The GUI does not edit `config.toml`.
+Polling intervals, Hydra, notify, path_map, and probe settings stay in config files.
+The GUI has no log viewer in v1.
+The Actions page shows the audit table.
+
+### Polling trigger
+
+`POST /api/poll/now` and the `Poll now` button wake the poller for an immediate sweep.
+The endpoint returns `202 {"triggered":true}`.
+A poll trigger runs a sweep even when `polling.enabled = false`.
+
+### Security notes
+
+Run the server behind a reverse proxy with TLS.
+Never expose the GUI port directly to the internet.
+The GUI cookie has no `Secure` flag, so use HTTPS at the proxy.
+The GUI has one account and no roles.
+It has no lockout in v1.
+Use a strong password and restrict network access.
+
+The GUI password is redacted from logs, API errors, and action details.
+API keys are redacted from all GUI JSON, action details, and errors.
+The server never sends secrets to the browser.
+All GUI writes require a valid session and the `X-CSRF-Token` header.
+The GUI deletes files through the *arr API only.
 
 ## Sonarr and Radarr webhook setup
 

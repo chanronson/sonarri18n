@@ -57,7 +57,7 @@ sonarri18n closes that gap after the download, before the user watches:
   Sonarr/Radarr so quality profiles, custom formats and history apply.
 - NG3. No media library management, renaming, or subtitle downloading.
   (Fixing missing *subtitle files* is out; wrong container language is in.)
-- NG4. No web UI. Logs, health endpoints, and a CLI check command only.
+- NG4. No web UI. Logs, health endpoints, and a CLI check command only. Superseded for the web GUI feature only by `docs/superpowers/specs/2026-12-25-web-gui-design.md`.
 - NG5. No support for Sonarr v5-only APIs in v1. Target `/api/v3`, which
   both current Sonarr (v4) and Radarr (v7) expose.
 

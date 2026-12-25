@@ -1,6 +1,7 @@
 //! Docs contract test (AC9): the README must document quickstart, the
 //! canonical §11 configuration, per-instance webhook setup, port
-//! reachability, the Hydra topology, safety defaults, and known limits.
+//! reachability, the Hydra topology, safety defaults, known limits, and
+//! the web GUI.
 
 use std::fs;
 use std::path::Path;
@@ -119,4 +120,55 @@ fn readme_documents_ac9_operations() {
         !text.contains("Repository scaffold placeholder"),
         "README.md still contains the scaffold placeholder"
     );
+}
+
+#[test]
+fn readme_documents_web_gui() {
+    let text = readme();
+    let required: &[&str] = &[
+        // Web GUI section and config reference.
+        "## Web GUI",
+        "### GUI",
+        "gui.enabled` defaults to `false`",
+        "gui.username_env` defaults to `\"SONARRI18N_GUI_USERNAME\"`",
+        "gui.password_env` defaults to `\"SONARRI18N_GUI_PASSWORD\"`",
+        "gui.session_ttl_secs` defaults to `86400`",
+        "SONARRI18N_GUI_USERNAME",
+        "SONARRI18N_GUI_PASSWORD",
+        // Login, session cookie, CSRF, and logout.
+        "login form takes the username and password",
+        "sonarri18n_gui_session",
+        "HttpOnly",
+        "SameSite=Strict",
+        "X-CSRF-Token",
+        "CSRF token",
+        "no lockout",
+        "Logout removes the server session",
+        // Pages and controls.
+        "Overview",
+        "Items",
+        "Overrides",
+        "Actions",
+        "Re-check now",
+        "Force remediation",
+        "Delete file via *arr",
+        "typing `DELETE`",
+        "never unlinks local files",
+        // Live overrides and warnings.
+        "Live overrides are stored in the SQLite database.",
+        "apply immediately and survive a restart",
+        "instance ID (live, then config)",
+        "global title (live, then config)",
+        "Enforce mode will automatically remediate media.",
+        "Enable the *arr recycle bin before you use the delete control.",
+        "Without a recycle bin, deletion is permanent.",
+        // Poll trigger and security notes.
+        "/api/poll/now",
+        "immediate sweep",
+        "reverse proxy with TLS",
+        "The GUI password is redacted",
+    ];
+    for needle in required {
+        assert!(text.contains(needle), "README.md must contain {needle:?}");
+    }
 }
