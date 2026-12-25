@@ -2,14 +2,18 @@
 //! and the server entry point (§14).
 
 use crate::config::{
-    effective_port, load_check_config, load_config_with_env, CheckConfig, Config, InstanceKind,
+    effective_port, load_check_config, load_config_with_env, CheckConfig, Config, InstanceConfig,
+    InstanceKind,
 };
 use crate::engine::{format_episode_label, DownloadPayload, Engine};
 use crate::evidence::{
     CheckMode, Corroboration, EvidenceSource, ExpectedLanguages, ReasonCode, Verdict,
 };
+use crate::gui::GuiRuntime;
 use crate::health::{HealthRegistry, InstanceHealthState};
+use crate::instances::InstanceManager;
 use crate::lang::{normalise_config_language, ChineseFamily};
+use crate::live::LiveState;
 use crate::notify::{NotifyError, NotifyService};
 use crate::probe::{ProbeError, ProbeService};
 use crate::redact::{redact, RedactSet};
@@ -23,9 +27,10 @@ use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_CONFIG_PATH: &str = "/config/config.toml";
@@ -56,7 +61,11 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub probe: Arc<ProbeService>,
     pub health: Arc<HealthRegistry>,
+    pub instances: Arc<InstanceManager>,
     pub notify: Arc<NotifyService>,
+    pub live: Arc<RwLock<LiveState>>,
+    pub poll_trigger: Arc<Notify>,
+    pub gui: Option<Arc<GuiRuntime>>,
 }
 
 /// Exact §14 `check` CLI JSON shape. `corroboration` is omitted when disabled.
@@ -86,6 +95,7 @@ pub fn router_with_redactor(state: AppState, redactor: Arc<RedactSet>) -> Router
         .route("/webhook/{instance_name}/{token}", post(webhook_with_token))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .merge(crate::gui::routes())
         .layer(axum::middleware::from_fn_with_state(redactor, access_log))
         .with_state(state)
 }
@@ -144,8 +154,8 @@ async fn handle_webhook(
     token: Option<&str>,
     body: &[u8],
 ) -> StatusCode {
-    // 1. Exact configured instance name first, before any token work.
-    if state.config.instance_by_name(&instance_name).is_none() {
+    // 1. Exact runtime instance name first, before any token work.
+    let Some(instance_config) = state.instances.config(&instance_name) else {
         tracing::debug!(instance = %instance_name, "unknown webhook instance");
         return StatusCode::NOT_FOUND;
     };
@@ -184,7 +194,7 @@ async fn handle_webhook(
         );
         return StatusCode::OK;
     }
-    let payload = match parse_webhook_download(&value, &state.config, &instance_name) {
+    let payload = match parse_webhook_download_for_instance(&value, &instance_config) {
         Ok(payload) => payload,
         Err(err) => {
             tracing::debug!(instance = %instance_name, error = %err, "invalid Download payload");
@@ -323,6 +333,14 @@ pub fn parse_webhook_download(
     let instance = config
         .instance_by_name(instance_name)
         .ok_or_else(|| format!("unknown instance {instance_name:?}"))?;
+    parse_webhook_download_for_instance(value, instance)
+}
+
+fn parse_webhook_download_for_instance(
+    value: &Value,
+    instance: &InstanceConfig,
+) -> Result<DownloadPayload, String> {
+    let instance_name = instance.name.as_str();
     let kind = instance.kind;
 
     let (media_obj, file_key) = match kind {
@@ -389,12 +407,13 @@ async fn healthz() -> Json<Value> {
 }
 
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let config_ok = !state.config.instances.is_empty();
+    let managed_instances = state.instances.configs();
+    let config_ok = !managed_instances.is_empty();
     let db_ok = state.store.ping().await.is_ok();
     let ffprobe_ok = state.probe.ffprobe_version().is_some();
 
     let mut arr = BTreeMap::new();
-    for instance in &state.config.instances {
+    for instance in &managed_instances {
         let status = match state.health.snapshot(&instance.name) {
             Some(snapshot) if snapshot.state == InstanceHealthState::Healthy => "ok",
             _ => "unreachable",

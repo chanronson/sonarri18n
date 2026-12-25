@@ -51,6 +51,14 @@ impl ProbeCacheKey {
     }
 }
 
+fn verdict_reason(verdict: Verdict) -> ReasonCode {
+    match verdict {
+        Verdict::Pass => ReasonCode::Ok,
+        Verdict::Fail => ReasonCode::Mismatch,
+        Verdict::Unknown | Verdict::SkippedManual => ReasonCode::UndOnly,
+    }
+}
+
 #[async_trait]
 pub trait ProbeCache: Send + Sync {
     async fn probe_cache_get(
@@ -569,7 +577,21 @@ impl ProbeService {
         );
         if let Some(cache) = cache.as_ref() {
             match cache.probe_cache_get(&cache_key).await {
-                Ok(Some(outcome)) => return outcome,
+                Ok(Some(mut outcome)) => {
+                    // The cache key covers file identity only. Re-evaluate
+                    // the cached stream languages against the current
+                    // expected set and check mode so live overrides apply.
+                    let verdict = evaluate_verdict(
+                        &outcome.audio,
+                        &outcome.subtitles,
+                        expected,
+                        mode,
+                        self.chinese_family,
+                    );
+                    outcome.verdict = verdict;
+                    outcome.reason = verdict_reason(verdict);
+                    return outcome;
+                }
                 Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(error = %err, "probe cache get failed; probing directly");
@@ -583,11 +605,7 @@ impl ProbeService {
                 let (audio, subtitles) = self.filter_streams(streams, language_map);
                 let verdict =
                     evaluate_verdict(&audio, &subtitles, expected, mode, self.chinese_family);
-                let reason = match verdict {
-                    Verdict::Pass => ReasonCode::Ok,
-                    Verdict::Fail => ReasonCode::Mismatch,
-                    Verdict::Unknown | Verdict::SkippedManual => ReasonCode::UndOnly,
-                };
+                let reason = verdict_reason(verdict);
                 let outcome = self.finalize(
                     verdict,
                     reason,

@@ -6,12 +6,13 @@ mod common;
 
 use common::{ffprobe_json_body, write_ffprobe_script};
 use sonarri18n::arr::{ArrClient, HttpArrClient, ReleasePush};
-use sonarri18n::config::{Config, HydraConfig, InstanceConfig, InstanceKind};
+use sonarri18n::config::{Config, GuiConfig, HydraConfig, InstanceConfig, InstanceKind};
 use sonarri18n::hydra::{HydraClient, HydraEndpoint, HydraError, HydraQuery};
 use sonarri18n::redact::{install_panic_hook, new_redact_set, redact, RedactSet};
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::Notify;
 use tracing_subscriber::fmt::MakeWriter;
 
 const SONARR_KEY: &str = "sonarr-super-secret-111";
@@ -114,6 +115,45 @@ fn redacts_every_literal_secret_in_every_position() {
     assert!(out.contains("http://user:REDACTED@host/api/v3"));
     assert!(out.contains("X-Api-Key: REDACTED"));
     assert!(out.contains("/webhook/sonarr-main/[TOKEN]?api_key=REDACTED"));
+}
+
+#[test]
+fn new_redact_set_includes_gui_password() {
+    const GUI_USERNAME: &str = "gui-operator-name";
+    const GUI_PASSWORD: &str = "gui-password-secret";
+    let config = Config {
+        gui: GuiConfig {
+            enabled: true,
+            ..GuiConfig::default()
+        },
+        ..Config::default()
+    };
+    let mut env = HashMap::new();
+    env.insert(
+        "SONARRI18N_GUI_USERNAME".to_string(),
+        GUI_USERNAME.to_string(),
+    );
+    env.insert(
+        "SONARRI18N_GUI_PASSWORD".to_string(),
+        GUI_PASSWORD.to_string(),
+    );
+    let set = new_redact_set(&config, &env);
+    assert!(
+        set.secrets().iter().any(|secret| secret == GUI_PASSWORD),
+        "GUI password missing from redact set: {:?}",
+        set.secrets()
+    );
+    assert!(
+        !set.secrets().iter().any(|secret| secret == GUI_USERNAME),
+        "GUI username must not be a secret: {:?}",
+        set.secrets()
+    );
+    let out = redact(&format!("gui login {GUI_PASSWORD} as {GUI_USERNAME}"), &set);
+    assert!(!out.contains(GUI_PASSWORD), "GUI password leaked: {out}");
+    assert!(
+        out.contains(GUI_USERNAME),
+        "GUI username must stay visible: {out}"
+    );
 }
 
 #[test]
@@ -287,6 +327,13 @@ async fn access_log_and_redacting_make_writer_mask_webhook_token_and_secrets() {
             .await
             .unwrap(),
     );
+    let instances = sonarri18n::instances::InstanceManager::new(
+        Arc::new(sonarri18n::health::HealthRegistry::new(&config.instances)),
+        Arc::new(RedactSet::empty()),
+    );
+    for configured_instance in &config.instances {
+        instances.upsert_config(configured_instance.clone(), String::new());
+    }
     let state = sonarri18n::server::AppState {
         config: Arc::new(config),
         store,
@@ -327,6 +374,7 @@ async fn access_log_and_redacting_make_writer_mask_webhook_token_and_secrets() {
             .unwrap(),
         ),
         health: Arc::new(sonarri18n::health::HealthRegistry::new(&[instance])),
+        instances,
         notify: Arc::new(sonarri18n::notify::NotifyService::new(
             Arc::new(sonarri18n::config::Config::default()),
             Arc::new(
@@ -335,6 +383,9 @@ async fn access_log_and_redacting_make_writer_mask_webhook_token_and_secrets() {
                     .unwrap(),
             ),
         )),
+        live: Arc::new(RwLock::new(sonarri18n::live::LiveState::default())),
+        poll_trigger: Arc::new(Notify::new()),
+        gui: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -400,6 +451,40 @@ async fn access_log_and_redacting_make_writer_mask_webhook_token_and_secrets() {
         logs.contains("apikey=REDACTED"),
         "access log missing redacted query: {logs}"
     );
+}
+
+#[test]
+fn add_secret_redacts_across_clones() {
+    let set = RedactSet::empty();
+    let clone = set.clone();
+    assert!(set.is_empty());
+    set.add_secret(String::new());
+    assert!(set.is_empty());
+    set.add_secret("dynamic-secret-555".to_string());
+    set.add_secret("dynamic-secret-555".to_string());
+    assert_eq!(set.secrets(), vec!["dynamic-secret-555".to_string()]);
+    assert_eq!(clone.secrets(), vec!["dynamic-secret-555".to_string()]);
+    assert_eq!(
+        redact("value dynamic-secret-555 here", &clone),
+        "value REDACTED here"
+    );
+    assert!(!redact("dynamic-secret-555", &set).contains("dynamic-secret-555"));
+
+    clone.add_secret("dynamic-from-clone-666".to_string());
+    assert!(set
+        .secrets()
+        .iter()
+        .any(|secret| secret == "dynamic-from-clone-666"));
+    assert!(!redact("dynamic-from-clone-666", &set).contains("dynamic-from-clone-666"));
+
+    let same = RedactSet::from_values([
+        "dynamic-secret-555".to_string(),
+        "dynamic-from-clone-666".to_string(),
+    ]);
+    assert_eq!(set, same);
+    assert_eq!(clone, same);
+    assert_ne!(set, RedactSet::empty());
+    assert!(format!("{set:?}").contains("dynamic-secret-555"));
 }
 
 #[test]

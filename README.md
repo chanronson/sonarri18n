@@ -1,5 +1,7 @@
 # sonarri18n
 
+<p align="center"><img src="src/gui/assets/logo.webp" alt="sonarri18n logo" width="180"></p>
+
 sonarri18n verifies the language of media that Sonarr or Radarr downloads.
 It probes each file with ffprobe and compares the result with the expected language.
 It remediates a confirmed mismatch through the *arr API only in `enforce` mode.
@@ -22,12 +24,18 @@ Do not commit `.env`.
 SONARR_API_KEY=<sonarr-api-key>
 RADARR_API_KEY=<radarr-api-key>
 NZBHYDRA_API_KEY=
+SONARRI18N_GUI_USERNAME=<gui-username>
+SONARRI18N_GUI_PASSWORD=<gui-password>
 ```
 
 Leave `NZBHYDRA_API_KEY` empty while the config has no `[hydra]` section.
 A config without a `[hydra]` section disables the Hydra fallback.
 The app ignores an empty `NZBHYDRA_API_KEY` in that state.
 It validates the Hydra secret only when `[hydra]` is present.
+
+Set both GUI login values when `[gui].enabled = true`.
+The example config enables the GUI.
+The compose example requires both GUI values from `.env`.
 
 Edit `config.toml`.
 Set each `[[instances]]` entry for your Sonarr and Radarr instances.
@@ -65,8 +73,9 @@ The default config path is `/config/config.toml`.
 All config structs use serde `deny_unknown_fields`.
 An unknown key fails startup validation.
 Every section except `[[instances]]` is optional.
-At least one `[[instances]]` entry is required.
-The app takes secrets from environment variables only.
+`[[instances]]` may be empty for a GUI-only deployment.
+Each present `[[instances]]` entry must still pass config validation.
+The app takes config API key secrets from environment variables only.
 Each `api_key_env` value names an environment variable.
 Never put a secret value in `config.toml`.
 
@@ -135,7 +144,34 @@ Never put a secret value in `config.toml`.
 - An empty `notify.url` sends no outbound webhook.
 - A set `notify.url` receives the generic JSON payload from spec §14.
 
+### Force import
+
+- `force_import.enabled` defaults to `true`.
+- With `force_import.enabled = false`, the poller skips force import.
+- Force import uses the live effective engine mode.
+- `dry_run` makes no mutating calls.
+- `enforce` runs the queue mutations.
+
+### GUI
+
+- `gui.enabled` defaults to `false`.
+- `gui.username_env` defaults to `"SONARRI18N_GUI_USERNAME"`.
+- `gui.password_env` defaults to `"SONARRI18N_GUI_PASSWORD"`.
+- `gui.session_ttl_secs` defaults to `86400`.
+- `gui.session_ttl_secs` must be greater than `0`.
+- With `gui.enabled = true`, both named env values must be non-empty.
+- A missing or empty GUI credential fails startup validation.
+- The example config sets `gui.enabled = true`.
+- The compose example requires both GUI environment variables.
+- With `gui.enabled = false`, `/`, `/assets/*`, and `/api/*` return `404`.
+- The GUI password env value is a secret and enters the redaction set.
+- The GUI username is not a secret.
+- The GUI API never serializes config secrets.
+
 ### Instances
+
+These entries seed the SQLite database on first boot only.
+See [GUI instances](#gui-instances) for runtime management.
 
 Each `[[instances]]` entry sets these keys:
 
@@ -148,6 +184,7 @@ Each `[[instances]]` entry sets these keys:
 - `check_mode`: an optional per-instance check mode.
 
 The instance name must match `^[a-z0-9][a-z0-9_-]{0,63}$`.
+The name `test` is reserved.
 The app builds the *arr base as `{base_url}{url_base}/api/v3`.
 It sends the API key in the `X-Api-Key` header.
 
@@ -169,9 +206,162 @@ It sends the API key in the `X-Api-Key` header.
 - An unmapped path stays unreachable for local probing.
 - `[overrides]` sets global per-kind language and check-mode overrides.
 - `[overrides.instance."<name>"]` scopes overrides to one instance.
-- The override instance name must equal a configured `[[instances]].name`.
+- In `config.toml`, `[overrides.instance."<name>"]` must match a `[[instances]]` name in `config.toml`.
+- For GUI-added instances, use the live overrides in the GUI Overrides tab.
+- The override instance name must equal an existing instance name.
 - `QUEUE_GUARD_MAX_STOPS = 3` is fixed.
 - No config key changes `QUEUE_GUARD_MAX_STOPS`.
+
+## Web GUI
+
+The GUI is a single-page app embedded in the binary.
+It uses no Node toolchain and no external CDN.
+Open `http://<host>:8080/` in a browser.
+The login form takes the username and password from the env values.
+Set both values in `.env`:
+
+```dotenv
+SONARRI18N_GUI_USERNAME=<gui-username>
+SONARRI18N_GUI_PASSWORD=<gui-password>
+```
+
+The example config sets `[gui].enabled = true`.
+With `gui.enabled = false`, `/`, `/assets/*`, and all `/api/*` routes return `404`.
+
+### Login, session, and logout
+
+Log in with `POST /api/auth/login`.
+A failed login waits 300 ms before it returns `401`.
+The GUI has no lockout in v1.
+Restart the server to clear all sessions.
+A session expires after `gui.session_ttl_secs`.
+The server sets the `sonarri18n_gui_session` cookie.
+The cookie has `HttpOnly; SameSite=Strict; Path=/` and no `Secure` flag.
+Terminate TLS at a reverse proxy.
+All `/api/*` routes except login require a valid session cookie.
+All authenticated mutating requests require the `X-CSRF-Token` header.
+Login is exempt.
+The header value must equal the session CSRF token.
+Logout removes the server session and clears the cookie.
+
+### Pages and controls
+
+The header has five tabs: Overview, Instances, Items, Overrides, and Actions.
+The header has a `Poll now` button and a `Log out` button.
+The active view refreshes every 5 seconds.
+
+- **Overview:** shows the effective mode banner, instance health cards, ledger state counts, and recent actions.
+- **Instances:** lists, adds, edits, tests, and deletes Sonarr and Radarr connections.
+- **Items:** filters by instance, state, and verdict. It opens item detail with file checks, actions, and item controls.
+- **Overrides:** sets the live engine mode, adds and deletes live overrides, and shows the enforce warning.
+- **Actions:** lists recent actions with their detail text.
+
+Item controls:
+
+- **Re-check now:** resets probe retries and runs the normal item path. It works in either mode. It refuses a busy item with `409 item_busy`.
+- **Force remediation:** requires an effective `enforce` mode. The UI asks for confirmation. It sets `next_action_at` to now and skips the pending wait. Existing guards and attempt caps still apply. In `dry_run` it returns `409 dry_run_active`. A busy item returns `409 item_busy`.
+- **Delete file via *arr:** calls only the *arr API and records a `delete_file` action. The dialog requires typing `DELETE`. It never unlinks local files. It works in either mode. An item with no file id returns `409 no_file_id`.
+
+The Overrides page shows this warning on enforce:
+"Enforce mode will automatically remediate media. Confirm your guards and recycle bin settings before enabling it."
+
+Enable the *arr recycle bin before you use the delete control.
+Without a recycle bin, deletion is permanent.
+The delete dialog repeats this recycle-bin requirement.
+
+### GUI instances
+
+The SQLite database is the source of truth for instances.
+First boot seeds the database from `[[instances]]` in `config.toml` when no instances exist.
+After seeding, the app ignores `config.toml` `[[instances]]`.
+`[[instances]]` may be empty for a GUI-only deployment.
+Each `[[instances]]` entry must still pass config validation.
+
+Open the Instances tab to list, add, edit, test, and delete instances.
+The Instances tab sits between Overview and Items.
+The table shows name, kind, base URL, health, and API key set.
+The add and edit form sets name, kind, base URL, URL base, API key, default languages, and check mode.
+Create, update, and delete changes apply live without a restart.
+Create and update reload the instance cache.
+The poller and webhook routes use the updated instance list.
+
+API keys are write-only in the GUI.
+The API returns only `api_key_set` and never the key value.
+The edit form leaves the API key blank to keep the stored key.
+A new key enters the live redaction set immediately.
+
+Test connection checks `api_version` then `status` on a temporary client without storing the key.
+On edit, a blank key uses the stored key for the test.
+The result shows the app name and version, or a redacted error.
+
+Typing `DELETE` confirms instance deletion.
+Deleting an instance removes its configuration, health state, and engine cache.
+Deleting an instance keeps existing ledger items and actions.
+
+Instance API keys stay in the SQLite database under `/data`.
+The database is not encrypted at rest.
+Back up `/data` to keep instance API keys across redeployments.
+Use container file permissions to protect the database.
+
+### Live overrides
+
+Live overrides are stored in the SQLite database.
+They apply immediately and survive a restart.
+The mode setting accepts `inherit`, `dry_run`, or `enforce`.
+`inherit` removes the override and uses `config.engine.mode`.
+A set live mode overrides `config.engine.mode`.
+The engine reads the effective mode at each entry and round decision.
+A mode change to `enforce` does not start remediation for existing `WouldRemediate` items.
+Use Re-check now or Force remediation to start a new round.
+
+Overrides use a scope (`global` or `instance`), a kind (`sonarr` or `radarr`), and a match type (`id` or `title`).
+An instance override requires an existing instance of that kind.
+Kind maps never cross-match.
+Title lookup is a case-insensitive exact title match.
+An override needs non-empty languages, a valid check mode, or both.
+Invalid override input returns `400`.
+
+Language and check mode overrides follow this total order:
+
+1. instance ID (live, then config)
+2. global ID (live, then config)
+3. instance title (live, then config)
+4. global title (live, then config)
+5. profile
+6. original language (if enabled)
+7. instance default
+8. global default
+9. none (`Unknown(no_expected_language)`)
+
+Check mode uses the same live-then-config ID and title ranks.
+It then uses the instance default `check_mode` and `engine.check_mode`.
+
+The GUI does not edit `config.toml`.
+Instance connections live in SQLite, not `config.toml`.
+Polling intervals, Hydra, notify, path_map, and probe settings stay in config files.
+The GUI has no log viewer in v1.
+The Actions page shows the audit table.
+
+### Polling trigger
+
+`POST /api/poll/now` and the `Poll now` button wake the poller for an immediate sweep.
+The endpoint returns `202 {"triggered":true}`.
+A poll trigger runs a sweep even when `polling.enabled = false`.
+
+### Security notes
+
+Run the server behind a reverse proxy with TLS.
+Never expose the GUI port directly to the internet.
+The GUI cookie has no `Secure` flag, so use HTTPS at the proxy.
+The GUI has one account and no roles.
+It has no lockout in v1.
+Use a strong password and restrict network access.
+
+The GUI password is redacted from logs, API errors, and action details.
+API keys are redacted from all GUI JSON, action details, and errors.
+The server never sends secrets to the browser.
+All GUI writes except login require a valid session and the `X-CSRF-Token` header.
+The GUI deletes files through the *arr API only.
 
 ## Sonarr and Radarr webhook setup
 
@@ -253,11 +443,54 @@ The app never unlinks media files itself.
 The app never searches, blocklists, or deletes an `Unknown` file.
 A manual import records `SkippedManual` and never remediates.
 
-The app takes secrets from environment variables only.
+The app takes config API key secrets from environment variables only.
 Config files name secrets through `api_key_env`.
+GUI instance API keys are write-only in the GUI and stored in SQLite.
 The app redacts every secret value on every output path.
 Redaction replaces each secret value with `REDACTED`.
 Redaction covers logs, ledger details, notify payloads, and errors.
+
+## Force import
+
+On each poll sweep, sonarri18n clears stuck queue items before history ingest.
+It runs force import when `force_import.enabled = true`.
+It supports Sonarr and Radarr.
+A queue item is stuck when its tracked state is `warning`, `error`, `importPending`, or `importBlocked`.
+A queue item with status `completed` is also stuck.
+These checks ignore letter case.
+A stuck item without a no-files message and with `outputPath` gets a downloaded scan.
+Sonarr uses the `DownloadedEpisodesScan` command.
+Radarr uses the `DownloadedMoviesScan` command.
+The scan command sets `path`, `downloadClientId`, and `importMode = "move"`.
+
+Force import then looks up manual import candidates for `outputPath` and its parent folder.
+It skips an empty path and `/`.
+It matches a candidate when the candidate path contains `outputPath` or the download ID matches.
+It maps matched candidates to the `ManualImport` command with `importMode = "move"`.
+Sonarr sends `seriesId` and `episodeIds`.
+Radarr sends `movieId`.
+It uses candidate IDs first and then queue item hints.
+
+A status message with `no files` or `eligible for import` deletes the queue item without a scan.
+An empty folder after successful lookups also deletes the queue item.
+A failed candidate lookup never deletes the queue item.
+Every force import queue delete uses `removeFromClient=true` and `blocklist=false`.
+A scan command error logs a warning.
+Force import continues with manual import lookup after a scan error.
+
+Force import follows the live effective engine mode.
+`dry_run` calls read APIs and logs planned actions.
+`dry_run` makes no delete, scan command, or manual import call.
+`enforce` runs the delete, scan command, and manual import calls.
+Force import sends no notification.
+It writes logs only.
+It runs once per poll sweep per instance.
+It keeps handled queue items in memory for each mode.
+A handled item is not processed again in the same mode.
+Force import prunes a handled item when it leaves the queue.
+A missing or empty `outputPath` logs a warning and makes no mutation.
+A manual import lookup failure logs a warning and does not delete the queue item.
+The handled-item memory does not survive a restart.
 
 ## Health, readiness, and check
 
@@ -302,6 +535,9 @@ Exit code `3` means a usage or IO error.
 - The app requires a shared filesystem for local probing.
 - `[path_map]` must map each *arr path to the shared filesystem.
 - The ledger has no automatic purge in v1.
+- Force import handled-item dedup is in memory only and resets on restart.
+- Force import sends no Slack or outbound webhook notification.
+- Force import cannot scan a stuck queue item without `outputPath`.
 
 ## Releases
 

@@ -333,6 +333,7 @@ fn english_queue_item(download_id: &str) -> QueueItem {
         title: "English.HDTV.x264".to_string(),
         languages: vec![],
         status: None,
+        ..QueueItem::default()
     }
 }
 
@@ -741,6 +742,7 @@ fn queue_guard_matches_scripted_expected_against_plain_tokens_by_family() {
         title: "Show.ZH.HDTV.x264".to_string(),
         languages: vec![],
         status: None,
+        ..QueueItem::default()
     }];
     assert!(queue_guard_hit(
         &queue,

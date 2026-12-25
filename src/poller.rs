@@ -3,8 +3,9 @@
 use crate::arr::{
     ArrClient, ArrError, ArrErrorKind, EpisodeFile, HistoryQuery, HistoryRecord, MovieFile,
 };
-use crate::config::{Config, InstanceConfig, InstanceKind};
+use crate::config::{Config, EngineMode, InstanceConfig, InstanceKind};
 use crate::engine::{format_episode_label, DownloadPayload, Engine, ProcessResult};
+use crate::force_import::ForceImporter;
 use crate::health::{HealthNotifyKind, HealthRegistry};
 use crate::notify::{NotifyError, NotifyService};
 use crate::store::{make_item_key, FileIdentity, ItemRow, ItemState, Store, StoreError};
@@ -14,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 pub type ProcessResultQueue = Arc<tokio::sync::Mutex<Vec<ProcessResult>>>;
@@ -91,10 +93,11 @@ pub struct Poller {
     store: Arc<Store>,
     engine: Arc<Engine>,
     config: Arc<Config>,
-    arr_clients: HashMap<String, Arc<dyn ArrClient>>,
     health: Arc<HealthRegistry>,
     notify: Arc<NotifyService>,
+    force_import: ForceImporter,
     queue: ProcessResultQueue,
+    trigger: Arc<Notify>,
 }
 
 impl Poller {
@@ -102,7 +105,7 @@ impl Poller {
         store: Arc<Store>,
         engine: Arc<Engine>,
         config: Arc<Config>,
-        arr_clients: HashMap<String, Arc<dyn ArrClient>>,
+        _arr_clients: HashMap<String, Arc<dyn ArrClient>>,
         health: Arc<HealthRegistry>,
         notify: Arc<NotifyService>,
     ) -> Self {
@@ -110,10 +113,11 @@ impl Poller {
             store,
             engine,
             config,
-            arr_clients,
             health,
             notify,
+            force_import: ForceImporter::new(),
             queue: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            trigger: Arc::new(Notify::new()),
         }
     }
 
@@ -121,24 +125,30 @@ impl Poller {
         self.queue.clone()
     }
 
+    /// Shared handle used by `POST /api/poll/now` to wake the poller loop.
+    pub fn trigger_handle(&self) -> Arc<Notify> {
+        self.trigger.clone()
+    }
+
     async fn enqueue(&self, result: ProcessResult) {
         self.queue.lock().await.push(result);
     }
 
-    /// One full sweep: history ingest (oldest-first, cursor last),
-    /// per-item reconciliation, then due-work processing, per instance.
+    /// One full sweep: force import, history ingest (oldest-first, cursor
+    /// last), per-item reconciliation, then due-work processing, per instance.
     /// Per-instance failures (including the history pagination cap) are
     /// isolated: they are logged, listed in the report, and never abort
     /// the sweep for the remaining instances.
     pub async fn sweep_once(&self, now_ms: i64) -> Result<SweepReport, PollerError> {
         let mut report = SweepReport::default();
         let mut any_swept = false;
-        for instance in &self.config.instances {
+        let manager = self.engine.instance_manager();
+        for instance in manager.configs() {
             if !self.health.is_backoff_due(&instance.name, now_ms) {
                 tracing::debug!(instance = %instance.name, "poll sweep skipped: health backoff not due");
                 continue;
             }
-            let Some(client) = self.arr_clients.get(&instance.name) else {
+            let Some(client) = manager.client(&instance.name) else {
                 continue;
             };
             any_swept = true;
@@ -157,6 +167,20 @@ impl Poller {
                     .refresh_instance_cache_at(&instance.name, now_ms)
                     .await;
             }
+            if self.config.force_import.enabled {
+                let enforce = self.engine.effective_mode() == EngineMode::Enforce;
+                if let Err(error) = self
+                    .force_import
+                    .process_instance(&instance, &client, enforce)
+                    .await
+                {
+                    tracing::warn!(
+                        instance = %instance.name,
+                        error = %error,
+                        "force import failed for instance; continuing"
+                    );
+                }
+            }
             // Staged phases: counts from a completed phase are merged into
             // the report immediately, so a later-phase failure retains the
             // instance's ingest counts while still recording the error.
@@ -165,7 +189,7 @@ impl Poller {
                 report.errors.push(format!("{}: {error}", instance.name));
                 report.failed_instances.push(instance.name.clone());
             };
-            match self.ingest_instance(instance, client, now_ms).await {
+            match self.ingest_instance(&instance, &client, now_ms).await {
                 Ok((ingested, processed_ingest)) => {
                     report.ingested += ingested;
                     report.processed += processed_ingest;
@@ -175,7 +199,7 @@ impl Poller {
                     continue;
                 }
             }
-            match self.reconcile_instance(instance, client, now_ms).await {
+            match self.reconcile_instance(&instance, &client, now_ms).await {
                 Ok(reconciled) => report.reconciled += reconciled,
                 Err(error) => {
                     record_failure(&mut report, &error);
@@ -229,29 +253,39 @@ impl Poller {
         }
     }
 
-    /// Periodic sweep loop until `shutdown` is cancelled.
+    /// Periodic sweep loop until `shutdown` is cancelled. When polling is
+    /// disabled, only explicit triggers run a sweep+drain+flush cycle.
     pub async fn run(self, shutdown: CancellationToken) {
-        if !self.config.polling.enabled {
-            shutdown.cancelled().await;
-            return;
-        }
+        let polling_enabled = self.config.polling.enabled;
         let interval = Duration::from_secs(self.config.polling.interval_secs.max(1));
+        let mut sweep_now = polling_enabled;
         loop {
             if shutdown.is_cancelled() {
                 return;
             }
-            let now_ms = Utc::now().timestamp_millis();
-            if let Err(err) = self.sweep_once(now_ms).await {
-                tracing::warn!(error = %err, "poll sweep failed");
+            if sweep_now {
+                let now_ms = Utc::now().timestamp_millis();
+                if let Err(err) = self.sweep_once(now_ms).await {
+                    tracing::warn!(error = %err, "poll sweep failed");
+                }
+                if let Err(err) = self.drain_notifications().await {
+                    tracing::warn!(error = %err, "notification drain failed");
+                }
+                self.flush_health().await;
             }
-            if let Err(err) = self.drain_notifications().await {
-                tracing::warn!(error = %err, "notification drain failed");
+            if polling_enabled {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = self.trigger.notified() => {}
+                    _ = tokio::time::sleep(interval) => {}
+                }
+            } else {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = self.trigger.notified() => {}
+                }
             }
-            self.flush_health().await;
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(interval) => {}
-            }
+            sweep_now = true;
         }
     }
 

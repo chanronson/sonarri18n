@@ -117,8 +117,16 @@ async fn reads_files_history_and_queue_with_tolerant_shapes() {
 
     let queue: Vec<QueueItem> = client.queue().await.unwrap();
     assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0].id, 501);
     assert_eq!(queue[0].download_id.as_deref(), Some("guid-queue-1"));
     assert_eq!(queue[0].title, "Test.Show.S01E01E02.1080p");
+    assert_eq!(queue[0].status.as_deref(), Some("downloading"));
+    assert_eq!(queue[0].tracked_download_state, None);
+    assert_eq!(queue[0].output_path, None);
+    assert_eq!(queue[0].series_id, None);
+    assert_eq!(queue[0].episode_id, None);
+    assert_eq!(queue[0].movie_id, None);
+    assert!(queue[0].status_messages.is_empty());
     assert_eq!(
         queue[0].languages,
         vec![
@@ -212,14 +220,21 @@ async fn reads_files_history_and_queue_with_tolerant_shapes() {
     let server = MockServer::start().await;
     Mock::given(path("/api/v3/queue"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
-            r#"{"records":[{"downloadId":"guid-env","title":"Wrapped","languages":["German"]}],"totalRecords":1}"#,
+            r#"{"records":[{"id":77,"downloadId":"guid-env","title":"Wrapped","languages":["German"],"seriesId":12,"episodeId":"13","outputPath":"/tv/wrapped","tracked_download_state":"warning","statusMessages":[{"title":"Wrapped","messages":["problem"]}],"unknownField":{"nested":true}}],"totalRecords":1}"#,
             "application/json",
         ))
         .mount(&server)
         .await;
     let queue = client_for(&server).queue().await.unwrap();
     assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].id, 77);
     assert_eq!(queue[0].title, "Wrapped");
+    assert_eq!(queue[0].series_id, Some(12));
+    assert_eq!(queue[0].episode_id, Some(13));
+    assert_eq!(queue[0].output_path.as_deref(), Some("/tv/wrapped"));
+    assert_eq!(queue[0].tracked_download_state.as_deref(), Some("warning"));
+    assert_eq!(queue[0].status_messages.len(), 1);
+    assert_eq!(queue[0].status_messages[0].messages, vec!["problem"]);
     assert_eq!(
         queue[0].languages,
         vec![LanguageRef::Name("German".to_string())]

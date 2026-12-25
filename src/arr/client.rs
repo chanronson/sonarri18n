@@ -2,8 +2,9 @@
 
 use super::types::{
     ApiVersionInfo, ArrError, ArrErrorKind, ArrLanguage, CommandStatus, CustomFormat,
-    DeleteOutcome, Episode, EpisodeFile, HistoryPage, HistoryQuery, Movie, MovieFile,
-    QualityProfile, QueueItem, ReleasePush, SearchCommand, Series, SystemStatus,
+    DeleteOutcome, Episode, EpisodeFile, HistoryPage, HistoryQuery, ManualImportCandidate,
+    ManualImportFile, Movie, MovieFile, QualityProfile, QueueItem, ReleasePush, SearchCommand,
+    Series, SystemStatus,
 };
 use crate::config::{InstanceConfig, InstanceKind};
 use crate::redact::{redact, RedactSet};
@@ -41,6 +42,41 @@ pub trait ArrClient: Send + Sync {
     async fn search_movies(&self, movie_ids: &[i64]) -> Result<SearchCommand, ArrError>;
     async fn command_status(&self, command_id: i64) -> Result<CommandStatus, ArrError>;
     async fn release_push(&self, push: &ReleasePush) -> Result<(), ArrError>;
+
+    async fn delete_queue_item(
+        &self,
+        _queue_id: i64,
+        _remove_from_client: bool,
+        _blocklist: bool,
+    ) -> Result<(), ArrError> {
+        Err(ArrError::unsupported("delete_queue_item"))
+    }
+
+    async fn scan_downloaded(
+        &self,
+        _kind: InstanceKind,
+        _path: &str,
+        _download_client_id: Option<&str>,
+        _import_mode: &str,
+    ) -> Result<(), ArrError> {
+        Err(ArrError::unsupported("scan_downloaded"))
+    }
+
+    async fn manual_import_candidates(
+        &self,
+        _folder: &str,
+    ) -> Result<Vec<ManualImportCandidate>, ArrError> {
+        Err(ArrError::unsupported("manual_import_candidates"))
+    }
+
+    async fn manual_import(&self, _files: &[ManualImportFile]) -> Result<(), ArrError> {
+        Err(ArrError::unsupported("manual_import"))
+    }
+}
+
+struct ReadResponse {
+    bytes: Vec<u8>,
+    content_type: Option<String>,
 }
 
 #[derive(Clone)]
@@ -131,7 +167,41 @@ impl HttpArrClient {
         )
     }
 
-    async fn read_bytes_url(&self, url: &str, operation: &str) -> Result<Vec<u8>, ArrError> {
+    fn invalid_json_error(
+        &self,
+        operation: &str,
+        content_type: Option<&str>,
+        bytes: &[u8],
+        error: impl std::fmt::Display,
+    ) -> ArrError {
+        // Sanitize the FULL body before truncation so no secret fragment
+        // survives at the preview boundary.
+        let safe_body = self.sanitize(String::from_utf8_lossy(bytes).into_owned());
+        let preview: String = safe_body.trim().chars().take(120).collect();
+        let safe_content_type = content_type.map(|value| self.sanitize(value.to_string()));
+        let is_html = safe_content_type.as_deref().is_some_and(|value| {
+            value
+                .to_ascii_lowercase()
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim() == "text/html")
+        }) || safe_body.trim_start().starts_with('<');
+        let mut message = format!("invalid payload from {operation}: {error}");
+        if let Some(value) = &safe_content_type {
+            message.push_str(&format!("; content-type: {value}"));
+        }
+        if !preview.is_empty() {
+            message.push_str(&format!("; body preview: {preview:?}"));
+        }
+        if is_html {
+            message.push_str(
+                "; non-JSON HTML response (reverse proxy or login page?): configure proxy bypass for /api/* or use a direct *arr URL",
+            );
+        }
+        ArrError::new(ArrErrorKind::BadPayload, None, self.sanitize(message))
+    }
+
+    async fn read_bytes_url(&self, url: &str, operation: &str) -> Result<ReadResponse, ArrError> {
         let mut last_error: Option<ArrError> = None;
         for attempt in 1..=MAX_READ_ATTEMPTS {
             let error = match self
@@ -143,11 +213,37 @@ impl HttpArrClient {
             {
                 Ok(response) => {
                     let status = response.status();
+                    let content_type = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
                     if status.is_success() {
                         match response.bytes().await {
-                            Ok(bytes) => return Ok(bytes.to_vec()),
+                            Ok(bytes) => {
+                                return Ok(ReadResponse {
+                                    bytes: bytes.to_vec(),
+                                    content_type,
+                                });
+                            }
                             Err(err) => self.map_reqwest_error(err, operation),
                         }
+                    } else if status.is_redirection() {
+                        let code = status.as_u16();
+                        let location = response
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("(no location)")
+                            .to_string();
+                        let location = self.sanitize(location);
+                        ArrError::new(
+                            ArrErrorKind::Rejected,
+                            Some(code),
+                            self.sanitize(format!(
+                                "HTTP {code} redirect to {location}: redirects are not followed; check the instance URL or configure your auth proxy to bypass /api/* for sonarri18n"
+                            )),
+                        )
                     } else {
                         let body = response.text().await.unwrap_or_default();
                         self.map_status_error(status.as_u16(), &body)
@@ -175,7 +271,11 @@ impl HttpArrClient {
         }))
     }
 
-    async fn read_v3_bytes(&self, path: &str, operation: &str) -> Result<Vec<u8>, ArrError> {
+    async fn read_v3_response(
+        &self,
+        path: &str,
+        operation: &str,
+    ) -> Result<ReadResponse, ArrError> {
         let url = format!("{}{}", self.v3_base, path);
         self.read_bytes_url(&url, operation).await
     }
@@ -185,8 +285,15 @@ impl HttpArrClient {
         path: &str,
         operation: &str,
     ) -> Result<T, ArrError> {
-        let bytes = self.read_v3_bytes(path, operation).await?;
-        serde_json::from_slice(&bytes).map_err(|err| self.bad_payload(operation, err))
+        let response = self.read_v3_response(path, operation).await?;
+        serde_json::from_slice(&response.bytes).map_err(|err| {
+            self.invalid_json_error(
+                operation,
+                response.content_type.as_deref(),
+                &response.bytes,
+                err,
+            )
+        })
     }
 
     async fn get_vec_or_single<T: DeserializeOwned>(
@@ -194,9 +301,15 @@ impl HttpArrClient {
         path: &str,
         operation: &str,
     ) -> Result<Vec<T>, ArrError> {
-        let bytes = self.read_v3_bytes(path, operation).await?;
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|err| self.bad_payload(operation, err))?;
+        let response = self.read_v3_response(path, operation).await?;
+        let value: Value = serde_json::from_slice(&response.bytes).map_err(|err| {
+            self.invalid_json_error(
+                operation,
+                response.content_type.as_deref(),
+                &response.bytes,
+                err,
+            )
+        })?;
         match value {
             Value::Array(_) => {
                 serde_json::from_value(value).map_err(|err| self.bad_payload(operation, err))
@@ -244,15 +357,41 @@ impl HttpArrClient {
             .map_err(|err| self.map_reqwest_error(err, operation))?;
         let status = response.status();
         if status.is_success() {
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
             let bytes = response
                 .bytes()
                 .await
                 .map_err(|err| self.map_reqwest_error(err, operation))?;
-            serde_json::from_slice(&bytes).map_err(|err| self.bad_payload(operation, err))
+            serde_json::from_slice(&bytes).map_err(|err| {
+                self.invalid_json_error(operation, content_type.as_deref(), &bytes, err)
+            })
         } else {
             let body = response.text().await.unwrap_or_default();
             Err(self.map_status_error(status.as_u16(), &body))
         }
+    }
+
+    async fn post_command_any_success(&self, body: &Value) -> Result<(), ArrError> {
+        let url = format!("{}/command", self.v3_base);
+        let response = self
+            .http
+            .post(url)
+            .header("X-Api-Key", &self.api_key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| self.map_reqwest_error(err, "POST /command"))?;
+        let status = response.status();
+        if status.is_success() {
+            let _ = response.bytes().await;
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(self.map_status_error(status.as_u16(), &body))
     }
 }
 
@@ -260,8 +399,8 @@ impl HttpArrClient {
 impl ArrClient for HttpArrClient {
     async fn api_version(&self) -> Result<ApiVersionInfo, ArrError> {
         let url = format!("{}/api", self.root);
-        let bytes = self.read_bytes_url(&url, "GET /api").await?;
-        match serde_json::from_slice::<ApiVersionInfo>(&bytes) {
+        let response = self.read_bytes_url(&url, "GET /api").await?;
+        match serde_json::from_slice::<ApiVersionInfo>(&response.bytes) {
             Ok(info) => {
                 tracing::info!(
                     operation = "api_version",
@@ -354,9 +493,15 @@ impl ArrClient for HttpArrClient {
     }
 
     async fn queue(&self) -> Result<Vec<QueueItem>, ArrError> {
-        let bytes = self.read_v3_bytes("/queue", "GET /queue").await?;
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|err| self.bad_payload("GET /queue", err))?;
+        let response = self.read_v3_response("/queue", "GET /queue").await?;
+        let value: Value = serde_json::from_slice(&response.bytes).map_err(|err| {
+            self.invalid_json_error(
+                "GET /queue",
+                response.content_type.as_deref(),
+                &response.bytes,
+                err,
+            )
+        })?;
         let items = match value {
             Value::Array(items) => Value::Array(items),
             Value::Null => Value::Array(Vec::new()),
@@ -496,6 +641,107 @@ impl ArrClient for HttpArrClient {
         let safe_body = push_sanitize(&body);
         Err(self.map_status_error(code, &safe_body))
     }
+
+    async fn delete_queue_item(
+        &self,
+        queue_id: i64,
+        remove_from_client: bool,
+        blocklist: bool,
+    ) -> Result<(), ArrError> {
+        let url = format!(
+            "{}/queue/{}?removeFromClient={}&blocklist={}",
+            self.v3_base, queue_id, remove_from_client, blocklist
+        );
+        let operation = "DELETE /queue/{id}";
+        let response = self
+            .http
+            .delete(url)
+            .header("X-Api-Key", &self.api_key)
+            .send()
+            .await
+            .map_err(|err| self.map_reqwest_error(err, operation))?;
+        let status = response.status();
+        if status.is_success() {
+            let _ = response.bytes().await;
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(self.map_status_error(status.as_u16(), &body))
+    }
+
+    async fn scan_downloaded(
+        &self,
+        kind: InstanceKind,
+        path: &str,
+        download_client_id: Option<&str>,
+        import_mode: &str,
+    ) -> Result<(), ArrError> {
+        let name = match kind {
+            InstanceKind::Sonarr => "DownloadedEpisodesScan",
+            InstanceKind::Radarr => "DownloadedMoviesScan",
+        };
+        let body = serde_json::json!({
+            "name": name,
+            "path": path,
+            "downloadClientId": download_client_id,
+            "importMode": import_mode,
+        });
+        self.post_command_any_success(&body).await
+    }
+
+    async fn manual_import_candidates(
+        &self,
+        folder: &str,
+    ) -> Result<Vec<ManualImportCandidate>, ArrError> {
+        let folder = encode_query_value(folder);
+        let path = format!("/manualimport?folder={folder}&filterExistingFiles=false");
+        let response = self.read_v3_response(&path, "GET /manualimport").await?;
+        let value: Value = serde_json::from_slice(&response.bytes).map_err(|err| {
+            self.invalid_json_error(
+                "GET /manualimport",
+                response.content_type.as_deref(),
+                &response.bytes,
+                err,
+            )
+        })?;
+        let items = match value {
+            Value::Array(items) => Value::Array(items),
+            Value::Null => Value::Array(Vec::new()),
+            Value::Object(map) => match map.get("records").or_else(|| map.get("items")) {
+                Some(Value::Array(items)) => Value::Array(items.clone()),
+                Some(Value::Object(_)) => Value::Array(vec![map
+                    .get("records")
+                    .or_else(|| map.get("items"))
+                    .cloned()
+                    .unwrap_or(Value::Null)]),
+                Some(Value::Null) => Value::Array(Vec::new()),
+                _ => Value::Array(vec![Value::Object(map)]),
+            },
+            _ => return Err(self.bad_payload("GET /manualimport", "expected array or object")),
+        };
+        serde_json::from_value(items).map_err(|err| self.bad_payload("GET /manualimport", err))
+    }
+
+    async fn manual_import(&self, files: &[ManualImportFile]) -> Result<(), ArrError> {
+        let body = serde_json::json!({
+            "name": "ManualImport",
+            "files": files,
+        });
+        self.post_command_any_success(&body).await
+    }
+}
+
+fn encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn redact_query_key(input: &str, key: &str) -> String {

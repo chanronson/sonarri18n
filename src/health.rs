@@ -2,8 +2,8 @@
 
 use crate::arr::{
     ApiVersionInfo, ArrClient, ArrError, ArrLanguage, CommandStatus, CustomFormat, DeleteOutcome,
-    Episode, EpisodeFile, HistoryPage, HistoryQuery, Movie, MovieFile, QualityProfile, QueueItem,
-    ReleasePush, SearchCommand, Series, SystemStatus,
+    Episode, EpisodeFile, HistoryPage, HistoryQuery, ManualImportCandidate, ManualImportFile,
+    Movie, MovieFile, QualityProfile, QueueItem, ReleasePush, SearchCommand, Series, SystemStatus,
 };
 use crate::config::{InstanceConfig, InstanceKind};
 use async_trait::async_trait;
@@ -250,6 +250,12 @@ impl HealthRegistry {
             .clone()
     }
 
+    pub fn unregister(&self, instance: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.trackers.remove(instance);
+        inner.events.retain(|event| event.instance != instance);
+    }
+
     pub fn tracker(&self, instance: &str) -> Option<Arc<HealthTracker>> {
         self.inner.lock().unwrap().trackers.get(instance).cloned()
     }
@@ -288,6 +294,16 @@ impl HealthRegistry {
 
     pub fn drain_health_events(&self) -> Vec<HealthNotifyEvent> {
         std::mem::take(&mut self.inner.lock().unwrap().events)
+    }
+
+    /// Drops queued health events for one instance without touching events
+    /// queued for other instances.
+    pub fn discard_events_for(&self, instance: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .events
+            .retain(|event| event.instance != instance);
     }
 }
 
@@ -429,6 +445,50 @@ impl ArrClient for HealthyArrClient {
 
     async fn release_push(&self, push: &ReleasePush) -> Result<(), ArrError> {
         let result = self.inner.release_push(push).await;
+        self.record(&result);
+        result
+    }
+
+    async fn delete_queue_item(
+        &self,
+        queue_id: i64,
+        remove_from_client: bool,
+        blocklist: bool,
+    ) -> Result<(), ArrError> {
+        let result = self
+            .inner
+            .delete_queue_item(queue_id, remove_from_client, blocklist)
+            .await;
+        self.record(&result);
+        result
+    }
+
+    async fn scan_downloaded(
+        &self,
+        kind: InstanceKind,
+        path: &str,
+        download_client_id: Option<&str>,
+        import_mode: &str,
+    ) -> Result<(), ArrError> {
+        let result = self
+            .inner
+            .scan_downloaded(kind, path, download_client_id, import_mode)
+            .await;
+        self.record(&result);
+        result
+    }
+
+    async fn manual_import_candidates(
+        &self,
+        folder: &str,
+    ) -> Result<Vec<ManualImportCandidate>, ArrError> {
+        let result = self.inner.manual_import_candidates(folder).await;
+        self.record(&result);
+        result
+    }
+
+    async fn manual_import(&self, files: &[ManualImportFile]) -> Result<(), ArrError> {
+        let result = self.inner.manual_import(files).await;
         self.record(&result);
         result
     }

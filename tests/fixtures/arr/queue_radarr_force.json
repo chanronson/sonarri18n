@@ -1,0 +1,25 @@
+[
+  {
+    "id": 801,
+    "movieId": 9,
+    "downloadId": "guid-radarr-force",
+    "title": "Test.Movie.2021.1080p.BluRay",
+    "status": "completed",
+    "trackedDownloadState": "importBlocked",
+    "outputPath": "/downloads/complete/Test.Movie.2021",
+    "statusMessages": [
+      {
+        "title": "Test.Movie.2021",
+        "messages": [
+          "No files found are eligible for import in /downloads/complete/Test.Movie.2021"
+        ]
+      }
+    ],
+    "languages": [{"id": 1, "name": "English"}],
+    "movie": {
+      "id": 9,
+      "title": "Test Movie"
+    },
+    "unknownExtra": 42
+  }
+]

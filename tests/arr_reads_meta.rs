@@ -321,3 +321,84 @@ fn tolerant_profile_and_customformat_fixtures_parse() {
         })
     );
 }
+
+#[tokio::test]
+async fn redirect_and_html_responses_report_clear_errors() {
+    let no_redirect_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 302 from an auth proxy is reported as Rejected without following.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", "https://auth.example/login")
+                .set_body_string("<html><body>Login</body></html>"),
+        )
+        .mount(&server)
+        .await;
+    let client = HttpArrClient::new(
+        &instance(&server.uri(), ""),
+        API_KEY.to_string(),
+        no_redirect_http,
+    );
+    let err = client.status().await.unwrap_err();
+    assert_eq!(err.kind, ArrErrorKind::Rejected);
+    assert_eq!(err.status, Some(302));
+    assert!(err.message.contains("HTTP 302"), "{}", err.message);
+    assert!(
+        err.message
+            .contains("redirect to https://auth.example/login"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("redirects are not followed"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("bypass /api/*"), "{}", err.message);
+    assert!(!err.message.contains(API_KEY), "{}", err.message);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "redirect must not be followed");
+
+    // 200 HTML login page returns a BadPayload with content-type, preview,
+    // and proxy bypass guidance; the API key is redacted.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("<!DOCTYPE html><html><body>Authelia login {API_KEY}</body></html>"),
+            "text/html; charset=utf-8",
+        ))
+        .mount(&server)
+        .await;
+    let client = HttpArrClient::new(
+        &instance(&server.uri(), ""),
+        API_KEY.to_string(),
+        reqwest::Client::new(),
+    );
+    let err = client.status().await.unwrap_err();
+    assert_eq!(err.kind, ArrErrorKind::BadPayload);
+    assert!(
+        err.message.contains("content-type: text/html"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("non-JSON HTML response"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("configure proxy bypass"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("<!DOCTYPE html>"), "{}", err.message);
+    assert!(!err.message.contains(API_KEY), "{}", err.message);
+    assert!(err.message.contains("REDACTED"), "{}", err.message);
+}
