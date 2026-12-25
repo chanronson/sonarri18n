@@ -1127,19 +1127,6 @@ async fn create_instance(
     let (default_languages, default_languages_json) =
         validate_instance_languages(&state, &rt, languages_raw)?;
     let check_mode = validate_instance_check_mode(&rt, check_mode_raw)?;
-    if state
-        .store
-        .get_gui_instance(&name)
-        .await
-        .map_err(|error| store_error(&rt, error))?
-        .is_some()
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "conflict",
-            "instance name already exists",
-        ));
-    }
     let write = GuiInstanceWrite {
         name: name.clone(),
         kind: instance_kind_text(kind).to_string(),
@@ -1151,9 +1138,16 @@ async fn create_instance(
     };
     let row = state
         .store
-        .upsert_gui_instance(&write, now_ms())
+        .create_gui_instance(&write, now_ms())
         .await
-        .map_err(|error| instance_store_error(&rt, error))?;
+        .map_err(|error| instance_store_error(&rt, error))?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "conflict",
+                "instance name already exists",
+            )
+        })?;
     let config = build_instance_config(
         row.name.clone(),
         kind,
@@ -1302,8 +1296,8 @@ async fn test_instance(
                 .await
                 .map_err(|error| store_error(&rt, error))?
             {
-                Some(row) => row.api_key,
-                None => return Err(bad_request(&rt, "api_key is required")),
+                Some(row) if !row.api_key.is_empty() => row.api_key,
+                Some(_) | None => return Err(bad_request(&rt, "api_key is required")),
             }
         }
     };

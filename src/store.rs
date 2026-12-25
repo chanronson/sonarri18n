@@ -1392,6 +1392,56 @@ impl Store {
         Ok(result)
     }
 
+    /// Inserts a new GUI instance only when the name does not exist. Returns
+    /// `Ok(None)` when a row with that name already exists (create conflict).
+    pub async fn create_gui_instance(
+        &self,
+        write: &GuiInstanceWrite,
+        now_ms: i64,
+    ) -> Result<Option<GuiInstanceRow>, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT api_key FROM gui_instances WHERE name=?")
+                .bind(&write.name)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if existing.is_some() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let Some(api_key) = write.api_key.as_deref().filter(|key| !key.is_empty()) else {
+            return Err(invalid(format!(
+                "api_key required to create instance {:?}",
+                write.name
+            )));
+        };
+        sqlx::query(
+            "INSERT INTO gui_instances (name, kind, base_url, url_base, api_key, \
+             default_languages_json, check_mode, created_at, updated_at) \
+             VALUES (?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(&write.name)
+        .bind(&write.kind)
+        .bind(&write.base_url)
+        .bind(&write.url_base)
+        .bind(api_key)
+        .bind(&write.default_languages_json)
+        .bind(&write.check_mode)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(&format!(
+            "SELECT {GUI_INSTANCE_COLUMNS} FROM gui_instances WHERE name=?"
+        ))
+        .bind(&write.name)
+        .fetch_one(&mut *tx)
+        .await?;
+        let result = gui_instance_from_row(&row)?;
+        tx.commit().await?;
+        Ok(Some(result))
+    }
+
     pub async fn delete_gui_instance(&self, name: &str) -> Result<bool, StoreError> {
         let result = sqlx::query("DELETE FROM gui_instances WHERE name=?")
             .bind(name)

@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::{ffprobe_json_body, write_ffprobe_script};
 use serde_json::{json, Value};
 use sonarri18n::config::{Config, InstanceKind};
 use sonarri18n::engine::Engine;
@@ -26,6 +27,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const USERNAME: &str = "admin";
 const PASSWORD: &str = "gui-super-secret-pw";
 const UNREACHABLE_URL: &str = "http://127.0.0.1:9";
+const ENG_AUDIO: &str = r#"{"streams":[{"codec_type":"audio","tags":{"language":"eng"}}]}"#;
 const OLD_KEY: &str = "old-instance-key-111";
 const NEW_KEY: &str = "new-instance-key-222";
 const STORED_KEY: &str = "stored-instance-key-333";
@@ -50,6 +52,7 @@ struct TestServer {
     base_url: String,
     shutdown: CancellationToken,
     _dir: tempfile::TempDir,
+    config: Arc<Config>,
     store: Arc<Store>,
     health: Arc<HealthRegistry>,
     manager: Arc<InstanceManager>,
@@ -68,9 +71,22 @@ async fn start_server() -> TestServer {
     let store = Arc::new(Store::open(&dir.path().join("ledger.db")).await.unwrap());
     let mut config = config();
     config.language.default_languages.clear();
-    let probe = Arc::new(
-        ProbeService::new(&config.probe, &config.language, &config.path_map, None).unwrap(),
-    );
+    let script = write_ffprobe_script(dir.path(), &ffprobe_json_body(ENG_AUDIO));
+    let mut probe = None;
+    for _ in 0..10 {
+        let candidate = ProbeService::new(
+            &config.probe,
+            &config.language,
+            &config.path_map,
+            Some(script.clone()),
+        )
+        .unwrap();
+        if candidate.ffprobe_version().is_some() {
+            probe = Some(Arc::new(candidate));
+            break;
+        }
+    }
+    let probe = probe.expect("fake ffprobe version must be detectable");
     let config = Arc::new(config);
     let health = Arc::new(HealthRegistry::new(&[]));
     let env = env();
@@ -102,7 +118,7 @@ async fn start_server() -> TestServer {
     )
     .unwrap();
     let state = AppState {
-        config,
+        config: config.clone(),
         store: store.clone(),
         engine: engine.clone(),
         probe,
@@ -129,6 +145,7 @@ async fn start_server() -> TestServer {
         base_url: format!("http://127.0.0.1:{port}"),
         shutdown,
         _dir: dir,
+        config,
         store,
         health,
         manager,
@@ -511,6 +528,23 @@ async fn instance_validation_duplicate_and_name_mismatch() {
     let (status, code) = error_code(unknown).await;
     assert_eq!(status, 404);
     assert_eq!(code, "not_found");
+
+    // Concurrent duplicate creates: exactly one succeeds, one conflicts.
+    let race_body = json!({
+        "name": "race-instance",
+        "kind": "sonarr",
+        "base_url": UNREACHABLE_URL,
+        "api_key": "race-key"
+    });
+    let (first, second) = tokio::join!(
+        create_instance(&client, base, &token, &csrf, race_body.clone()),
+        create_instance(&client, base, &token, &csrf, race_body)
+    );
+    let mut statuses = [first.status().as_u16(), second.status().as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409]);
+    assert_eq!(server.store.list_gui_instances().await.unwrap().len(), 2);
+    assert_eq!(server.manager.configs().len(), 2);
 }
 
 #[tokio::test]
@@ -629,6 +663,38 @@ async fn instance_key_write_only_and_update_semantics() {
             .api_key,
         OLD_KEY
     );
+
+    // Explicit null key also keeps the stored key.
+    let null_key = client
+        .put(format!("{base}/api/instances/sonarr-main"))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "name": "sonarr-main",
+            "kind": "sonarr",
+            "base_url": arr.uri(),
+            "url_base": "",
+            "api_key": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(null_key.status().as_u16(), 200);
+    let null_text = null_key.text().await.unwrap();
+    assert!(!null_text.contains(OLD_KEY));
+    let null_body: Value = serde_json::from_str(&null_text).unwrap();
+    assert_eq!(null_body["instance"]["api_key_set"], true);
+    assert_eq!(
+        server
+            .store
+            .get_gui_instance("sonarr-main")
+            .await
+            .unwrap()
+            .unwrap()
+            .api_key,
+        OLD_KEY
+    );
+    assert_eq!(server.manager.get("sonarr-main").unwrap().api_key, OLD_KEY);
 
     // Non-empty key replaces the stored key immediately and enters redaction.
     mount_arr_success(&arr, NEW_KEY).await;
@@ -984,6 +1050,140 @@ async fn test_connection_success_failure_and_stored_key() {
         assert_eq!(status, 400);
         assert_eq!(code, "bad_request");
     }
+
+    // A stored row with an empty key must not pass an empty key to *arr.
+    let db_path = server._dir.path().join("ledger.db");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE gui_instances SET api_key='' WHERE name='stored-instance'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let empty_stored = client
+        .post(format!("{base}/api/instances/test"))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "name": "stored-instance",
+            "kind": "sonarr",
+            "base_url": arr.uri()
+        }))
+        .send()
+        .await
+        .unwrap();
+    let (status, code) = error_code(empty_stored).await;
+    assert_eq!(status, 400);
+    assert_eq!(code, "bad_request");
+}
+
+#[tokio::test]
+async fn instances_list_ordered_by_name() {
+    let server = start_server().await;
+    let base = &server.base_url;
+    let (token, csrf) = login(base).await;
+    let client = reqwest::Client::new();
+
+    for name in ["zeta-instance", "alpha-instance", "middle-instance"] {
+        let response = create_instance(
+            &client,
+            base,
+            &token,
+            &csrf,
+            instance_body(name, UNREACHABLE_URL, Some("ordered-key")),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 200);
+    }
+    let body: Value = client
+        .get(format!("{base}/api/instances"))
+        .header("cookie", cookie(&token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<&str> = body["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["alpha-instance", "middle-instance", "zeta-instance"]
+    );
+}
+
+#[tokio::test]
+async fn gui_only_instance_webhook_and_readyz_work() {
+    let server = start_server().await;
+    let base = &server.base_url;
+    let arr = MockServer::start().await;
+    mount_arr_success(&arr, STORED_KEY).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/series/7"))
+        .and(header("X-Api-Key", STORED_KEY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 7,
+            "title": "Test Show",
+            "qualityProfileId": 1,
+            "originalLanguage": {"id": 1, "name": "English"}
+        })))
+        .mount(&arr)
+        .await;
+    let (token, csrf) = login(base).await;
+    let client = reqwest::Client::new();
+
+    assert!(server.config.instances.is_empty());
+    let created = create_instance(
+        &client,
+        base,
+        &token,
+        &csrf,
+        json!({
+            "name": "gui-sonarr",
+            "kind": "sonarr",
+            "base_url": arr.uri(),
+            "url_base": "",
+            "api_key": STORED_KEY,
+            "default_languages": ["en"],
+            "check_mode": "any"
+        }),
+    )
+    .await;
+    assert_eq!(created.status().as_u16(), 200);
+
+    let fixture = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/webhook/sonarr_download.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let webhook = client
+        .post(format!("{base}/webhook/gui-sonarr"))
+        .header("content-type", "application/json")
+        .body(fixture)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(webhook.status().as_u16(), 200);
+    let item = server
+        .store
+        .get_item("gui-sonarr|sonarr|7|1,3")
+        .await
+        .unwrap()
+        .expect("webhook for GUI-only instance writes ledger item");
+    assert_eq!(item.instance, "gui-sonarr");
+
+    let ready = client.get(format!("{base}/readyz")).send().await.unwrap();
+    let ready_status = ready.status().as_u16();
+    let ready_body: Value = ready.json().await.unwrap();
+    assert_eq!(ready_status, 200, "readyz body: {ready_body}");
+    assert_eq!(ready_body["status"], "ready");
+    assert_eq!(ready_body["checks"]["config"], "ok");
+    assert_eq!(ready_body["checks"]["arr"]["gui-sonarr"], "ok");
 }
 
 #[tokio::test]

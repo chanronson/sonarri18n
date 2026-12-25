@@ -2,7 +2,8 @@
 //! and the server entry point (§14).
 
 use crate::config::{
-    effective_port, load_check_config, load_config_with_env, CheckConfig, Config, InstanceKind,
+    effective_port, load_check_config, load_config_with_env, CheckConfig, Config, InstanceConfig,
+    InstanceKind,
 };
 use crate::engine::{format_episode_label, DownloadPayload, Engine};
 use crate::evidence::{
@@ -153,8 +154,8 @@ async fn handle_webhook(
     token: Option<&str>,
     body: &[u8],
 ) -> StatusCode {
-    // 1. Exact configured instance name first, before any token work.
-    if state.config.instance_by_name(&instance_name).is_none() {
+    // 1. Exact runtime instance name first, before any token work.
+    let Some(instance_config) = state.instances.config(&instance_name) else {
         tracing::debug!(instance = %instance_name, "unknown webhook instance");
         return StatusCode::NOT_FOUND;
     };
@@ -193,7 +194,7 @@ async fn handle_webhook(
         );
         return StatusCode::OK;
     }
-    let payload = match parse_webhook_download(&value, &state.config, &instance_name) {
+    let payload = match parse_webhook_download_for_instance(&value, &instance_config) {
         Ok(payload) => payload,
         Err(err) => {
             tracing::debug!(instance = %instance_name, error = %err, "invalid Download payload");
@@ -332,6 +333,14 @@ pub fn parse_webhook_download(
     let instance = config
         .instance_by_name(instance_name)
         .ok_or_else(|| format!("unknown instance {instance_name:?}"))?;
+    parse_webhook_download_for_instance(value, instance)
+}
+
+fn parse_webhook_download_for_instance(
+    value: &Value,
+    instance: &InstanceConfig,
+) -> Result<DownloadPayload, String> {
+    let instance_name = instance.name.as_str();
     let kind = instance.kind;
 
     let (media_obj, file_key) = match kind {
@@ -398,12 +407,13 @@ async fn healthz() -> Json<Value> {
 }
 
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let config_ok = !state.config.instances.is_empty();
+    let managed_instances = state.instances.configs();
+    let config_ok = !managed_instances.is_empty();
     let db_ok = state.store.ping().await.is_ok();
     let ffprobe_ok = state.probe.ffprobe_version().is_some();
 
     let mut arr = BTreeMap::new();
-    for instance in &state.config.instances {
+    for instance in &managed_instances {
         let status = match state.health.snapshot(&instance.name) {
             Some(snapshot) if snapshot.state == InstanceHealthState::Healthy => "ok",
             _ => "unreachable",
