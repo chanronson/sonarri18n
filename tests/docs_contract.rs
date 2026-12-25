@@ -1,14 +1,19 @@
 //! Docs contract test (AC9): the README must document quickstart, the
 //! canonical §11 configuration, per-instance webhook setup, port
 //! reachability, the Hydra topology, safety defaults, known limits, and
-//! the web GUI.
+//! the web GUI. The compose example, config example, and web GUI spec
+//! must document GUI-managed instances.
 
 use std::fs;
 use std::path::Path;
 
-fn readme() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
+fn repo_file(relative: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
     fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+}
+
+fn readme() -> String {
+    repo_file("README.md")
 }
 
 #[test]
@@ -170,5 +175,90 @@ fn readme_documents_web_gui() {
     ];
     for needle in required {
         assert!(text.contains(needle), "README.md must contain {needle:?}");
+    }
+}
+
+#[test]
+fn readme_documents_gui_instances() {
+    let text = readme();
+    let required: &[&str] = &[
+        // Dedicated Instances section in the Web GUI docs.
+        "### GUI instances",
+        "The header has five tabs: Overview, Instances, Items, Overrides, and Actions.",
+        "The Instances tab sits between Overview and Items.",
+        "Create, update, and delete changes apply live without a restart.",
+        // DB source of truth and first-boot seeding.
+        "The SQLite database is the source of truth for instances.",
+        "First boot seeds the database from `[[instances]]` in `config.toml` when no instances exist.",
+        "After seeding, the app ignores `config.toml` `[[instances]]`.",
+        "`[[instances]]` may be empty for a GUI-only deployment.",
+        "Each `[[instances]]` entry must still pass config validation.",
+        // API key write-only and masked behavior.
+        "API keys are write-only in the GUI.",
+        "The API returns only `api_key_set` and never the key value.",
+        "The edit form leaves the API key blank to keep the stored key.",
+        // Test connection.
+        "Test connection",
+        "Test connection checks `api_version` then `status` on a temporary client without storing the key.",
+        // Delete behavior and confirmation.
+        "Typing `DELETE` confirms instance deletion.",
+        "Deleting an instance removes its configuration, health state, and engine cache.",
+        "Deleting an instance keeps existing ledger items and actions.",
+        // Backup and at-rest limitation.
+        "Instance API keys stay in the SQLite database under `/data`.",
+        "The database is not encrypted at rest.",
+        "Back up `/data` to keep instance API keys across redeployments.",
+    ];
+    for needle in required {
+        assert!(text.contains(needle), "README.md must contain {needle:?}");
+    }
+}
+
+#[test]
+fn compose_documents_instance_database_source() {
+    let text = repo_file("docker-compose.yml");
+    let required: &[&str] = &[
+        "SQLite database",
+        "source of truth",
+        "config.toml [[instances]] seeds",
+        "/data",
+        "Back up /data",
+    ];
+    for needle in required {
+        assert!(
+            text.contains(needle),
+            "docker-compose.yml must contain {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn config_example_documents_seed_only_instances() {
+    let text = repo_file("config.toml.example");
+    let required: &[&str] = &[
+        "[[instances]] seeds the SQLite database on first boot only",
+        "GUI is the source of truth after seeding",
+        "Remove all [[instances]] entries for a GUI-only deployment",
+    ];
+    for needle in required {
+        assert!(
+            text.contains(needle),
+            "config.toml.example must contain {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn web_gui_spec_points_to_instances_spec() {
+    let text = repo_file("docs/superpowers/specs/2026-12-25-web-gui-design.md");
+    let required: &[&str] = &[
+        "docs/superpowers/specs/2026-12-25-web-gui-instances-design.md",
+        "lifts NG3 for instance editing only",
+    ];
+    for needle in required {
+        assert!(
+            text.contains(needle),
+            "web GUI design spec must contain {needle:?}"
+        );
     }
 }

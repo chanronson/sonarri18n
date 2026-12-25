@@ -34,7 +34,9 @@ One Rust binary and image.
 - NG1. No raw config.toml editor; config stays read-only.
 - NG2. No logs viewer in v1; show the `actions` audit table and item state.
 - NG3. No edits to polling intervals, Hydra, notify, path_map, or probe
-  settings from the GUI; those stay in config files.
+  settings from the GUI; those stay in config files. See
+  `docs/superpowers/specs/2026-12-25-web-gui-instances-design.md`; that
+  spec lifts NG3 for instance editing only.
 - NG4. No multi-user accounts, roles, or password reset flows.
 
 ### Anti-goals

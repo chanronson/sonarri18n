@@ -71,8 +71,9 @@ The default config path is `/config/config.toml`.
 All config structs use serde `deny_unknown_fields`.
 An unknown key fails startup validation.
 Every section except `[[instances]]` is optional.
-At least one `[[instances]]` entry is required.
-The app takes secrets from environment variables only.
+`[[instances]]` may be empty for a GUI-only deployment.
+Each present `[[instances]]` entry must still pass config validation.
+The app takes config API key secrets from environment variables only.
 Each `api_key_env` value names an environment variable.
 Never put a secret value in `config.toml`.
 
@@ -159,6 +160,9 @@ Never put a secret value in `config.toml`.
 
 ### Instances
 
+These entries seed the SQLite database on first boot only.
+See [GUI instances](#gui-instances) for runtime management.
+
 Each `[[instances]]` entry sets these keys:
 
 - `kind`: `sonarr` or `radarr`.
@@ -191,7 +195,7 @@ It sends the API key in the `X-Api-Key` header.
 - An unmapped path stays unreachable for local probing.
 - `[overrides]` sets global per-kind language and check-mode overrides.
 - `[overrides.instance."<name>"]` scopes overrides to one instance.
-- The override instance name must equal a configured `[[instances]].name`.
+- The override instance name must equal an existing instance name.
 - `QUEUE_GUARD_MAX_STOPS = 3` is fixed.
 - No config key changes `QUEUE_GUARD_MAX_STOPS`.
 
@@ -229,11 +233,12 @@ Logout removes the server session and clears the cookie.
 
 ### Pages and controls
 
-The header has four tabs: Overview, Items, Overrides, and Actions.
+The header has five tabs: Overview, Instances, Items, Overrides, and Actions.
 The header has a `Poll now` button and a `Log out` button.
 The active view refreshes every 5 seconds.
 
 - **Overview:** shows the effective mode banner, instance health cards, ledger state counts, and recent actions.
+- **Instances:** lists, adds, edits, tests, and deletes Sonarr and Radarr connections.
 - **Items:** filters by instance, state, and verdict. It opens item detail with file checks, actions, and item controls.
 - **Overrides:** sets the live engine mode, adds and deletes live overrides, and shows the enforce warning.
 - **Actions:** lists recent actions with their detail text.
@@ -251,6 +256,40 @@ Enable the *arr recycle bin before you use the delete control.
 Without a recycle bin, deletion is permanent.
 The delete dialog repeats this recycle-bin requirement.
 
+### GUI instances
+
+The SQLite database is the source of truth for instances.
+First boot seeds the database from `[[instances]]` in `config.toml` when no instances exist.
+After seeding, the app ignores `config.toml` `[[instances]]`.
+`[[instances]]` may be empty for a GUI-only deployment.
+Each `[[instances]]` entry must still pass config validation.
+
+Open the Instances tab to list, add, edit, test, and delete instances.
+The Instances tab sits between Overview and Items.
+The table shows name, kind, base URL, health, and API key set.
+The add and edit form sets name, kind, base URL, URL base, API key, default languages, and check mode.
+Create, update, and delete changes apply live without a restart.
+Create and update reload the instance cache.
+The poller and webhook routes use the updated instance list.
+
+API keys are write-only in the GUI.
+The API returns only `api_key_set` and never the key value.
+The edit form leaves the API key blank to keep the stored key.
+A new key enters the live redaction set immediately.
+
+Test connection checks `api_version` then `status` on a temporary client without storing the key.
+On edit, a blank key uses the stored key for the test.
+The result shows the app name and version, or a redacted error.
+
+Typing `DELETE` confirms instance deletion.
+Deleting an instance removes its configuration, health state, and engine cache.
+Deleting an instance keeps existing ledger items and actions.
+
+Instance API keys stay in the SQLite database under `/data`.
+The database is not encrypted at rest.
+Back up `/data` to keep instance API keys across redeployments.
+Use container file permissions to protect the database.
+
 ### Live overrides
 
 Live overrides are stored in the SQLite database.
@@ -263,7 +302,7 @@ A mode change to `enforce` does not start remediation for existing `WouldRemedia
 Use Re-check now or Force remediation to start a new round.
 
 Overrides use a scope (`global` or `instance`), a kind (`sonarr` or `radarr`), and a match type (`id` or `title`).
-An instance override requires a configured instance of that kind.
+An instance override requires an existing instance of that kind.
 Kind maps never cross-match.
 Title lookup is a case-insensitive exact title match.
 An override needs non-empty languages, a valid check mode, or both.
@@ -285,6 +324,7 @@ Check mode uses the same live-then-config ID and title ranks.
 It then uses the instance default `check_mode` and `engine.check_mode`.
 
 The GUI does not edit `config.toml`.
+Instance connections live in SQLite, not `config.toml`.
 Polling intervals, Hydra, notify, path_map, and probe settings stay in config files.
 The GUI has no log viewer in v1.
 The Actions page shows the audit table.
@@ -390,8 +430,9 @@ The app never unlinks media files itself.
 The app never searches, blocklists, or deletes an `Unknown` file.
 A manual import records `SkippedManual` and never remediates.
 
-The app takes secrets from environment variables only.
+The app takes config API key secrets from environment variables only.
 Config files name secrets through `api_key_env`.
+GUI instance API keys are write-only in the GUI and stored in SQLite.
 The app redacts every secret value on every output path.
 Redaction replaces each secret value with `REDACTED`.
 Redaction covers logs, ledger details, notify payloads, and errors.

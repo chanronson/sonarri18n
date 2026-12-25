@@ -15,7 +15,7 @@ services:
       - "8080:8080"     # webhook receiver — WARNING: reachable on all interfaces; protect with webhook_token + trusted network / reverse proxy (see note below)
     volumes:
       - ./config.toml:/config/config.toml:ro
-      - sonarri18n-data:/data
+      - sonarri18n-data:/data     # SQLite database is the source of truth for instances
       - /media:/media:ro          # read-only: app never deletes files
     healthcheck:
       test: ["CMD", "sonarri18n", "healthcheck"]
@@ -39,3 +39,9 @@ volumes:
 # In all cases: set server.webhook_token, run only on a trusted network or
 # behind a reverse proxy with TLS, and never expose the port publicly without
 # the token.
+#
+# GUI-managed instances: the SQLite database in /data is the source of truth.
+# config.toml [[instances]] seeds the database on first boot only; later GUI
+# edits and config changes after seeding ignore that list. Instance API keys
+# stay in the SQLite database under /data and are not encrypted at rest.
+# Back up /data to keep instance API keys across redeployments.
