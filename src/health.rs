@@ -250,6 +250,12 @@ impl HealthRegistry {
             .clone()
     }
 
+    pub fn unregister(&self, instance: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.trackers.remove(instance);
+        inner.events.retain(|event| event.instance != instance);
+    }
+
     pub fn tracker(&self, instance: &str) -> Option<Arc<HealthTracker>> {
         self.inner.lock().unwrap().trackers.get(instance).cloned()
     }

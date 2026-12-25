@@ -8,6 +8,7 @@ pub mod evidence;
 pub mod gui;
 pub mod health;
 pub mod hydra;
+pub mod instances;
 pub mod lang;
 pub mod live;
 pub mod notify;

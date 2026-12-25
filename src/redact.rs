@@ -11,20 +11,41 @@
 
 use crate::config::Config;
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tracing_subscriber::fmt::MakeWriter;
 
 pub const REDACTED: &str = "REDACTED";
 const MASKED_TOKEN: &str = "[TOKEN]";
 const PARAM_NAMES: [&str; 4] = ["apikey", "api_key", "token", "key"];
 
-/// All configured secret values collected from `config` and the single `env`
-/// map built once at startup (T10 env source rule).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// All configured secret values collected from `config`, the single `env`
+/// map built once at startup (T10 env source rule), and any API keys added
+/// dynamically through the GUI. Clones share the same inner set.
+#[derive(Clone, Default)]
 pub struct RedactSet {
-    secrets: Vec<String>,
+    secrets: Arc<RwLock<Vec<String>>>,
 }
+
+impl fmt::Debug for RedactSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedactSet")
+            .field("secrets", &self.secrets())
+            .finish()
+    }
+}
+
+impl PartialEq for RedactSet {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.secrets, &other.secrets) {
+            return true;
+        }
+        *self.read_secrets() == *other.read_secrets()
+    }
+}
+
+impl Eq for RedactSet {}
 
 impl RedactSet {
     pub fn empty() -> Self {
@@ -38,15 +59,39 @@ impl RedactSet {
                 secrets.push(value);
             }
         }
-        Self { secrets }
+        Self {
+            secrets: Arc::new(RwLock::new(secrets)),
+        }
     }
 
-    pub fn secrets(&self) -> &[String] {
-        &self.secrets
+    pub fn add_secret(&self, secret: String) {
+        if secret.is_empty() {
+            return;
+        }
+        let mut secrets = self.write_secrets();
+        if !secrets.contains(&secret) {
+            secrets.push(secret);
+        }
+    }
+
+    pub fn secrets(&self) -> Vec<String> {
+        self.read_secrets().clone()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.secrets.is_empty()
+        self.read_secrets().is_empty()
+    }
+
+    fn read_secrets(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
+        self.secrets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_secrets(&self) -> std::sync::RwLockWriteGuard<'_, Vec<String>> {
+        self.secrets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -126,8 +171,8 @@ pub fn redact(input: &str, set: &RedactSet) -> String {
     let mut out = input.to_string();
     // Longest secrets first so one secret cannot be partially replaced by a
     // shorter secret that is a substring of it.
-    let mut secrets: Vec<&str> = set
-        .secrets
+    let secret_values = set.secrets();
+    let mut secrets: Vec<&str> = secret_values
         .iter()
         .map(String::as_str)
         .filter(|s| !s.is_empty())

@@ -446,6 +446,40 @@ async fn access_log_and_redacting_make_writer_mask_webhook_token_and_secrets() {
 }
 
 #[test]
+fn add_secret_redacts_across_clones() {
+    let set = RedactSet::empty();
+    let clone = set.clone();
+    assert!(set.is_empty());
+    set.add_secret(String::new());
+    assert!(set.is_empty());
+    set.add_secret("dynamic-secret-555".to_string());
+    set.add_secret("dynamic-secret-555".to_string());
+    assert_eq!(set.secrets(), vec!["dynamic-secret-555".to_string()]);
+    assert_eq!(clone.secrets(), vec!["dynamic-secret-555".to_string()]);
+    assert_eq!(
+        redact("value dynamic-secret-555 here", &clone),
+        "value REDACTED here"
+    );
+    assert!(!redact("dynamic-secret-555", &set).contains("dynamic-secret-555"));
+
+    clone.add_secret("dynamic-from-clone-666".to_string());
+    assert!(set
+        .secrets()
+        .iter()
+        .any(|secret| secret == "dynamic-from-clone-666"));
+    assert!(!redact("dynamic-from-clone-666", &set).contains("dynamic-from-clone-666"));
+
+    let same = RedactSet::from_values([
+        "dynamic-secret-555".to_string(),
+        "dynamic-from-clone-666".to_string(),
+    ]);
+    assert_eq!(set, same);
+    assert_eq!(clone, same);
+    assert_ne!(set, RedactSet::empty());
+    assert!(format!("{set:?}").contains("dynamic-secret-555"));
+}
+
+#[test]
 fn install_panic_hook_redacts_secret_payload() {
     const CHILD: &str = "SONARRI18N_REDACTION_PANIC_CHILD";
     if std::env::var(CHILD).is_ok() {
