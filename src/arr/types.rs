@@ -585,6 +585,22 @@ fn history_page_from_value(value: &Value) -> HistoryPage {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct QueueStatusMessage {
+    pub title: String,
+    pub messages: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for QueueStatusMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Ok(queue_status_message_from_value(&value))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueItem {
     #[serde(default)]
@@ -602,6 +618,119 @@ pub struct QueueItem {
     pub status: Option<String>,
     #[serde(default, deserialize_with = "deserialize_language_ref_list")]
     pub languages: Vec<LanguageRef>,
+    #[serde(
+        default,
+        rename = "trackedDownloadState",
+        alias = "tracked_download_state",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub tracked_download_state: Option<String>,
+    #[serde(
+        default,
+        rename = "outputPath",
+        alias = "output_path",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub output_path: Option<String>,
+    #[serde(
+        default,
+        rename = "seriesId",
+        alias = "series_id",
+        deserialize_with = "deserialize_opt_i64"
+    )]
+    pub series_id: Option<i64>,
+    #[serde(
+        default,
+        rename = "episodeId",
+        alias = "episode_id",
+        deserialize_with = "deserialize_opt_i64"
+    )]
+    pub episode_id: Option<i64>,
+    #[serde(
+        default,
+        rename = "movieId",
+        alias = "movie_id",
+        deserialize_with = "deserialize_opt_i64"
+    )]
+    pub movie_id: Option<i64>,
+    #[serde(
+        default,
+        rename = "statusMessages",
+        alias = "status_messages",
+        deserialize_with = "deserialize_status_messages"
+    )]
+    pub status_messages: Vec<QueueStatusMessage>,
+}
+
+/// Tolerant id reference used by manual import candidate nested objects.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct IdRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+}
+
+impl<'de> Deserialize<'de> for IdRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Ok(id_ref_from_value(&value))
+    }
+}
+
+/// Tolerant `GET /manualimport` candidate entry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualImportCandidate {
+    pub path: String,
+    pub folder_path: Option<String>,
+    pub download_id: Option<String>,
+    pub series_id: Option<i64>,
+    pub movie_id: Option<i64>,
+    pub episode_ids: Vec<i64>,
+    pub series: Option<IdRef>,
+    pub movie: Option<IdRef>,
+    pub episodes: Vec<IdRef>,
+    pub quality: Option<Value>,
+    pub languages: Option<Value>,
+    pub release_group: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ManualImportCandidate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Ok(manual_import_candidate_from_value(&value))
+    }
+}
+
+/// `ManualImport` command file entry (camelCase JSON).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualImportFile {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
+    #[serde(default)]
+    pub import_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_ids: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movie_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub languages: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -861,6 +990,116 @@ where
             .collect(),
         _ => Vec::new(),
     })
+}
+
+fn queue_status_message_from_value(value: &Value) -> QueueStatusMessage {
+    match value {
+        Value::String(message) => QueueStatusMessage {
+            title: String::new(),
+            messages: vec![message.clone()],
+        },
+        Value::Object(map) => {
+            let title = get_scalar_string(map, &["title", "Title"]).unwrap_or_default();
+            let messages_value = map.get("messages").or_else(|| map.get("Messages"));
+            let messages = match messages_value {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Value::String(message) => Some(message.clone()),
+                        Value::Object(entry) => get_scalar_string(
+                            entry,
+                            &["message", "Message", "text", "Text", "title", "Title"],
+                        ),
+                        other => value_to_string(other),
+                    })
+                    .collect(),
+                Some(Value::String(message)) if !message.is_empty() => vec![message.clone()],
+                None | Some(Value::Null) => Vec::new(),
+                Some(other) => value_to_string(other).into_iter().collect(),
+            };
+            QueueStatusMessage { title, messages }
+        }
+        _ => QueueStatusMessage::default(),
+    }
+}
+
+fn deserialize_status_messages<'de, D>(deserializer: D) -> Result<Vec<QueueStatusMessage>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.iter().map(queue_status_message_from_value).collect(),
+        Some(other) => vec![queue_status_message_from_value(&other)],
+    })
+}
+
+fn id_ref_from_value(value: &Value) -> IdRef {
+    match value {
+        Value::Object(map) => IdRef {
+            id: get_nested_id(map, &["id", "Id", "value", "Value"]),
+        },
+        _ => IdRef {
+            id: value_to_i64(value),
+        },
+    }
+}
+
+fn candidate_id_list(map: &Map<String, Value>, keys: &[&str]) -> Vec<i64> {
+    let value = keys
+        .iter()
+        .filter_map(|key| map.get(*key))
+        .find(|v| !v.is_null());
+    match value {
+        Some(Value::Array(items)) => items.iter().filter_map(value_to_i64).collect(),
+        Some(other) => value_to_i64(other).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+fn candidate_id_ref_list(map: &Map<String, Value>, keys: &[&str]) -> Vec<IdRef> {
+    let value = keys
+        .iter()
+        .filter_map(|key| map.get(*key))
+        .find(|v| !v.is_null());
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter(|item| !item.is_null())
+            .map(id_ref_from_value)
+            .collect(),
+        Some(other) => vec![id_ref_from_value(other)],
+        None => Vec::new(),
+    }
+}
+
+fn candidate_opt_id_ref(map: &Map<String, Value>, keys: &[&str]) -> Option<IdRef> {
+    keys.iter()
+        .filter_map(|key| map.get(*key))
+        .find(|value| !value.is_null())
+        .map(id_ref_from_value)
+}
+
+fn manual_import_candidate_from_value(value: &Value) -> ManualImportCandidate {
+    let Some(map) = value.as_object() else {
+        return ManualImportCandidate::default();
+    };
+    ManualImportCandidate {
+        path: get_scalar_string(map, &["path", "Path"]).unwrap_or_default(),
+        folder_path: get_scalar_string(map, &["folderPath", "folder_path"]),
+        download_id: get_scalar_string(map, &["downloadId", "download_id"]),
+        series_id: get_i64(map, &["seriesId", "series_id"])
+            .or_else(|| get_nested_id(map, &["series"])),
+        movie_id: get_i64(map, &["movieId", "movie_id"]).or_else(|| get_nested_id(map, &["movie"])),
+        episode_ids: candidate_id_list(map, &["episodeIds", "episode_ids"]),
+        series: candidate_opt_id_ref(map, &["series"]),
+        movie: candidate_opt_id_ref(map, &["movie"]),
+        episodes: candidate_id_ref_list(map, &["episodes"]),
+        quality: map.get("quality").filter(|v| !v.is_null()).cloned(),
+        languages: map.get("languages").filter(|v| !v.is_null()).cloned(),
+        release_group: get_scalar_string(map, &["releaseGroup", "release_group"]),
+    }
 }
 
 fn deserialize_command_state<'de, D>(deserializer: D) -> Result<CommandState, D::Error>

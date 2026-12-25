@@ -118,6 +118,7 @@ fn guard_hit() -> QueueItem {
         title: "English.HDTV.x264".to_string(),
         languages: Vec::new(),
         status: None,
+        ..QueueItem::default()
     }
 }
 

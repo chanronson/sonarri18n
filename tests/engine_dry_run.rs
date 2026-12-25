@@ -624,6 +624,7 @@ fn queue_guard_uses_whole_title_tokens_and_languages() {
         title: title.to_string(),
         status: None,
         languages,
+        ..QueueItem::default()
     };
 
     // Exclude the failed item's own download id.

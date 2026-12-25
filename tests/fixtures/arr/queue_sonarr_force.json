@@ -1,0 +1,34 @@
+{
+  "page": 1,
+  "pageSize": 20,
+  "totalRecords": 1,
+  "records": [
+    {
+      "id": 701,
+      "seriesId": 7,
+      "episodeId": 3,
+      "downloadId": "guid-sonarr-force",
+      "title": "Test.Show.S01E01.1080p.WEB-DL",
+      "status": "completed",
+      "trackedDownloadState": "importPending",
+      "trackedDownloadStatus": "ok",
+      "outputPath": "/downloads/complete/Test.Show.S01E01",
+      "statusMessages": [
+        {
+          "title": "Test.Show.S01E01",
+          "messages": [
+            "No files found are eligible for import in /downloads/complete/Test.Show.S01E01"
+          ]
+        },
+        {
+          "title": "Test.Show.S01E01.Other",
+          "messages": "Single status message"
+        }
+      ],
+      "languages": ["English"],
+      "unknownExtra": {
+        "nested": true
+      }
+    }
+  ]
+}
