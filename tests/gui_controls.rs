@@ -28,6 +28,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const USERNAME: &str = "admin";
 const PASSWORD: &str = "gui-super-secret-pw";
@@ -1102,4 +1104,104 @@ async fn gui_responses_redact_password_and_api_keys() {
     // No local mutation of the item and the fake *arr delete was recorded.
     assert_eq!(server.arr.delete_calls(), vec![(InstanceKind::Sonarr, 42)]);
     assert!(server.arr.mutating_calls().is_empty());
+}
+
+#[tokio::test]
+async fn gui_actions_dispatch_outbound_notifications_once() {
+    let notify_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/notify"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&notify_server)
+        .await;
+    let mut cfg = config();
+    cfg.notify.url = format!("{}/notify", notify_server.uri());
+    let server = start_server(cfg).await;
+    let base = &server.base_url;
+    let now = 1_700_000_000_000;
+    let key = make_item_key("sonarr-main", InstanceKind::Sonarr, 401, &[1]);
+    server
+        .store
+        .upsert_item(
+            &seed(
+                &key,
+                "sonarr-main",
+                InstanceKind::Sonarr,
+                Some(42),
+                "No expected",
+                "[]",
+                ItemState::DoneUnknown,
+            ),
+            now,
+        )
+        .await
+        .unwrap();
+    let (token, csrf) = login(base).await;
+    let client = reqwest::Client::new();
+
+    let recheck = client
+        .post(format!("{base}/api/items/{}/recheck", encode_segment(&key)))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recheck.status().as_u16(), 200);
+    let recheck: Value = recheck.json().await.unwrap();
+    let notifications = recheck["notifications"].as_array().unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["event"], "unknown_final");
+    let requests = notify_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "recheck must dispatch one webhook");
+    let payload: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(payload["event"], "unknown_final");
+
+    // The engine notify_log dedup row still suppresses a repeated alert.
+    let repeat = client
+        .post(format!("{base}/api/items/{}/recheck", encode_segment(&key)))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repeat.status().as_u16(), 200);
+    let repeat: Value = repeat.json().await.unwrap();
+    assert!(repeat["notifications"].as_array().unwrap().is_empty());
+    assert_eq!(notify_server.received_requests().await.unwrap().len(), 1);
+
+    // Force remediation also dispatches its trigger once.
+    server.live.write().unwrap().mode = Some(EngineMode::Enforce);
+    let force_key = make_item_key("sonarr-main", InstanceKind::Sonarr, 402, &[2]);
+    server
+        .store
+        .upsert_item(
+            &seed(
+                &force_key,
+                "sonarr-main",
+                InstanceKind::Sonarr,
+                Some(42),
+                "No expected force",
+                "[]",
+                ItemState::DoneUnknown,
+            ),
+            now,
+        )
+        .await
+        .unwrap();
+    let force = client
+        .post(format!(
+            "{base}/api/items/{}/force-remediate",
+            encode_segment(&force_key)
+        ))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(force.status().as_u16(), 200);
+    let force: Value = force.json().await.unwrap();
+    let notifications = force["notifications"].as_array().unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0]["event"], "unknown_final");
+    assert_eq!(notify_server.received_requests().await.unwrap().len(), 2);
 }

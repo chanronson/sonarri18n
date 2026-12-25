@@ -475,3 +475,90 @@ async fn csrf_missing_wrong_and_foreign_token_rejected_without_mutation() {
         200
     );
 }
+
+#[tokio::test]
+async fn auth_responses_no_store_and_gui_has_frame_headers() {
+    let server = start_server(enabled_config(3600), gui_env()).await;
+    let base = &server.base_url;
+    let login_response = client()
+        .post(format!("{base}/api/auth/login"))
+        .json(&serde_json::json!({"username": USERNAME, "password": PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_response.status().as_u16(), 200);
+    assert_eq!(
+        login_response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let cookie_header = login_response
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let token = cookie_header
+        .strip_prefix("sonarri18n_gui_session=")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let body: Value = login_response.json().await.unwrap();
+    let csrf = body["csrf_token"].as_str().unwrap().to_string();
+
+    let session = client()
+        .get(format!("{base}/api/auth/session"))
+        .header("cookie", cookie(&token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(session.status().as_u16(), 200);
+    assert_eq!(
+        session
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let logout = client()
+        .post(format!("{base}/api/auth/logout"))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status().as_u16(), 200);
+    assert_eq!(
+        logout
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+
+    for route in ["/", "/assets/gui.css", "/assets/gui.js"] {
+        let response = client().get(format!("{base}{route}")).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-frame-options")
+                .and_then(|value| value.to_str().ok()),
+            Some("DENY"),
+            "route {route}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some("frame-ancestors 'none'"),
+            "route {route}"
+        );
+    }
+}

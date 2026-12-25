@@ -269,6 +269,12 @@ fn override_view(row: &GuiOverrideRow, redactor: &RedactSet) -> Result<OverrideV
     })
 }
 
+fn no_store(response: &mut Response) {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
 fn static_response(
     state: &AppState,
     body: &'static str,
@@ -276,9 +282,13 @@ fn static_response(
 ) -> Result<Response, ApiError> {
     require_gui(state)?;
     let mut response = body.into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
     Ok(response)
 }
 
@@ -327,19 +337,23 @@ async fn login(
     let value = HeaderValue::from_str(&cookie)
         .map_err(|_| ApiError::internal(&rt.redactor, "invalid cookie header"))?;
     response.headers_mut().insert(header::SET_COOKIE, value);
+    no_store(&mut response);
     Ok(response)
 }
 
 async fn session_info(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let (session, _rt) = require_auth(&state, &headers, now_ms())?;
-    Ok(Json(json!({
+    let mut response = Json(json!({
         "authenticated": true,
         "username": session.username,
         "csrf_token": session.csrf_token,
-    })))
+    }))
+    .into_response();
+    no_store(&mut response);
+    Ok(response)
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
@@ -351,6 +365,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     let value = HeaderValue::from_str(&cookie)
         .map_err(|_| ApiError::bad_request("invalid cookie header"))?;
     response.headers_mut().insert(header::SET_COOKIE, value);
+    no_store(&mut response);
     Ok(response)
 }
 
@@ -805,6 +820,19 @@ async fn item_action_response(
     item_key: &str,
     result: ProcessResult,
 ) -> Result<Json<Value>, ApiError> {
+    // Dispatch each trigger once. The engine transaction already wrote the
+    // notify_log dedup row; dispatch only sends the outbound HTTP request
+    // (same contract as the webhook and poller paths).
+    for trigger in &result.notifications {
+        if let Err(err) = state.notify.dispatch(trigger).await {
+            tracing::warn!(
+                item = %trigger.item_key,
+                event = trigger.event.as_str(),
+                error = %redact(&err.to_string(), &rt.redactor),
+                "GUI outbound notify failed"
+            );
+        }
+    }
     let row = state
         .store
         .get_item(item_key)
