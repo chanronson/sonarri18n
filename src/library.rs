@@ -49,30 +49,10 @@ fn kind_text(kind: InstanceKind) -> &'static str {
 
 #[derive(Default)]
 struct SonarrCache {
-    series: HashMap<i64, Result<Series, ArrError>>,
-    episodes: HashMap<i64, Result<Episode, ArrError>>,
     episodes_by_series: HashMap<i64, Result<Vec<Episode>, ArrError>>,
 }
 
 impl SonarrCache {
-    async fn series(&mut self, client: &dyn ArrClient, id: i64) -> Result<Series, ArrError> {
-        if let Some(result) = self.series.get(&id) {
-            return result.clone();
-        }
-        let result = client.series(id).await;
-        self.series.insert(id, result.clone());
-        result
-    }
-
-    async fn episode(&mut self, client: &dyn ArrClient, id: i64) -> Result<Episode, ArrError> {
-        if let Some(result) = self.episodes.get(&id) {
-            return result.clone();
-        }
-        let result = client.episode(id).await;
-        self.episodes.insert(id, result.clone());
-        result
-    }
-
     async fn episodes_for_series(
         &mut self,
         client: &dyn ArrClient,
@@ -87,25 +67,10 @@ impl SonarrCache {
     }
 }
 
-#[derive(Default)]
-struct RadarrCache {
-    movies: HashMap<i64, Result<Movie, ArrError>>,
-}
-
-impl RadarrCache {
-    async fn movie(&mut self, client: &dyn ArrClient, id: i64) -> Result<Movie, ArrError> {
-        if let Some(result) = self.movies.get(&id) {
-            return result.clone();
-        }
-        let result = client.movie(id).await;
-        self.movies.insert(id, result.clone());
-        result
-    }
-}
-
 async fn map_sonarr_file(
     instance: &InstanceConfig,
     client: &dyn ArrClient,
+    series: &Series,
     file: &EpisodeFile,
     cache: &mut SonarrCache,
 ) -> Result<DownloadPayload, String> {
@@ -115,21 +80,13 @@ async fn map_sonarr_file(
     if file.id <= 0 {
         return Err("missing file id".to_string());
     }
-    let mut series_id = file.series_id.filter(|id| *id > 0);
-    if series_id.is_none() {
-        for episode in &file.episodes {
-            if episode.id <= 0 {
-                continue;
-            }
-            if let Ok(found) = cache.episode(client, episode.id).await {
-                if let Some(found_series_id) = found.series_id.filter(|id| *id > 0) {
-                    series_id = Some(found_series_id);
-                    break;
-                }
-            }
-        }
+    if series.id <= 0 {
+        return Err("missing series id".to_string());
     }
-    let series_id = series_id.ok_or_else(|| "missing series id".to_string())?;
+    if file.series_id.is_some_and(|id| id <= 0) {
+        return Err("invalid series id".to_string());
+    }
+    let series_id = series.id;
 
     let mut episode_ids: Vec<i64> = file
         .episodes
@@ -200,10 +157,6 @@ async fn map_sonarr_file(
         return Err("missing episode ids".to_string());
     }
 
-    let series = cache
-        .series(client, series_id)
-        .await
-        .map_err(|error| format!("series lookup failed: {error}"))?;
     Ok(DownloadPayload {
         kind: InstanceKind::Sonarr,
         instance: instance.name.clone(),
@@ -214,7 +167,7 @@ async fn map_sonarr_file(
             &episode_ids,
         ),
         media_id: series_id,
-        title: series.title,
+        title: series.title.clone(),
         episode_label: format_episode_label(&pairs),
         episode_ids,
         download_id: None,
@@ -225,15 +178,14 @@ async fn map_sonarr_file(
         languages: file.languages.clone(),
         media_info: file.media_info.clone(),
         quality_profile_id: series.quality_profile_id,
-        original_language: series.original_language,
+        original_language: series.original_language.clone(),
     })
 }
 
-async fn map_radarr_file(
+fn map_radarr_file(
     instance: &InstanceConfig,
-    client: &dyn ArrClient,
+    movie: &Movie,
     file: &MovieFile,
-    cache: &mut RadarrCache,
 ) -> Result<DownloadPayload, String> {
     if file.path.trim().is_empty() {
         return Err("empty path".to_string());
@@ -241,20 +193,19 @@ async fn map_radarr_file(
     if file.id <= 0 {
         return Err("missing file id".to_string());
     }
-    let movie_id = file
-        .movie_id
-        .filter(|id| *id > 0)
-        .ok_or_else(|| "missing movie id".to_string())?;
-    let movie = cache
-        .movie(client, movie_id)
-        .await
-        .map_err(|error| format!("movie lookup failed: {error}"))?;
+    if movie.id <= 0 {
+        return Err("missing movie id".to_string());
+    }
+    if file.movie_id.is_some_and(|id| id <= 0) {
+        return Err("invalid movie id".to_string());
+    }
+    let movie_id = movie.id;
     Ok(DownloadPayload {
         kind: InstanceKind::Radarr,
         instance: instance.name.clone(),
         item_key: make_item_key(&instance.name, InstanceKind::Radarr, movie_id, &[]),
         media_id: movie_id,
-        title: movie.title,
+        title: movie.title.clone(),
         episode_label: None,
         episode_ids: Vec::new(),
         download_id: None,
@@ -265,7 +216,7 @@ async fn map_radarr_file(
         languages: file.languages.clone(),
         media_info: file.media_info.clone(),
         quality_profile_id: movie.quality_profile_id,
-        original_language: movie.original_language,
+        original_language: movie.original_language.clone(),
     })
 }
 
@@ -294,6 +245,24 @@ async fn queue_payload(
     }
 }
 
+fn record_read_error(
+    report: &mut LibraryInstanceReport,
+    instance: &InstanceConfig,
+    redactor: &RedactSet,
+    context: &str,
+    error: &ArrError,
+) {
+    let message = redact(&format!("{context}: {error}"), redactor);
+    tracing::warn!(
+        instance = %instance.name,
+        error = %message,
+        "library scan read failed"
+    );
+    if report.error.is_none() {
+        report.error = Some(message);
+    }
+}
+
 async fn scan_sonarr_instance(
     engine: &Engine,
     redactor: &RedactSet,
@@ -302,23 +271,46 @@ async fn scan_sonarr_instance(
     now_ms: i64,
     report: &mut LibraryInstanceReport,
 ) -> Result<(), ArrError> {
-    let files = client.episode_files().await?;
+    let series_list = client.all_series().await?;
     let mut cache = SonarrCache::default();
-    for file in files {
-        report.scanned += 1;
-        match map_sonarr_file(instance, client, &file, &mut cache).await {
-            Ok(payload) => {
-                queue_payload(engine, redactor, instance, &payload, now_ms, report).await
-            }
-            Err(message) => {
-                report.failed += 1;
-                let message = redact(&message, redactor);
-                tracing::warn!(
-                    instance = %instance.name,
-                    file_id = file.id,
-                    error = %message,
-                    "library scan skipped malformed file"
+    for series in series_list {
+        if series.id <= 0 {
+            report.failed += 1;
+            tracing::warn!(
+                instance = %instance.name,
+                "library scan skipped series with invalid id"
+            );
+            continue;
+        }
+        let files = match client.episode_files(series.id).await {
+            Ok(files) => files,
+            Err(error) => {
+                record_read_error(
+                    report,
+                    instance,
+                    redactor,
+                    &format!("episode file list failed for series {}", series.id),
+                    &error,
                 );
+                continue;
+            }
+        };
+        for file in files {
+            report.scanned += 1;
+            match map_sonarr_file(instance, client, &series, &file, &mut cache).await {
+                Ok(payload) => {
+                    queue_payload(engine, redactor, instance, &payload, now_ms, report).await
+                }
+                Err(message) => {
+                    report.failed += 1;
+                    let message = redact(&message, redactor);
+                    tracing::warn!(
+                        instance = %instance.name,
+                        file_id = file.id,
+                        error = %message,
+                        "library scan skipped malformed file"
+                    );
+                }
             }
         }
     }
@@ -333,23 +325,48 @@ async fn scan_radarr_instance(
     now_ms: i64,
     report: &mut LibraryInstanceReport,
 ) -> Result<(), ArrError> {
-    let files = client.movie_files().await?;
-    let mut cache = RadarrCache::default();
-    for file in files {
-        report.scanned += 1;
-        match map_radarr_file(instance, client, &file, &mut cache).await {
-            Ok(payload) => {
-                queue_payload(engine, redactor, instance, &payload, now_ms, report).await
-            }
-            Err(message) => {
-                report.failed += 1;
-                let message = redact(&message, redactor);
-                tracing::warn!(
-                    instance = %instance.name,
-                    file_id = file.id,
-                    error = %message,
-                    "library scan skipped malformed file"
+    let movies = client.all_movies().await?;
+    for movie in movies {
+        if movie.id <= 0 {
+            report.failed += 1;
+            tracing::warn!(
+                instance = %instance.name,
+                "library scan skipped movie with invalid id"
+            );
+            continue;
+        }
+        if movie.movie_file_id.filter(|id| *id > 0).is_none() {
+            continue;
+        }
+        let files = match client.movie_files(movie.id).await {
+            Ok(files) => files,
+            Err(error) => {
+                record_read_error(
+                    report,
+                    instance,
+                    redactor,
+                    &format!("movie file list failed for movie {}", movie.id),
+                    &error,
                 );
+                continue;
+            }
+        };
+        for file in files {
+            report.scanned += 1;
+            match map_radarr_file(instance, &movie, &file) {
+                Ok(payload) => {
+                    queue_payload(engine, redactor, instance, &payload, now_ms, report).await
+                }
+                Err(message) => {
+                    report.failed += 1;
+                    let message = redact(&message, redactor);
+                    tracing::warn!(
+                        instance = %instance.name,
+                        file_id = file.id,
+                        error = %message,
+                        "library scan skipped malformed file"
+                    );
+                }
             }
         }
     }

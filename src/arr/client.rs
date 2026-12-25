@@ -30,10 +30,16 @@ pub trait ArrClient: Send + Sync {
     async fn episodes_for_series(&self, series_id: i64) -> Result<Vec<Episode>, ArrError>;
     async fn episode_file(&self, id: i64) -> Result<EpisodeFile, ArrError>;
     async fn movie_file(&self, id: i64) -> Result<MovieFile, ArrError>;
-    async fn episode_files(&self) -> Result<Vec<EpisodeFile>, ArrError> {
+    async fn all_series(&self) -> Result<Vec<Series>, ArrError> {
+        Err(ArrError::unsupported("all_series"))
+    }
+    async fn all_movies(&self) -> Result<Vec<Movie>, ArrError> {
+        Err(ArrError::unsupported("all_movies"))
+    }
+    async fn episode_files(&self, _series_id: i64) -> Result<Vec<EpisodeFile>, ArrError> {
         Err(ArrError::unsupported("episode_files"))
     }
-    async fn movie_files(&self) -> Result<Vec<MovieFile>, ArrError> {
+    async fn movie_files(&self, _movie_id: i64) -> Result<Vec<MovieFile>, ArrError> {
         Err(ArrError::unsupported("movie_files"))
     }
     async fn history(&self, query: &HistoryQuery) -> Result<HistoryPage, ArrError>;
@@ -516,14 +522,28 @@ impl ArrClient for HttpArrClient {
             .await
     }
 
-    async fn episode_files(&self) -> Result<Vec<EpisodeFile>, ArrError> {
-        self.get_list_or_single("/episodefile", "GET /episodefile")
-            .await
+    async fn all_series(&self) -> Result<Vec<Series>, ArrError> {
+        self.get_list_or_single("/series", "GET /series").await
     }
 
-    async fn movie_files(&self) -> Result<Vec<MovieFile>, ArrError> {
-        self.get_list_or_single("/moviefile", "GET /moviefile")
-            .await
+    async fn all_movies(&self) -> Result<Vec<Movie>, ArrError> {
+        self.get_list_or_single("/movie", "GET /movie").await
+    }
+
+    async fn episode_files(&self, series_id: i64) -> Result<Vec<EpisodeFile>, ArrError> {
+        self.get_list_or_single(
+            &format!("/episodefile?seriesId={series_id}"),
+            "GET /episodefile?seriesId=",
+        )
+        .await
+    }
+
+    async fn movie_files(&self, movie_id: i64) -> Result<Vec<MovieFile>, ArrError> {
+        self.get_list_or_single(
+            &format!("/moviefile?movieId={movie_id}"),
+            "GET /moviefile?movieId=",
+        )
+        .await
     }
 
     async fn history(&self, query: &HistoryQuery) -> Result<HistoryPage, ArrError> {

@@ -117,17 +117,38 @@ impl ArrClient for ScriptedArr {
     async fn movie_file(&self, _id: i64) -> Result<MovieFile, ArrError> {
         Ok(MovieFile::default())
     }
-    async fn episode_files(&self) -> Result<Vec<EpisodeFile>, ArrError> {
+    async fn all_series(&self) -> Result<Vec<Series>, ArrError> {
+        Ok(vec![Series {
+            id: 7,
+            title: "Test Show".to_string(),
+            ..Series::default()
+        }])
+    }
+    async fn all_movies(&self) -> Result<Vec<Movie>, ArrError> {
+        Ok(vec![Movie {
+            id: 9,
+            title: "Test Movie".to_string(),
+            movie_file_id: Some(88),
+            ..Movie::default()
+        }])
+    }
+    async fn episode_files(&self, series_id: i64) -> Result<Vec<EpisodeFile>, ArrError> {
         let state = self.state.lock().unwrap();
         if let Some(error) = &state.episode_files_error {
             return Err(error.clone());
         }
+        if series_id != 7 {
+            return Ok(Vec::new());
+        }
         Ok(state.episode_files.clone())
     }
-    async fn movie_files(&self) -> Result<Vec<MovieFile>, ArrError> {
+    async fn movie_files(&self, movie_id: i64) -> Result<Vec<MovieFile>, ArrError> {
         let state = self.state.lock().unwrap();
         if let Some(error) = &state.movie_files_error {
             return Err(error.clone());
+        }
+        if movie_id != 9 {
+            return Ok(Vec::new());
         }
         Ok(state.movie_files.clone())
     }

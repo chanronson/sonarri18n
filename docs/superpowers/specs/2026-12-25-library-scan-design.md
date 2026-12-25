@@ -21,8 +21,9 @@ instance file lists, creates or revives ledger items, queues them as
 ## 2. Goals
 
 - G1. Scan every configured Sonarr and Radarr instance on demand.
-- G2. Support Sonarr through `GET /api/v3/episodefile` and Radarr through
-  `GET /api/v3/moviefile`.
+- G2. Support Sonarr through `GET /api/v3/series` plus
+  `GET /api/v3/episodefile?seriesId=<id>`. Support Radarr through
+  `GET /api/v3/movie` plus `GET /api/v3/moviefile?movieId=<id>`.
 - G3. Create missing ledger items as `Pending`.
 - G4. Revive eligible existing ledger items to `Pending` without losing
   remediation attempt counts or download history links.
@@ -85,15 +86,21 @@ on-demand.
 
 ## 6. *arr API contracts
 
-Add two defaulted `ArrClient` methods:
+Add defaulted `ArrClient` methods:
 
-- `episode_files() -> Result<Vec<EpisodeFile>, ArrError>`:
-  `GET {v3_base}/episodefile`.
-- `movie_files() -> Result<Vec<MovieFile>, ArrError>`:
-  `GET {v3_base}/moviefile`.
+- `all_series() -> Result<Vec<Series>, ArrError>`: `GET {v3_base}/series`.
+- `all_movies() -> Result<Vec<Movie>, ArrError>`: `GET {v3_base}/movie`.
+- `episode_files(series_id) -> Result<Vec<EpisodeFile>, ArrError>`:
+  `GET {v3_base}/episodefile?seriesId=<series_id>`.
+- `movie_files(movie_id) -> Result<Vec<MovieFile>, ArrError>`:
+  `GET {v3_base}/moviefile?movieId=<movie_id>`.
 
-Both accept a JSON array, a single object, `null`, or an object with
-`records`/`items` arrays. `HttpArrClient` uses the existing read retry,
+The file list endpoints require a parent ID. Sonarr rejects `/episodefile`
+without `seriesId` or `episodeFileIds`. Radarr rejects `/moviefile`
+without `movieId` or `movieFileIds`.
+
+Each list read accepts a JSON array, a single object, `null`, or an object
+with `records`/`items` arrays. `HttpArrClient` uses the existing read retry,
 timeout, error mapping, and redaction rules. `HealthyArrClient` delegates
 and records each result.
 
@@ -111,48 +118,47 @@ Unknown response fields stay ignored. API response structs never use
 
 ### Sonarr
 
-For each `EpisodeFile`:
+1. Read all series with `all_series()`.
+2. For each series with a positive ID, read its files with
+   `episode_files(series.id)`.
+3. For each `EpisodeFile`:
+   - Read episode IDs from `episodes[]`.
+   - If IDs or season/episode pairs are absent, call
+     `episodes_for_series(series_id)` once per scan and match by
+     `episode_file_id` or season/episode number.
+   - Read the label from `episodes[]`, or from the looked-up episodes.
+   - Build a `DownloadPayload`:
+     - `kind = Sonarr`, `instance = instance.name`
+     - `media_id = series_id`
+     - `item_key = make_item_key(instance, Sonarr, series_id, &episode_ids)`
+     - `title = series.title`
+     - `episode_label = format_episode_label(pairs)`
+     - `episode_ids = episode_ids`
+     - `download_id = None`, `history_id = None`
+     - file ID, path, size, mtime, languages, and mediaInfo from the file
+     - quality profile ID and original language from the series
 
-1. Find `series_id` from the file. If absent, try `episode(id)` for an
-   episode in `episodes[]` and read its `series_id`.
-2. Read episode IDs from `episodes[]`. If absent, call
-   `episodes_for_series(series_id)` once per scan and select episodes whose
-   `episode_file_id` equals the file ID.
-3. Read series metadata with `series(series_id)`, cached per scan.
-4. Read season/episode pairs for the label from `episodes[]`, or from the
-   looked-up series episodes.
-5. Build a `DownloadPayload`:
-   - `kind = Sonarr`, `instance = instance.name`
-   - `media_id = series_id`
-   - `item_key = make_item_key(instance, Sonarr, series_id, &episode_ids)`
-   - `title = series.title`, else empty
-   - `episode_label = format_episode_label(pairs)`
-   - `episode_ids = episode_ids`
-   - `download_id = None`, `history_id = None`
-   - file ID, path, size, mtime, languages, and mediaInfo from the file
-   - quality profile ID and original language from the series
-
-Skip a file and increment `failed` when the path is empty, the series ID or
-episode IDs cannot be resolved, or the series metadata read fails.
+Skip a file and increment `failed` when the path is empty or non-positive
+IDs invalidate the file, series, or episode IDs.
 
 ### Radarr
 
-For each `MovieFile`:
-
-1. Read `movie_id` from the file.
-2. Read movie metadata with `movie(movie_id)`, cached per scan.
-3. Build a `DownloadPayload`:
+1. Read all movies with `all_movies()`.
+2. For each movie with a positive ID and a positive `movie_file_id`, read
+   its files with `movie_files(movie.id)`.
+3. For each `MovieFile`, build a `DownloadPayload`:
    - `kind = Radarr`, `instance = instance.name`
    - `media_id = movie_id`
    - `item_key = make_item_key(instance, Radarr, movie_id, &[])`
-   - `title = movie.title`, else empty
+   - `title = movie.title`
    - `episode_label = None`, `episode_ids = []`
    - `download_id = None`, `history_id = None`
    - file ID, path, size, mtime, languages, and mediaInfo from the file
    - quality profile ID and original language from the movie
 
-Skip a file and increment `failed` when the path is empty, the movie ID is
-absent, or movie metadata read fails.
+Skip a file and increment `failed` when the path is empty or non-positive
+IDs invalidate the file, movie, or movie file ID. Skip movies without a
+file.
 
 ## 8. Ledger create and revive rules
 
@@ -282,8 +288,9 @@ GUI additions:
 
 ## 12. Testing and verification
 
-- Wiremock tests for `GET /episodefile` and `GET /moviefile` including
-  arrays, envelopes, and tolerant fields.
+- Wiremock tests for `GET /series`, `GET /movie`,
+  `GET /episodefile?seriesId=`, and `GET /moviefile?movieId=` including
+  query parameters, arrays, envelopes, and tolerant fields.
 - Pure mapping tests for Sonarr and Radarr payloads and skip cases.
 - Ledger tests: create, unchanged `Pending`, unchanged `DonePass`, unchanged
   busy lease, revive `DoneManual`/`DoneGone`/terminal rows, changed

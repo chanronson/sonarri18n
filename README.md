@@ -569,8 +569,10 @@ The handled-item memory does not survive a restart.
 The GUI header has a `Scan library` button.
 It calls `POST /api/library/scan` with a valid session and CSRF header.
 The endpoint returns `202` with scan counts and per-instance results.
-The scan reads `GET /api/v3/episodefile` for each Sonarr instance.
-It reads `GET /api/v3/moviefile` for each Radarr instance.
+The scan reads `GET /api/v3/series` to list Sonarr series.
+It reads `GET /api/v3/episodefile?seriesId=<id>` for each series.
+It reads `GET /api/v3/movie` to list Radarr movies.
+It reads `GET /api/v3/moviefile?movieId=<id>` for each movie with a file.
 It creates missing ledger items as `Pending`.
 It revives eligible existing items as `Pending`.
 It keeps `remediation_attempts`, `download_id`, and `history_id` on revival.

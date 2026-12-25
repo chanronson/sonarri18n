@@ -397,14 +397,26 @@ impl ArrClient for HealthyArrClient {
         result
     }
 
-    async fn episode_files(&self) -> Result<Vec<EpisodeFile>, ArrError> {
-        let result = self.inner.episode_files().await;
+    async fn all_series(&self) -> Result<Vec<Series>, ArrError> {
+        let result = self.inner.all_series().await;
         self.record(&result);
         result
     }
 
-    async fn movie_files(&self) -> Result<Vec<MovieFile>, ArrError> {
-        let result = self.inner.movie_files().await;
+    async fn all_movies(&self) -> Result<Vec<Movie>, ArrError> {
+        let result = self.inner.all_movies().await;
+        self.record(&result);
+        result
+    }
+
+    async fn episode_files(&self, series_id: i64) -> Result<Vec<EpisodeFile>, ArrError> {
+        let result = self.inner.episode_files(series_id).await;
+        self.record(&result);
+        result
+    }
+
+    async fn movie_files(&self, movie_id: i64) -> Result<Vec<MovieFile>, ArrError> {
+        let result = self.inner.movie_files(movie_id).await;
         self.record(&result);
         result
     }
