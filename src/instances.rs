@@ -112,6 +112,29 @@ impl InstanceManager {
             .collect()
     }
 
+    pub fn config(&self, name: &str) -> Option<InstanceConfig> {
+        self.get(name).map(|entry| entry.config.clone())
+    }
+
+    /// Inserts an entry backed by an already-constructed client. Used by
+    /// `Engine::new` to preserve test-supplied or pre-wrapped clients.
+    pub(crate) fn insert_existing_client(
+        &self,
+        config: InstanceConfig,
+        client: Arc<dyn ArrClient>,
+    ) -> Arc<InstanceEntry> {
+        let entry = Arc::new(InstanceEntry {
+            config: config.clone(),
+            api_key: String::new(),
+            client,
+        });
+        self.entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(config.name, entry.clone());
+        entry
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<InstanceEntry>> {
         self.entries
             .read()

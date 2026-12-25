@@ -20,6 +20,7 @@ use crate::hydra::{
     release_push_for, select_candidate, ExcludedCandidates, HydraClient, HydraEndpoint, HydraError,
     HydraQuery,
 };
+use crate::instances::InstanceManager;
 use crate::lang::{
     language_map_from_entries, language_matches, normalise_language, ChineseFamily, LangCode,
     LanguageMap, MatchClass,
@@ -949,7 +950,7 @@ pub struct Engine {
     store: Arc<Store>,
     config: Arc<Config>,
     probe: Arc<ProbeService>,
-    arr_clients: HashMap<String, Arc<dyn ArrClient>>,
+    instances: Arc<InstanceManager>,
     caches: Arc<Mutex<InstanceCaches>>,
     health_registry: Option<Arc<HealthRegistry>>,
     hydra: Option<Arc<HydraClient>>,
@@ -997,6 +998,17 @@ impl Engine {
         self
     }
 
+    /// Replaces the runtime instance manager owned by the engine (§5).
+    pub fn with_instance_manager(mut self, manager: Arc<InstanceManager>) -> Self {
+        self.instances = manager;
+        self
+    }
+
+    /// Returns the shared runtime instance manager handle (§5).
+    pub fn instance_manager(&self) -> Arc<InstanceManager> {
+        self.instances.clone()
+    }
+
     pub fn health_registry(&self) -> Option<&Arc<HealthRegistry>> {
         self.health_registry.as_ref()
     }
@@ -1022,11 +1034,26 @@ impl Engine {
         probe: Arc<ProbeService>,
         arr_clients: HashMap<String, Arc<dyn ArrClient>>,
     ) -> Result<Self, EngineError> {
+        let instances = InstanceManager::new(
+            Arc::new(HealthRegistry::new(&[])),
+            Arc::new(RedactSet::empty()),
+        );
+        for instance in &config.instances {
+            if let Some(client) = arr_clients.get(&instance.name).cloned() {
+                instances.insert_existing_client(instance.clone(), client);
+            } else {
+                tracing::warn!(
+                    instance = %instance.name,
+                    "no arr client configured; using empty derivation cache"
+                );
+            }
+        }
+
         let family = config.language.chinese_family;
         let mut caches = InstanceCaches::default();
 
-        for instance in &config.instances {
-            let Some(client) = arr_clients.get(&instance.name) else {
+        for instance in instances.configs() {
+            let Some(client) = instances.client(&instance.name) else {
                 tracing::warn!(
                     instance = %instance.name,
                     "no arr client configured; using empty derivation cache"
@@ -1093,7 +1120,7 @@ impl Engine {
             store,
             config,
             probe,
-            arr_clients,
+            instances,
             caches: Arc::new(Mutex::new(caches)),
             health_registry: None,
             hydra: None,
@@ -1103,7 +1130,7 @@ impl Engine {
         // Boot load succeeded for an instance: revive terminal Unknowns a
         // previous run stamped cache_incomplete while its cache was down.
         let now_ms = chrono::Utc::now().timestamp_millis();
-        for instance in &engine.config.instances {
+        for instance in engine.instances.configs() {
             if engine.cache_complete(&instance.name) {
                 if let Err(error) = engine
                     .revive_cache_incomplete_unknowns(&instance.name, now_ms)
@@ -1202,7 +1229,7 @@ impl Engine {
 
     pub async fn refresh_instance_cache_at(&self, instance: &str, now_ms: i64) -> bool {
         let was_complete = self.cache_complete(instance);
-        let Some(client) = self.arr_clients.get(instance).cloned() else {
+        let Some(client) = self.instances.client(instance) else {
             self.caches.lock().unwrap().complete.remove(instance);
             return false;
         };
@@ -1219,6 +1246,36 @@ impl Engine {
             }
         }
         complete
+    }
+
+    /// Drops all cached derivation metadata for one instance.
+    pub fn forget_instance_cache(&self, name: &str) {
+        let mut guard = self.caches.lock().unwrap();
+        guard.language_maps.remove(name);
+        guard.quality_profiles.remove(name);
+        guard.custom_formats.remove(name);
+        guard.complete.remove(name);
+    }
+
+    /// Clears one instance's cache entry and reloads languages, profiles,
+    /// and custom formats through the runtime manager client. The instance
+    /// is marked complete only when all three loads succeed.
+    pub async fn reload_instance_cache(&self, name: &str, now_ms: i64) {
+        let was_complete = self.cache_complete(name);
+        self.forget_instance_cache(name);
+        let Some(client) = self.instances.client(name) else {
+            tracing::warn!(instance = %name, "cache reload: no arr client configured");
+            return;
+        };
+        let languages = client.languages().await;
+        let profiles = client.quality_profiles().await;
+        let formats = client.custom_formats().await;
+        let complete = self.apply_refresh_results(name, languages, profiles, formats);
+        if complete && !was_complete {
+            if let Err(error) = self.revive_cache_incomplete_unknowns(name, now_ms).await {
+                tracing::warn!(instance = %name, error = %error, "cache revival failed");
+            }
+        }
     }
 
     /// Revives terminal cache-caused Unknowns for one instance. Each
@@ -1274,8 +1331,7 @@ impl Engine {
     /// unresolved profile id is an error — never a profile-less guess.
     async fn rederive_for_item(&self, item: &ItemRow) -> Result<DerivationResult, EngineError> {
         let instance = self
-            .config
-            .instance_by_name(&item.instance)
+            .instance_config(&item.instance)
             .ok_or_else(|| EngineError::UnknownInstance(item.instance.clone()))?;
         if !self.cache_complete(&item.instance) {
             return Err(EngineError::Invalid(format!(
@@ -1348,7 +1404,7 @@ impl Engine {
             &formats,
             &language_map,
             &self.config,
-            instance,
+            &instance,
             &live.overrides,
         ))
     }
@@ -1488,10 +1544,9 @@ impl Engine {
         now_ms: i64,
     ) -> Result<ProcessResult, EngineError> {
         let instance = self
-            .config
-            .instance_by_name(&payload.instance)
+            .instance_config(&payload.instance)
             .ok_or_else(|| EngineError::UnknownInstance(payload.instance.clone()))?;
-        if !self.arr_clients.contains_key(&payload.instance) {
+        if self.instances.client(&payload.instance).is_none() {
             return Err(EngineError::MissingArrClient(payload.instance.clone()));
         }
         // Webhook-only deployments get no sweep-start refresh: retry an
@@ -1546,7 +1601,7 @@ impl Engine {
                 &formats,
                 &language_map,
                 &self.config,
-                instance,
+                &instance,
                 &live.overrides,
             )
         } else {
@@ -1555,7 +1610,7 @@ impl Engine {
                 check_mode: resolve_check_mode_with_live(
                     &input,
                     &self.config,
-                    instance,
+                    &instance,
                     &live.overrides,
                 ),
             }
@@ -2134,10 +2189,13 @@ impl Engine {
         Ok(())
     }
 
+    fn instance_config(&self, instance: &str) -> Option<InstanceConfig> {
+        self.instances.config(instance)
+    }
+
     fn arr_client(&self, instance: &str) -> Result<Arc<dyn ArrClient>, EngineError> {
-        self.arr_clients
-            .get(instance)
-            .cloned()
+        self.instances
+            .client(instance)
             .ok_or_else(|| EngineError::MissingArrClient(instance.to_string()))
     }
 
@@ -3777,7 +3835,7 @@ impl Engine {
                     error = %error,
                     "GUI re-derivation incomplete; failing closed"
                 );
-                if let Some(instance) = self.config.instance_by_name(&item.instance) {
+                if let Some(instance) = self.instance_config(&item.instance) {
                     let input = DerivationInput {
                         kind: item.kind,
                         media_id: item.media_id,
@@ -3790,7 +3848,7 @@ impl Engine {
                     item.check_mode = resolve_check_mode_with_live(
                         &input,
                         &self.config,
-                        instance,
+                        &instance,
                         &live.overrides,
                     );
                 }

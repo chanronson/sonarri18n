@@ -92,7 +92,6 @@ pub struct Poller {
     store: Arc<Store>,
     engine: Arc<Engine>,
     config: Arc<Config>,
-    arr_clients: HashMap<String, Arc<dyn ArrClient>>,
     health: Arc<HealthRegistry>,
     notify: Arc<NotifyService>,
     queue: ProcessResultQueue,
@@ -104,7 +103,7 @@ impl Poller {
         store: Arc<Store>,
         engine: Arc<Engine>,
         config: Arc<Config>,
-        arr_clients: HashMap<String, Arc<dyn ArrClient>>,
+        _arr_clients: HashMap<String, Arc<dyn ArrClient>>,
         health: Arc<HealthRegistry>,
         notify: Arc<NotifyService>,
     ) -> Self {
@@ -112,7 +111,6 @@ impl Poller {
             store,
             engine,
             config,
-            arr_clients,
             health,
             notify,
             queue: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -141,12 +139,13 @@ impl Poller {
     pub async fn sweep_once(&self, now_ms: i64) -> Result<SweepReport, PollerError> {
         let mut report = SweepReport::default();
         let mut any_swept = false;
-        for instance in &self.config.instances {
+        let manager = self.engine.instance_manager();
+        for instance in manager.configs() {
             if !self.health.is_backoff_due(&instance.name, now_ms) {
                 tracing::debug!(instance = %instance.name, "poll sweep skipped: health backoff not due");
                 continue;
             }
-            let Some(client) = self.arr_clients.get(&instance.name) else {
+            let Some(client) = manager.client(&instance.name) else {
                 continue;
             };
             any_swept = true;
@@ -173,7 +172,7 @@ impl Poller {
                 report.errors.push(format!("{}: {error}", instance.name));
                 report.failed_instances.push(instance.name.clone());
             };
-            match self.ingest_instance(instance, client, now_ms).await {
+            match self.ingest_instance(&instance, &client, now_ms).await {
                 Ok((ingested, processed_ingest)) => {
                     report.ingested += ingested;
                     report.processed += processed_ingest;
@@ -183,7 +182,7 @@ impl Poller {
                     continue;
                 }
             }
-            match self.reconcile_instance(instance, client, now_ms).await {
+            match self.reconcile_instance(&instance, &client, now_ms).await {
                 Ok(reconciled) => report.reconciled += reconciled,
                 Err(error) => {
                     record_failure(&mut report, &error);

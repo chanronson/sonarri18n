@@ -1409,7 +1409,11 @@ async fn poller_silent_degraded_recovery_refreshes_at_sweep_start_and_revives_un
 
 #[tokio::test]
 async fn poller_pagination_cap_failure_is_isolated_per_instance() {
-    let env = Env::new(ENG_AUDIO, false, vec![sonarr_instance(), radarr_instance()]).await;
+    // Manager configs are sorted by instance name: this Sonarr name orders
+    // before radarr-main, matching the sweep phase order below.
+    let mut sonarr = sonarr_instance();
+    sonarr.name = "a-sonarr-main".to_string();
+    let env = Env::new(ENG_AUDIO, false, vec![sonarr, radarr_instance()]).await;
     // Sonarr (first) consumes exactly the 1000-page budget and fails;
     // radarr then ingests from the normal page map in the same sweep.
     let records: Vec<HistoryRecord> = (1..=100).map(grab_record).collect();
@@ -1430,12 +1434,12 @@ async fn poller_pagination_cap_failure_is_isolated_per_instance() {
     });
 
     let report = env.poller.sweep_once(NOW).await.unwrap();
-    assert_eq!(report.failed_instances, vec!["sonarr-main".to_string()]);
+    assert_eq!(report.failed_instances, vec!["a-sonarr-main".to_string()]);
     assert!(report.errors[0].contains("exceeded 1000 pages"));
     assert_eq!(report.ingested, 1, "radarr ingests in the same sweep");
     assert!(
         env.store
-            .get_meta("last_poll_cursor.sonarr-main")
+            .get_meta("last_poll_cursor.a-sonarr-main")
             .await
             .unwrap()
             .is_none(),
