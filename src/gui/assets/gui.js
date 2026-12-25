@@ -540,6 +540,12 @@
     return true;
   }
 
+  async function refreshDetailIfSelected(itemKey) {
+    if (state.selectedItemKey === itemKey) {
+      await loadDetail(itemKey, true);
+    }
+  }
+
   function renderDetail(data) {
     const item = data.item;
     if (!item) {
@@ -933,7 +939,7 @@
           method: "POST",
         });
         setText(dom.detailNotice, notificationSummary("Re-check complete.", data.notifications));
-        await loadDetail(key, true);
+        await refreshDetailIfSelected(key);
         await loadItems();
       } catch (error) {
         if (error.status !== 401) {
@@ -968,7 +974,7 @@
           dom.detailNotice,
           notificationSummary("Force remediation complete.", data.notifications),
         );
-        await loadDetail(key, true);
+        await refreshDetailIfSelected(key);
         await loadItems();
       } catch (error) {
         if (error.status !== 401) {
@@ -1031,7 +1037,7 @@
           dom.detailNotice,
           `Delete file outcome: ${outcome}${message ? ` — ${message}` : ""}`,
         );
-        await loadDetail(key, true);
+        await refreshDetailIfSelected(key);
         await loadItems();
       } catch (error) {
         if (error.status !== 401) {

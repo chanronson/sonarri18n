@@ -134,3 +134,25 @@ fn detail_race_guard_and_delete_dialog_use_rendered_item() {
         "delete dialog must not use a stale list title"
     );
 }
+
+#[test]
+fn action_response_refresh_only_when_item_still_selected() {
+    let js = asset("gui.js");
+    assert!(
+        js.contains("async function refreshDetailIfSelected(itemKey)"),
+        "gui.js must guard action-response detail refresh"
+    );
+    assert!(
+        js.contains("if (state.selectedItemKey === itemKey) {"),
+        "action refresh must check the current selection"
+    );
+    assert_eq!(
+        js.matches("await refreshDetailIfSelected(key);").count(),
+        3,
+        "recheck, force, and delete action responses must use the guarded refresh"
+    );
+    assert!(
+        !js.contains("await loadDetail(key, true);"),
+        "action responses must not bypass the selection guard"
+    );
+}
