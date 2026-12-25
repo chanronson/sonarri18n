@@ -149,6 +149,16 @@ label {
   color: var(--muted);
 }
 
+.notice.ok {
+  color: var(--ok);
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
 .login-view {
   min-height: 100vh;
   display: grid;

@@ -28,10 +28,56 @@ fn index_has_login_form_and_tabs() {
         let needle = format!("id=\"{id}\"");
         assert!(html.contains(&needle), "index.html must contain {needle}");
     }
-    for label in ["Overview", "Items", "Overrides", "Actions"] {
+    for label in ["Overview", "Instances", "Items", "Overrides", "Actions"] {
         assert!(
             html.contains(label),
             "index.html must contain tab label {label:?}"
+        );
+    }
+}
+
+#[test]
+fn index_has_instances_view_and_form() {
+    let html = asset("index.html");
+    let required_ids = [
+        "instances-view",
+        "instance-form",
+        "instance-name",
+        "instance-kind",
+        "instance-base-url",
+        "instance-url-base",
+        "instance-api-key",
+        "instance-default-languages",
+        "instance-check-mode",
+        "instance-test-btn",
+        "instance-save-btn",
+        "instance-delete-confirm-btn",
+    ];
+    for id in required_ids {
+        let needle = format!("id=\"{id}\"");
+        assert!(html.contains(&needle), "index.html must contain {needle}");
+    }
+    assert!(
+        html.contains("type=\"password\""),
+        "instance API key input must be a password input"
+    );
+    assert!(
+        html.contains("data-tab=\"instances\""),
+        "index.html must contain the Instances tab button"
+    );
+    assert!(
+        html.contains("data-panel=\"instances\""),
+        "index.html must contain the Instances tab panel"
+    );
+}
+
+#[test]
+fn js_requests_instance_routes() {
+    let js = asset("gui.js");
+    for route in ["/api/instances", "/test"] {
+        assert!(
+            js.contains(route),
+            "gui.js must reference instance API route {route:?}"
         );
     }
 }

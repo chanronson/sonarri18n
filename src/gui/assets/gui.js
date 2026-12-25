@@ -35,6 +35,28 @@
     instancesGrid: document.getElementById("instances-grid"),
     countsGrid: document.getElementById("counts-grid"),
     overviewActionsTbody: document.getElementById("overview-actions-tbody"),
+    instancesTbody: document.getElementById("instances-tbody"),
+    instanceForm: document.getElementById("instance-form"),
+    instanceFormTitle: document.getElementById("instance-form-title"),
+    instanceName: document.getElementById("instance-name"),
+    instanceKind: document.getElementById("instance-kind"),
+    instanceBaseUrl: document.getElementById("instance-base-url"),
+    instanceUrlBase: document.getElementById("instance-url-base"),
+    instanceApiKey: document.getElementById("instance-api-key"),
+    instanceDefaultLanguages: document.getElementById("instance-default-languages"),
+    instanceCheckMode: document.getElementById("instance-check-mode"),
+    instanceTestBtn: document.getElementById("instance-test-btn"),
+    instanceSaveBtn: document.getElementById("instance-save-btn"),
+    instanceResetBtn: document.getElementById("instance-reset-btn"),
+    instanceTestResult: document.getElementById("instance-test-result"),
+    instanceFormError: document.getElementById("instance-form-error"),
+    instanceDeleteDialog: document.getElementById("instance-delete-dialog"),
+    instanceDeleteDialogForm: document.getElementById("instance-delete-dialog-form"),
+    instanceDeleteDialogText: document.getElementById("instance-delete-dialog-text"),
+    instanceDeleteDialogError: document.getElementById("instance-delete-dialog-error"),
+    instanceDeleteConfirmInput: document.getElementById("instance-delete-confirm-input"),
+    instanceDeleteConfirmBtn: document.getElementById("instance-delete-confirm-btn"),
+    instanceDeleteCancelBtn: document.getElementById("instance-delete-cancel-btn"),
     itemsFilterForm: document.getElementById("items-filter-form"),
     filterInstance: document.getElementById("filter-instance"),
     filterState: document.getElementById("filter-state"),
@@ -89,6 +111,8 @@
     detailItem: null,
     detailRequestId: 0,
     pendingDeleteKey: null,
+    editingInstanceName: null,
+    pendingDeleteInstance: null,
     itemsOffset: 0,
     refreshTimer: null,
     refreshing: false,
@@ -232,6 +256,8 @@
     setText(dom.loginError, message || "");
     dom.loginPassword.value = "";
     closeDeleteDialog();
+    closeInstanceDeleteDialog();
+    resetInstanceForm();
     hideDetail();
     clearBanner();
     setText(dom.pollStatus, "");
@@ -295,6 +321,8 @@
     try {
       if (state.activeTab === "overview") {
         await loadOverview();
+      } else if (state.activeTab === "instances") {
+        await loadInstances();
       } else if (state.activeTab === "items") {
         await loadItems();
         if (state.selectedItemKey) {
@@ -315,7 +343,7 @@
   }
 
   async function switchTab(tab) {
-    if (!["overview", "items", "overrides", "actions"].includes(tab)) {
+    if (!["overview", "instances", "items", "overrides", "actions"].includes(tab)) {
       return;
     }
     state.activeTab = tab;
@@ -424,6 +452,214 @@
       return row;
     });
     dom.overviewActionsTbody.replaceChildren(...rows);
+  }
+
+  async function loadInstances() {
+    const data = await api("/api/instances");
+    renderInstances(data);
+  }
+
+  function renderInstances(data) {
+    const instances = Array.isArray(data.instances) ? data.instances : [];
+    if (instances.length === 0) {
+      emptyTable(dom.instancesTbody, 6, "No configured instances.");
+      return;
+    }
+    const rows = instances.map((instance) => {
+      const row = document.createElement("tr");
+      row.appendChild(td(instance.name));
+      row.appendChild(td(instance.kind));
+      row.appendChild(td(instance.base_url));
+      const healthCell = document.createElement("td");
+      healthCell.appendChild(
+        make(
+          "span",
+          `badge ${instance.health === "ok" ? "ok" : "unreachable"}`,
+          instance.health,
+        ),
+      );
+      row.appendChild(healthCell);
+      row.appendChild(td(instance.api_key_set ? "yes" : "no"));
+      const actionsCell = document.createElement("td");
+      const actions = make("div", "row-actions");
+      const editButton = make("button", "", "Edit");
+      editButton.type = "button";
+      editButton.addEventListener("click", () => {
+        editInstance(instance);
+      });
+      const deleteButton = make("button", "danger", "Delete");
+      deleteButton.type = "button";
+      deleteButton.addEventListener("click", () => {
+        openInstanceDeleteDialog(instance.name);
+      });
+      actions.append(editButton, deleteButton);
+      actionsCell.appendChild(actions);
+      row.appendChild(actionsCell);
+      return row;
+    });
+    dom.instancesTbody.replaceChildren(...rows);
+  }
+
+  function parseLanguageList(raw) {
+    return raw
+      .split(",")
+      .map((code) => code.trim())
+      .filter((code) => code.length > 0);
+  }
+
+  function buildInstancePayload(includeName) {
+    const payload = {
+      kind: dom.instanceKind.value,
+      base_url: dom.instanceBaseUrl.value.trim(),
+      url_base: dom.instanceUrlBase.value.trim(),
+    };
+    const name = dom.instanceName.value.trim();
+    if (includeName && name) {
+      payload.name = name;
+    }
+    const apiKey = dom.instanceApiKey.value;
+    if (apiKey) {
+      payload.api_key = apiKey;
+    }
+    const languages = parseLanguageList(dom.instanceDefaultLanguages.value);
+    if (languages.length > 0) {
+      payload.default_languages = languages;
+    }
+    const checkMode = dom.instanceCheckMode.value;
+    if (checkMode) {
+      payload.check_mode = checkMode;
+    }
+    return payload;
+  }
+
+  function setInstanceTestResult(ok, message) {
+    dom.instanceTestResult.className = ok === null ? "notice" : ok ? "notice ok" : "notice error";
+    setText(dom.instanceTestResult, message);
+  }
+
+  function resetInstanceForm() {
+    state.editingInstanceName = null;
+    dom.instanceForm.reset();
+    dom.instanceName.disabled = false;
+    dom.instanceApiKey.placeholder = "";
+    setText(dom.instanceFormTitle, "Add instance");
+    setText(dom.instanceFormError, "");
+    setInstanceTestResult(null, "");
+  }
+
+  function editInstance(instance) {
+    state.editingInstanceName = instance.name;
+    dom.instanceName.value = instance.name;
+    dom.instanceName.disabled = true;
+    dom.instanceKind.value = instance.kind;
+    dom.instanceBaseUrl.value = instance.base_url;
+    dom.instanceUrlBase.value = instance.url_base || "";
+    dom.instanceApiKey.value = "";
+    dom.instanceApiKey.placeholder = "leave blank to keep key";
+    dom.instanceDefaultLanguages.value = Array.isArray(instance.default_languages)
+      ? instance.default_languages.join(", ")
+      : "";
+    dom.instanceCheckMode.value = instance.check_mode || "";
+    setText(dom.instanceFormTitle, `Edit instance: ${instance.name}`);
+    setText(dom.instanceFormError, "");
+    setInstanceTestResult(null, "");
+  }
+
+  async function testInstance() {
+    clearBanner();
+    setText(dom.instanceFormError, "");
+    dom.instanceTestBtn.disabled = true;
+    setInstanceTestResult(null, "Testing connection...");
+    try {
+      const data = await api("/api/instances/test", {
+        method: "POST",
+        body: buildInstancePayload(true),
+      });
+      if (data && data.ok) {
+        const appName = data.app_name ? ` (${data.app_name})` : "";
+        setInstanceTestResult(
+          true,
+          `Connection OK${appName}: version ${data.version || "unknown"}`,
+        );
+      } else {
+        const detail = data && data.error ? data.error : "unknown error";
+        setInstanceTestResult(false, `Connection failed: ${detail}`);
+      }
+    } catch (error) {
+      if (error.status !== 401) {
+        setInstanceTestResult(false, error.message || "Connection test failed");
+      }
+    } finally {
+      dom.instanceTestBtn.disabled = false;
+    }
+  }
+
+  async function saveInstance() {
+    clearBanner();
+    setText(dom.instanceFormError, "");
+    const editing = state.editingInstanceName;
+    const payload = buildInstancePayload(true);
+    if (!editing) {
+      if (!payload.name) {
+        setText(dom.instanceFormError, "Name is required.");
+        return;
+      }
+      if (!payload.base_url) {
+        setText(dom.instanceFormError, "Base URL is required.");
+        return;
+      }
+      if (!payload.api_key) {
+        setText(dom.instanceFormError, "API key is required.");
+        return;
+      }
+    }
+    dom.instanceSaveBtn.disabled = true;
+    try {
+      if (editing) {
+        await api(`/api/instances/${encodeURIComponent(editing)}`, {
+          method: "PUT",
+          body: payload,
+        });
+      } else {
+        await api("/api/instances", { method: "POST", body: payload });
+      }
+      resetInstanceForm();
+      await loadInstances();
+    } catch (error) {
+      if (error.status !== 401) {
+        setText(dom.instanceFormError, error.message || "Failed to save instance");
+      }
+    } finally {
+      dom.instanceSaveBtn.disabled = false;
+    }
+  }
+
+  function openInstanceDeleteDialog(name) {
+    state.pendingDeleteInstance = name;
+    setText(dom.instanceDeleteDialogText, `Instance: ${name}`);
+    dom.instanceDeleteConfirmInput.value = "";
+    dom.instanceDeleteConfirmBtn.disabled = true;
+    dom.instanceDeleteCancelBtn.disabled = false;
+    setText(dom.instanceDeleteDialogError, "");
+    if (typeof dom.instanceDeleteDialog.showModal === "function") {
+      dom.instanceDeleteDialog.showModal();
+    } else {
+      dom.instanceDeleteDialog.setAttribute("open", "");
+    }
+    dom.instanceDeleteConfirmInput.focus();
+  }
+
+  function closeInstanceDeleteDialog() {
+    if (typeof dom.instanceDeleteDialog.close === "function" && dom.instanceDeleteDialog.open) {
+      dom.instanceDeleteDialog.close();
+    } else {
+      dom.instanceDeleteDialog.removeAttribute("open");
+    }
+    state.pendingDeleteInstance = null;
+    dom.instanceDeleteConfirmInput.value = "";
+    dom.instanceDeleteConfirmBtn.disabled = true;
+    dom.instanceDeleteCancelBtn.disabled = false;
+    setText(dom.instanceDeleteDialogError, "");
   }
 
   async function loadItems() {
@@ -1049,6 +1285,70 @@
         dom.deleteConfirmBtn.disabled = dom.deleteConfirmInput.value !== DELETE_CONFIRM;
         dom.deleteCancelBtn.disabled = false;
         setItemBusy(false);
+      }
+    });
+
+    dom.instanceForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      await saveInstance();
+    });
+
+    dom.instanceResetBtn.addEventListener("click", () => {
+      resetInstanceForm();
+      setText(dom.instanceFormError, "");
+    });
+
+    dom.instanceTestBtn.addEventListener("click", () => {
+      void testInstance();
+    });
+
+    dom.instanceDeleteConfirmInput.addEventListener("input", () => {
+      dom.instanceDeleteConfirmBtn.disabled =
+        dom.instanceDeleteConfirmInput.value !== DELETE_CONFIRM;
+    });
+
+    dom.instanceDeleteCancelBtn.addEventListener("click", () => {
+      closeInstanceDeleteDialog();
+    });
+
+    dom.instanceDeleteDialog.addEventListener("close", () => {
+      state.pendingDeleteInstance = null;
+      dom.instanceDeleteConfirmInput.value = "";
+      dom.instanceDeleteConfirmBtn.disabled = true;
+      dom.instanceDeleteCancelBtn.disabled = false;
+      setText(dom.instanceDeleteDialogError, "");
+    });
+
+    dom.instanceDeleteDialogForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const name = state.pendingDeleteInstance;
+      if (!name) {
+        return;
+      }
+      if (dom.instanceDeleteConfirmInput.value !== DELETE_CONFIRM) {
+        setText(dom.instanceDeleteDialogError, "Type DELETE to confirm.");
+        return;
+      }
+      setText(dom.instanceDeleteDialogError, "");
+      dom.instanceDeleteConfirmBtn.disabled = true;
+      dom.instanceDeleteCancelBtn.disabled = true;
+      try {
+        await api(`/api/instances/${encodeURIComponent(name)}`, { method: "DELETE" });
+        closeInstanceDeleteDialog();
+        if (state.editingInstanceName === name) {
+          resetInstanceForm();
+        }
+        await loadInstances();
+      } catch (error) {
+        if (error.status !== 401) {
+          const message = error.message || "Failed to delete instance";
+          setText(dom.instanceDeleteDialogError, message);
+          showError(message);
+        }
+      } finally {
+        dom.instanceDeleteConfirmBtn.disabled =
+          dom.instanceDeleteConfirmInput.value !== DELETE_CONFIRM;
+        dom.instanceDeleteCancelBtn.disabled = false;
       }
     });
 

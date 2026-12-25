@@ -27,6 +27,7 @@
       <h1>sonarri18n</h1>
       <nav class="tabs" role="tablist" aria-label="Views">
         <button type="button" class="tab active" data-tab="overview" role="tab" aria-selected="true">Overview</button>
+        <button type="button" class="tab" data-tab="instances" role="tab" aria-selected="false">Instances</button>
         <button type="button" class="tab" data-tab="items" role="tab" aria-selected="false">Items</button>
         <button type="button" class="tab" data-tab="overrides" role="tab" aria-selected="false">Overrides</button>
         <button type="button" class="tab" data-tab="actions" role="tab" aria-selected="false">Actions</button>
@@ -62,6 +63,68 @@
             </thead>
             <tbody id="overview-actions-tbody"></tbody>
           </table>
+        </div>
+      </section>
+
+      <section id="tab-instances" class="tab-panel hidden" data-panel="instances">
+        <div id="instances-view">
+          <h2>Instances</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Kind</th>
+                  <th>Base URL</th>
+                  <th>Health</th>
+                  <th>API key set</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="instances-tbody"></tbody>
+            </table>
+          </div>
+
+          <h2 id="instance-form-title">Add instance</h2>
+          <form id="instance-form" class="form-grid">
+            <label>Name
+              <input id="instance-name" type="text" placeholder="sonarr-main" required>
+            </label>
+            <label>Kind
+              <select id="instance-kind">
+                <option value="sonarr">sonarr</option>
+                <option value="radarr">radarr</option>
+              </select>
+            </label>
+            <label>Base URL
+              <input id="instance-base-url" type="text" placeholder="sonarr:8989" required>
+            </label>
+            <label>URL base
+              <input id="instance-url-base" type="text" placeholder="/sonarr">
+            </label>
+            <label>API key
+              <input id="instance-api-key" type="password" autocomplete="new-password">
+            </label>
+            <label>Default languages (comma list)
+              <input id="instance-default-languages" type="text" placeholder="en, ja">
+            </label>
+            <label>Check mode
+              <select id="instance-check-mode">
+                <option value="">none</option>
+                <option value="audio">audio</option>
+                <option value="subtitles">subtitles</option>
+                <option value="any">any</option>
+                <option value="all">all</option>
+              </select>
+            </label>
+            <div class="form-actions">
+              <button type="button" id="instance-test-btn">Test connection</button>
+              <button type="submit" id="instance-save-btn">Save instance</button>
+              <button type="button" id="instance-reset-btn">New instance</button>
+            </div>
+            <p id="instance-test-result" class="notice" role="status"></p>
+            <p id="instance-form-error" class="error" role="alert"></p>
+          </form>
         </div>
       </section>
 
@@ -228,6 +291,21 @@
       </section>
     </main>
   </div>
+
+  <dialog id="instance-delete-dialog" class="dialog">
+    <form id="instance-delete-dialog-form">
+      <h2>Delete instance</h2>
+      <p id="instance-delete-dialog-text"></p>
+      <p class="warning">This removes the instance and stops polling it. Existing ledger items and actions stay. Type DELETE to confirm.</p>
+      <label for="instance-delete-confirm-input">Confirmation</label>
+      <input id="instance-delete-confirm-input" type="text" autocomplete="off">
+      <p id="instance-delete-dialog-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="instance-delete-cancel-btn">Cancel</button>
+        <button type="submit" id="instance-delete-confirm-btn" class="danger" disabled>Delete</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="delete-dialog" class="dialog">
     <form id="delete-dialog-form">
