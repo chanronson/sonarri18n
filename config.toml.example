@@ -49,6 +49,12 @@ initial_lookback_hours = 24
 url = ""                    # empty or http(s) URL; empty = log only
 timeout_secs = 10
 
+[gui]
+enabled = true              # default false; requires both env values below when true
+username_env = "SONARRI18N_GUI_USERNAME"
+password_env = "SONARRI18N_GUI_PASSWORD"
+session_ttl_secs = 86400    # > 0; default 86400
+
 [[instances]]
 kind = "sonarr"             # sonarr | radarr
 name = "sonarr-main"

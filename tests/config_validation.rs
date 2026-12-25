@@ -1,6 +1,6 @@
 use sonarri18n::config::{
     effective_port, load_check_config, load_config_with_env, map_media_path,
-    validate_instance_name, CheckConfig, DerivationStrategy, EngineMode, InstanceKind,
+    validate_instance_name, CheckConfig, DerivationStrategy, EngineMode, GuiConfig, InstanceKind,
 };
 use sonarri18n::evidence::CheckMode;
 use sonarri18n::lang::ChineseFamily;
@@ -288,6 +288,14 @@ check_mode_titles = {{ "Example Series" = "any" }}
     );
     example_env.insert("SONARR_API_KEY".to_string(), "example-sonarr".to_string());
     example_env.insert("RADARR_API_KEY".to_string(), "example-radarr".to_string());
+    example_env.insert(
+        "SONARRI18N_GUI_USERNAME".to_string(),
+        "example-gui-user".to_string(),
+    );
+    example_env.insert(
+        "SONARRI18N_GUI_PASSWORD".to_string(),
+        "example-gui-password".to_string(),
+    );
     let example = load_config_with_env(&example_env).unwrap();
     assert_eq!(example.instances.len(), 2);
     assert_eq!(
@@ -536,6 +544,140 @@ api_key_env = "SONARR_API_KEY"
     let (_d, e) = env_with_config(&body, &[("SONARR_API_KEY", "a")]);
     let cfg = load_config_with_env(&e).unwrap();
     assert_eq!(cfg.path_map, path_map(&[("/tv", "/media/tv")]));
+}
+
+#[test]
+fn gui_defaults_disabled() {
+    let default_gui = GuiConfig::default();
+    assert!(!default_gui.enabled);
+    assert_eq!(default_gui.username_env, "SONARRI18N_GUI_USERNAME");
+    assert_eq!(default_gui.password_env, "SONARRI18N_GUI_PASSWORD");
+    assert_eq!(default_gui.session_ttl_secs, 86400);
+
+    // Absent [gui] yields the same defaults and disabled credentials.
+    let (_d, env) = env_with_minimal(&[("SONARR_API_KEY", "a")]);
+    let cfg = load_config_with_env(&env).unwrap();
+    assert!(!cfg.gui.enabled);
+    assert_eq!(cfg.gui.username_env, "SONARRI18N_GUI_USERNAME");
+    assert_eq!(cfg.gui.password_env, "SONARRI18N_GUI_PASSWORD");
+    assert_eq!(cfg.gui.session_ttl_secs, 86400);
+    assert_eq!(cfg.gui_credentials(&env).unwrap(), None);
+    assert_eq!(cfg.secret_values(&env).unwrap(), vec!["a"]);
+}
+
+#[test]
+fn gui_enabled_requires_env_credentials() {
+    let body = format!("{}\n[gui]\nenabled = true\n", minimal_toml());
+
+    // Both values present and non-empty passes validation and resolves.
+    let (_d, env) = env_with_config(
+        &body,
+        &[
+            ("SONARR_API_KEY", "a"),
+            ("SONARRI18N_GUI_USERNAME", "operator"),
+            ("SONARRI18N_GUI_PASSWORD", "gui-secret"),
+        ],
+    );
+    let cfg = load_config_with_env(&env).unwrap();
+    assert!(cfg.gui.enabled);
+    assert_eq!(
+        cfg.gui_credentials(&env).unwrap(),
+        Some(("operator".to_string(), "gui-secret".to_string()))
+    );
+
+    // Missing or empty username or password fails validation.
+    for extra in [
+        vec![
+            ("SONARR_API_KEY", "a"),
+            ("SONARRI18N_GUI_PASSWORD", "gui-secret"),
+        ],
+        vec![
+            ("SONARR_API_KEY", "a"),
+            ("SONARRI18N_GUI_USERNAME", ""),
+            ("SONARRI18N_GUI_PASSWORD", "gui-secret"),
+        ],
+        vec![
+            ("SONARR_API_KEY", "a"),
+            ("SONARRI18N_GUI_USERNAME", "operator"),
+        ],
+        vec![
+            ("SONARR_API_KEY", "a"),
+            ("SONARRI18N_GUI_USERNAME", "operator"),
+            ("SONARRI18N_GUI_PASSWORD", ""),
+        ],
+    ] {
+        let (_d, env) = env_with_config(&body, &extra);
+        assert!(
+            load_config_with_env(&env).is_err(),
+            "GUI credentials must be required: {:?}",
+            extra
+        );
+    }
+}
+
+#[test]
+fn gui_session_ttl_zero_rejected() {
+    for enabled in ["true", "false"] {
+        let body = format!(
+            "{}\n[gui]\nenabled = {}\nsession_ttl_secs = 0\n",
+            minimal_toml(),
+            enabled
+        );
+        let (_d, env) = env_with_config(
+            &body,
+            &[
+                ("SONARR_API_KEY", "a"),
+                ("SONARRI18N_GUI_USERNAME", "operator"),
+                ("SONARRI18N_GUI_PASSWORD", "gui-secret"),
+            ],
+        );
+        assert!(
+            load_config_with_env(&env).is_err(),
+            "session_ttl_secs=0 must fail when enabled={}",
+            enabled
+        );
+    }
+}
+
+#[test]
+fn gui_password_in_secret_values() {
+    let body = format!("{}\n[gui]\nenabled = true\n", minimal_toml());
+    let (_d, env) = env_with_config(
+        &body,
+        &[
+            ("SONARR_API_KEY", "arr-secret"),
+            ("SONARRI18N_GUI_USERNAME", "gui-operator-name"),
+            ("SONARRI18N_GUI_PASSWORD", "gui-password-secret"),
+        ],
+    );
+    let cfg = load_config_with_env(&env).unwrap();
+    let secrets = cfg.secret_values(&env).unwrap();
+    assert!(secrets.contains(&"gui-password-secret".to_string()));
+    assert!(!secrets.contains(&"gui-operator-name".to_string()));
+
+    // Disabled GUI credentials never add the password to secret_values.
+    let (_d, disabled_env) = env_with_config(
+        &minimal_toml(),
+        &[
+            ("SONARR_API_KEY", "arr-secret"),
+            ("SONARRI18N_GUI_USERNAME", "gui-operator-name"),
+            ("SONARRI18N_GUI_PASSWORD", "gui-password-secret"),
+        ],
+    );
+    let disabled = load_config_with_env(&disabled_env).unwrap();
+    let secrets = disabled.secret_values(&disabled_env).unwrap();
+    assert!(!secrets.contains(&"gui-password-secret".to_string()));
+    assert_eq!(secrets, vec!["arr-secret"]);
+}
+
+#[test]
+fn gui_unknown_key_rejected() {
+    let body = format!(
+        "{}\n[gui]\nenabled = false\nunknown_key = 1\n",
+        minimal_toml()
+    );
+    let (_d, env) = env_with_config(&body, &[("SONARR_API_KEY", "a")]);
+    assert!(load_config_with_env(&env).is_err());
 }
 
 #[test]

@@ -6,7 +6,7 @@ mod common;
 
 use common::{ffprobe_json_body, write_ffprobe_script};
 use sonarri18n::arr::{ArrClient, HttpArrClient, ReleasePush};
-use sonarri18n::config::{Config, HydraConfig, InstanceConfig, InstanceKind};
+use sonarri18n::config::{Config, GuiConfig, HydraConfig, InstanceConfig, InstanceKind};
 use sonarri18n::hydra::{HydraClient, HydraEndpoint, HydraError, HydraQuery};
 use sonarri18n::redact::{install_panic_hook, new_redact_set, redact, RedactSet};
 use std::collections::HashMap;
@@ -114,6 +114,45 @@ fn redacts_every_literal_secret_in_every_position() {
     assert!(out.contains("http://user:REDACTED@host/api/v3"));
     assert!(out.contains("X-Api-Key: REDACTED"));
     assert!(out.contains("/webhook/sonarr-main/[TOKEN]?api_key=REDACTED"));
+}
+
+#[test]
+fn new_redact_set_includes_gui_password() {
+    const GUI_USERNAME: &str = "gui-operator-name";
+    const GUI_PASSWORD: &str = "gui-password-secret";
+    let config = Config {
+        gui: GuiConfig {
+            enabled: true,
+            ..GuiConfig::default()
+        },
+        ..Config::default()
+    };
+    let mut env = HashMap::new();
+    env.insert(
+        "SONARRI18N_GUI_USERNAME".to_string(),
+        GUI_USERNAME.to_string(),
+    );
+    env.insert(
+        "SONARRI18N_GUI_PASSWORD".to_string(),
+        GUI_PASSWORD.to_string(),
+    );
+    let set = new_redact_set(&config, &env);
+    assert!(
+        set.secrets().iter().any(|secret| secret == GUI_PASSWORD),
+        "GUI password missing from redact set: {:?}",
+        set.secrets()
+    );
+    assert!(
+        !set.secrets().iter().any(|secret| secret == GUI_USERNAME),
+        "GUI username must not be a secret: {:?}",
+        set.secrets()
+    );
+    let out = redact(&format!("gui login {GUI_PASSWORD} as {GUI_USERNAME}"), &set);
+    assert!(!out.contains(GUI_PASSWORD), "GUI password leaked: {out}");
+    assert!(
+        out.contains(GUI_USERNAME),
+        "GUI username must stay visible: {out}"
+    );
 }
 
 #[test]

@@ -28,6 +28,7 @@ toml = "0.8"
 sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "chrono"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
+getrandom = "0.4"
 
 [dev-dependencies]
 wiremock = "0.6"

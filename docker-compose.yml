@@ -9,6 +9,8 @@ services:
       SONARR_API_KEY: "${SONARR_API_KEY:?set in .env}"
       RADARR_API_KEY: "${RADARR_API_KEY:?set in .env}"
       NZBHYDRA_API_KEY: "${NZBHYDRA_API_KEY:-}"   # may stay empty; validated only when [hydra] is active
+      SONARRI18N_GUI_USERNAME: "${SONARRI18N_GUI_USERNAME:?set in .env}"
+      SONARRI18N_GUI_PASSWORD: "${SONARRI18N_GUI_PASSWORD:?set in .env}"
     ports:
       - "8080:8080"     # webhook receiver — WARNING: reachable on all interfaces; protect with webhook_token + trusted network / reverse proxy (see note below)
     volumes:

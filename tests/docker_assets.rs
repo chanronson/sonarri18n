@@ -149,10 +149,22 @@ fn docker_assets_match_runtime_contract() {
     let env = service["environment"]
         .as_mapping()
         .expect("compose environment map");
-    for key in ["SONARR_API_KEY", "RADARR_API_KEY", "NZBHYDRA_API_KEY"] {
+    for key in [
+        "SONARR_API_KEY",
+        "RADARR_API_KEY",
+        "NZBHYDRA_API_KEY",
+        "SONARRI18N_GUI_USERNAME",
+        "SONARRI18N_GUI_PASSWORD",
+    ] {
         assert!(
             env.contains_key(serde_yaml::Value::String(key.to_string())),
             "compose environment must declare {key}"
+        );
+    }
+    for key in ["SONARRI18N_GUI_USERNAME", "SONARRI18N_GUI_PASSWORD"] {
+        assert!(
+            compose_raw.contains(&format!("{key}: \"${{{key}:?")),
+            "compose must pass {key} with ${{VAR:?}} required syntax"
         );
     }
     assert!(
@@ -200,12 +212,27 @@ fn docker_assets_match_runtime_contract() {
     env.insert("SONARR_API_KEY".to_string(), "x".to_string());
     env.insert("RADARR_API_KEY".to_string(), "x".to_string());
     env.insert("NZBHYDRA_API_KEY".to_string(), String::new());
+    env.insert(
+        "SONARRI18N_GUI_USERNAME".to_string(),
+        "example-gui-user".to_string(),
+    );
+    env.insert(
+        "SONARRI18N_GUI_PASSWORD".to_string(),
+        "example-gui-password".to_string(),
+    );
     let config = load_config_with_env(&env).expect("base example config boots");
     assert!(config.hydra.is_none());
+    assert!(config.gui.enabled);
 
-    // .env.example documents all three keys and allows empty NZBHYDRA_API_KEY.
+    // .env.example documents all keys and allows empty NZBHYDRA_API_KEY.
     let env_example = asset(".env.example");
-    for line in ["SONARR_API_KEY=", "RADARR_API_KEY=", "NZBHYDRA_API_KEY="] {
+    for line in [
+        "SONARR_API_KEY=",
+        "RADARR_API_KEY=",
+        "NZBHYDRA_API_KEY=",
+        "SONARRI18N_GUI_USERNAME=",
+        "SONARRI18N_GUI_PASSWORD=",
+    ] {
         assert!(
             env_example.lines().any(|l| l.starts_with(line)),
             ".env.example must list {line}"

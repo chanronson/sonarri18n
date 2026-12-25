@@ -2,7 +2,8 @@
 //!
 //! Algorithm (exact): collect every configured secret VALUE (each instance's
 //! `api_key_env` value, `server.webhook_token` if non-empty, `[hydra]`
-//! `api_key_env` value when present); replace every literal occurrence with
+//! `api_key_env` value when present, and the GUI password env value when the
+//! GUI is enabled); replace every literal occurrence with
 //! `REDACTED` anywhere in the string (query, path segment, userinfo, header,
 //! or body) BEFORE any truncation; then defense-in-depth redact query/param
 //! values `apikey`, `api_key`, `token`, `key`, the `X-Api-Key` header value,
@@ -112,6 +113,9 @@ pub fn new_redact_set(config: &Config, env: &HashMap<String, String>) -> RedactS
         if let Some(value) = env.get(&hydra.api_key_env).filter(|v| !v.is_empty()) {
             values.push(value.clone());
         }
+    }
+    if let Ok(Some((_username, password))) = config.gui_credentials(env) {
+        values.push(password);
     }
     RedactSet::from_values(values)
 }

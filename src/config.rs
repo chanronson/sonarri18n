@@ -62,6 +62,7 @@ pub struct Config {
     pub remediation: RemediationConfig,
     pub polling: PollingConfig,
     pub notify: NotifyConfig,
+    pub gui: GuiConfig,
     pub instances: Vec<InstanceConfig>,
     pub hydra: Option<HydraConfig>,
     pub path_map: BTreeMap<String, String>,
@@ -223,6 +224,26 @@ impl Default for NotifyConfig {
         NotifyConfig {
             url: String::new(),
             timeout_secs: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GuiConfig {
+    pub enabled: bool,
+    pub username_env: String,
+    pub password_env: String,
+    pub session_ttl_secs: u64,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        GuiConfig {
+            enabled: false,
+            username_env: "SONARRI18N_GUI_USERNAME".to_string(),
+            password_env: "SONARRI18N_GUI_PASSWORD".to_string(),
+            session_ttl_secs: 86400,
         }
     }
 }
@@ -549,6 +570,23 @@ fn resolve_secret(api_key_env: &str, env: &HashMap<String, String>) -> Result<St
     }
 }
 
+fn resolve_gui_env(
+    env_name: &str,
+    field: &str,
+    env: &HashMap<String, String>,
+) -> Result<String, ConfigError> {
+    if env_name.trim().is_empty() {
+        return Err(invalid(format!("gui.{} (must be non-empty)", field)));
+    }
+    match env.get(env_name).filter(|value| !value.is_empty()) {
+        Some(value) => Ok(value.clone()),
+        None => Err(ConfigError::Validation(format!(
+            "missing or empty environment variable {} for GUI {}",
+            env_name, field
+        ))),
+    }
+}
+
 fn validate_config(cfg: &mut Config, env: &HashMap<String, String>) -> Result<(), ConfigError> {
     if cfg.server.port == 0 {
         return Err(invalid("server.port (must be 1..=65535)"));
@@ -576,6 +614,10 @@ fn validate_config(cfg: &mut Config, env: &HashMap<String, String>) -> Result<()
     if cfg.notify.timeout_secs < 1 {
         return Err(invalid("notify.timeout_secs (must be >= 1)"));
     }
+    if cfg.gui.session_ttl_secs == 0 {
+        return Err(invalid("gui.session_ttl_secs (must be >= 1)"));
+    }
+    cfg.gui_credentials(env)?;
 
     if cfg.instances.is_empty() {
         return Err(invalid("instances (at least one instance is required)"));
@@ -800,6 +842,21 @@ impl Config {
         self.instances.iter().find(|instance| instance.name == name)
     }
 
+    /// Resolves the GUI credentials from `env` when `[gui].enabled` is true.
+    /// Returns `Ok(None)` when disabled, and requires both values non-empty
+    /// when enabled.
+    pub fn gui_credentials(
+        &self,
+        env: &HashMap<String, String>,
+    ) -> Result<Option<(String, String)>, ConfigError> {
+        if !self.gui.enabled {
+            return Ok(None);
+        }
+        let username = resolve_gui_env(&self.gui.username_env, "username", env)?;
+        let password = resolve_gui_env(&self.gui.password_env, "password", env)?;
+        Ok(Some((username, password)))
+    }
+
     pub fn evidence_options(&self) -> EvidenceOptions {
         EvidenceOptions {
             accept_forced_subtitles: self.language.accept_forced_subtitles,
@@ -810,7 +867,8 @@ impl Config {
     }
 
     /// Collects every configured secret value (§14 redaction): instance API
-    /// keys, `server.webhook_token`, and `[hydra]` API key when present.
+    /// keys, `server.webhook_token`, `[hydra]` API key when present, and the
+    /// GUI password env value when `[gui].enabled` is true.
     pub fn secret_values(&self, env: &HashMap<String, String>) -> Result<Vec<String>, ConfigError> {
         let mut values: Vec<String> = Vec::new();
         let mut push = |value: String| {
@@ -826,6 +884,9 @@ impl Config {
         }
         if let Some(hydra) = &self.hydra {
             push(resolve_secret(&hydra.api_key_env, env)?);
+        }
+        if let Some((_username, password)) = self.gui_credentials(env)? {
+            push(password);
         }
         Ok(values)
     }
