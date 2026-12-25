@@ -9,13 +9,15 @@ pub use auth::{
 };
 
 use crate::config::{
-    validate_instance_name, Config, ConfigError, EngineMode, InstanceConfig, InstanceKind,
+    validate_instance_name, Config, ConfigError, EngineConfig, EngineMode, ForceImportConfig,
+    HydraConfig, InstanceConfig, InstanceKind, LanguageConfig, NotifyConfig, PollingConfig,
+    ProbeConfig, RemediationConfig, RuntimeHydraConfig, RuntimeSettings,
 };
 use crate::engine::{EngineError, ProcessResult};
 use crate::evidence::CheckMode;
 use crate::health::InstanceHealthState;
 use crate::instances::TestConnectionResult;
-use crate::lang::normalise_config_language;
+use crate::lang::{normalise_config_language, ChineseFamily};
 use crate::live::{load_live_state, LiveState};
 use crate::redact::{redact, RedactSet};
 use crate::server::AppState;
@@ -92,6 +94,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/overrides", get(list_overrides).post(write_override))
         .route("/api/overrides/mode", post(set_mode_override))
         .route("/api/overrides/{id}", delete(delete_override))
+        .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/instances", get(list_instances).post(create_instance))
         .route("/api/instances/test", post(test_instance))
         .route(
@@ -670,6 +673,14 @@ fn bad_request(rt: &GuiRuntime, message: &str) -> ApiError {
     ApiError::bad_request(redact(message, &rt.redactor))
 }
 
+fn effective_language_family(state: &AppState) -> ChineseFamily {
+    let live = state
+        .live
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    live.effective_config(&state.config).language.chinese_family
+}
+
 async fn reload_live(state: &AppState, rt: &GuiRuntime) -> Result<(), ApiError> {
     let loaded = load_live_state(&state.store)
         .await
@@ -727,6 +738,207 @@ async fn set_mode_override(
         .map_err(|error| store_error(&rt, error))?;
     reload_live(&state, &rt).await?;
     Ok(Json(overrides_json(&state, &rt).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsPutBody {
+    #[serde(default)]
+    webhook_token: Option<String>,
+    #[serde(default)]
+    clear_webhook_token: bool,
+    path_map: BTreeMap<String, String>,
+    language: LanguageConfig,
+    engine: EngineConfig,
+    probe: ProbeConfig,
+    remediation: RemediationConfig,
+    polling: PollingConfig,
+    notify: NotifyConfig,
+    force_import: ForceImportConfig,
+    hydra: SettingsHydraInput,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsHydraInput {
+    enabled: bool,
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    tv_categories: Vec<u32>,
+    movie_categories: Vec<u32>,
+}
+
+fn settings_body(state: &AppState) -> Value {
+    let (live, effective) = {
+        let live = state
+            .live
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let effective = live.effective_config(&state.config);
+        (live, effective)
+    };
+    let webhook_token_set = !effective.server.webhook_token.is_empty();
+    let suffix = if webhook_token_set { "/<token>" } else { "" };
+    let webhook_path_template = format!("/webhook/{{instance_name}}{suffix}");
+    let webhook_paths: Vec<Value> = state
+        .instances
+        .configs()
+        .into_iter()
+        .map(|instance| {
+            json!({
+                "instance": instance.name,
+                "path": format!("/webhook/{}{suffix}", instance.name),
+            })
+        })
+        .collect();
+    let hydra_enabled = effective.hydra.is_some();
+    let hydra_cfg = effective.hydra.unwrap_or_else(HydraConfig::default);
+    let hydra_api_key_set = match &live.settings {
+        Some(settings) => settings
+            .hydra
+            .as_ref()
+            .is_some_and(|hydra| !hydra.api_key.trim().is_empty()),
+        None => state.engine.static_hydra_api_key().is_some(),
+    };
+    json!({
+        "server": {
+            "webhook_token_set": webhook_token_set,
+            "webhook_path_template": webhook_path_template,
+            "webhook_paths": webhook_paths,
+        },
+        "path_map": effective.path_map,
+        "language": effective.language,
+        "engine": effective.engine,
+        "probe": effective.probe,
+        "remediation": effective.remediation,
+        "polling": effective.polling,
+        "notify": effective.notify,
+        "force_import": effective.force_import,
+        "hydra": {
+            "enabled": hydra_enabled,
+            "base_url": hydra_cfg.base_url,
+            "tv_categories": hydra_cfg.tv_categories,
+            "movie_categories": hydra_cfg.movie_categories,
+            "api_key_set": hydra_api_key_set,
+        },
+    })
+}
+
+async fn get_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (_session, _rt) = require_auth(&state, &headers, now_ms())?;
+    Ok(Json(settings_body(&state)))
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<SettingsPutBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let Json(body) = body.map_err(|_| bad_request(&rt, "invalid request body"))?;
+
+    let (current_token, current_hydra_key) = {
+        let live = state
+            .live
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let effective_token = live.effective_config(&state.config).server.webhook_token;
+        let stored_key = live
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.hydra.as_ref())
+            .map(|hydra| hydra.api_key.clone())
+            .filter(|key| !key.trim().is_empty());
+        let hydra_key = stored_key.or_else(|| state.engine.static_hydra_api_key());
+        (effective_token, hydra_key)
+    };
+
+    let webhook_token = if body.clear_webhook_token {
+        String::new()
+    } else {
+        match body
+            .webhook_token
+            .as_ref()
+            .filter(|token| !token.is_empty())
+        {
+            Some(token) => token.clone(),
+            None => current_token,
+        }
+    };
+
+    let hydra = if body.hydra.enabled {
+        let new_key = body
+            .hydra
+            .api_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_string);
+        let api_key = new_key
+            .or(current_hydra_key)
+            .ok_or_else(|| bad_request(&rt, "hydra.api_key is required when hydra is enabled"))?;
+        Some(RuntimeHydraConfig {
+            base_url: body.hydra.base_url,
+            api_key,
+            tv_categories: body.hydra.tv_categories,
+            movie_categories: body.hydra.movie_categories,
+        })
+    } else {
+        None
+    };
+
+    let mut settings = RuntimeSettings {
+        webhook_token,
+        path_map: body.path_map,
+        language: body.language,
+        engine: body.engine,
+        probe: body.probe,
+        remediation: body.remediation,
+        polling: body.polling,
+        notify: body.notify,
+        force_import: body.force_import,
+        hydra,
+    };
+    if let Err(error) = settings.validate() {
+        let mut secrets = rt.redactor.secrets();
+        if !settings.webhook_token.is_empty() {
+            secrets.push(settings.webhook_token.clone());
+        }
+        if let Some(hydra) = &settings.hydra {
+            if !hydra.api_key.is_empty() {
+                secrets.push(hydra.api_key.clone());
+            }
+        }
+        let candidate_redactor = RedactSet::from_values(secrets);
+        return Err(ApiError::bad_request(redact(
+            &error.to_string(),
+            &candidate_redactor,
+        )));
+    }
+
+    let json = serde_json::to_string(&settings)
+        .map_err(|error| ApiError::internal(&rt.redactor, error.to_string()))?;
+    state
+        .store
+        .set_gui_setting("runtime_settings", Some(&json), now_ms())
+        .await
+        .map_err(|error| store_error(&rt, error))?;
+    if !settings.webhook_token.is_empty() {
+        rt.redactor.add_secret(settings.webhook_token.clone());
+    }
+    if let Some(hydra) = &settings.hydra {
+        if !hydra.api_key.is_empty() {
+            rt.redactor.add_secret(hydra.api_key.clone());
+        }
+    }
+    reload_live(&state, &rt).await?;
+    Ok(Json(settings_body(&state)))
 }
 
 #[derive(Deserialize)]
@@ -797,7 +1009,7 @@ async fn write_override(
             if raw_languages.is_empty() {
                 return Err(bad_request(&rt, "languages must not be empty"));
             }
-            let family = state.config.language.chinese_family;
+            let family = effective_language_family(&state);
             let mut codes = Vec::with_capacity(raw_languages.len());
             for raw in &raw_languages {
                 let code = normalise_config_language(raw, family)
@@ -981,7 +1193,7 @@ fn validate_instance_languages(
     if values.is_empty() {
         return Err(bad_request(rt, "default_languages must not be empty"));
     }
-    let family = state.config.language.chinese_family;
+    let family = effective_language_family(state);
     let mut codes: Vec<String> = Vec::with_capacity(values.len());
     for raw in &values {
         let code = normalise_config_language(raw, family)
