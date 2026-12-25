@@ -167,6 +167,22 @@ fn docker_assets_match_runtime_contract() {
             "compose must pass {key} with ${{VAR:?}} required syntax"
         );
     }
+    for key in ["SONARR_API_KEY", "RADARR_API_KEY"] {
+        assert_eq!(
+            env.get(serde_yaml::Value::String(key.to_string()))
+                .and_then(serde_yaml::Value::as_str),
+            Some(format!("${{{key}:-}}").as_str()),
+            "compose must pass {key} as an optional environment variable"
+        );
+    }
+    assert!(
+        !compose_raw.contains("SONARR_API_KEY: \"${SONARR_API_KEY:?"),
+        "compose must not require SONARR_API_KEY by default"
+    );
+    assert!(
+        !compose_raw.contains("RADARR_API_KEY: \"${RADARR_API_KEY:?"),
+        "compose must not require RADARR_API_KEY by default"
+    );
     assert!(
         compose_raw.contains("WARNING")
             && compose_raw.contains("webhook_token")
@@ -191,8 +207,17 @@ fn docker_assets_match_runtime_contract() {
     ] {
         assert!(parsed.get(section).is_some(), "missing [{section}]");
     }
-    let instances = parsed["instances"].as_array().expect("[[instances]]");
-    assert_eq!(instances.len(), 2);
+    assert!(
+        parsed.get("instances").is_none(),
+        "example config must start in GUI-only mode with no active [[instances]]"
+    );
+    assert!(
+        parsed
+            .get("overrides")
+            .and_then(|overrides| overrides.get("instance"))
+            .is_none(),
+        "example config must not reference a missing seed instance override"
+    );
     assert!(
         parsed.get("hydra").is_none(),
         "[hydra] must be commented out"
@@ -210,8 +235,6 @@ fn docker_assets_match_runtime_contract() {
         "SONARRI18N_CONFIG".to_string(),
         format!("{}/config.toml.example", env!("CARGO_MANIFEST_DIR")),
     );
-    env.insert("SONARR_API_KEY".to_string(), "x".to_string());
-    env.insert("RADARR_API_KEY".to_string(), "x".to_string());
     env.insert("NZBHYDRA_API_KEY".to_string(), String::new());
     env.insert(
         "SONARRI18N_GUI_USERNAME".to_string(),
@@ -222,6 +245,8 @@ fn docker_assets_match_runtime_contract() {
         "example-gui-password".to_string(),
     );
     let config = load_config_with_env(&env).expect("base example config boots");
+    assert!(config.instances.is_empty());
+    assert!(config.overrides.instance.is_empty());
     assert!(config.hydra.is_none());
     assert!(config.gui.enabled);
     assert!(config.force_import.enabled);

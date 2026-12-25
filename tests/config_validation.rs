@@ -302,14 +302,12 @@ check_mode_titles = {{ "Example Series" = "any" }}
     e.insert("SONARRI18N_PORT".to_string(), "65535".to_string());
     assert_eq!(effective_port(&e, 8080), 65535);
 
-    // The shipped example config is canonical and loads with synthetic secrets.
+    // The shipped example config is GUI-only and needs no *arr API keys.
     let mut example_env = HashMap::new();
     example_env.insert(
         "SONARRI18N_CONFIG".to_string(),
         concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml.example").to_string(),
     );
-    example_env.insert("SONARR_API_KEY".to_string(), "example-sonarr".to_string());
-    example_env.insert("RADARR_API_KEY".to_string(), "example-radarr".to_string());
     example_env.insert(
         "SONARRI18N_GUI_USERNAME".to_string(),
         "example-gui-user".to_string(),
@@ -319,15 +317,8 @@ check_mode_titles = {{ "Example Series" = "any" }}
         "example-gui-password".to_string(),
     );
     let example = load_config_with_env(&example_env).unwrap();
-    assert_eq!(example.instances.len(), 2);
-    assert_eq!(
-        example.instances[0].api_v3_base(),
-        "http://sonarr:8989/api/v3"
-    );
-    assert_eq!(
-        example.instances[1].api_v3_base(),
-        "http://radarr:7878/api/v3"
-    );
+    assert!(example.instances.is_empty());
+    assert!(example.overrides.instance.is_empty());
     assert_eq!(example.overrides.sonarr_ids["12345"], vec!["zh-hans"]);
 }
 

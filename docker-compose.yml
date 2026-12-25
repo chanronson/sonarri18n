@@ -1,13 +1,14 @@
 # Example compose stack (§15). Copy config.toml.example to config.toml and set
 # real secrets in .env (git-ignored); never commit secrets.
+# The example config starts in GUI-only mode; add *arr instances in the GUI.
 services:
   sonarri18n:
     image: ghcr.io/chanronson/sonarri18n:${IMAGE_TAG:-latest}
     container_name: sonarri18n
     restart: unless-stopped
     environment:
-      SONARR_API_KEY: "${SONARR_API_KEY:?set in .env}"
-      RADARR_API_KEY: "${RADARR_API_KEY:?set in .env}"
+      SONARR_API_KEY: "${SONARR_API_KEY:-}"       # optional; needed only for config.toml seed instances
+      RADARR_API_KEY: "${RADARR_API_KEY:-}"       # optional; needed only for config.toml seed instances
       NZBHYDRA_API_KEY: "${NZBHYDRA_API_KEY:-}"   # may stay empty; validated only when [hydra] is active
       SONARRI18N_GUI_USERNAME: "${SONARRI18N_GUI_USERNAME:?set in .env}"
       SONARRI18N_GUI_PASSWORD: "${SONARRI18N_GUI_PASSWORD:?set in .env}"
@@ -42,8 +43,8 @@ volumes:
 #
 # GUI-managed instances: the SQLite database in /data is the source of truth.
 # config.toml [[instances]] seeds the database on first boot only; later GUI
-# edits and config changes after seeding ignore that list. The compose stack
-# still requires SONARR_API_KEY and RADARR_API_KEY while config.toml contains
-# the seed [[instances]] entries. Instance API keys stay in the SQLite
-# database under /data and are not encrypted at rest. Back up /data to keep
-# instance API keys across redeployments.
+# edits and config changes after seeding ignore that list. The example config
+# has no seed [[instances]] entries and needs no SONARR_API_KEY or RADARR_API_KEY.
+# Set those environment variables only when config.toml contains seed [[instances]].
+# Instance API keys stay in the SQLite database under /data and are not
+# encrypted at rest. Back up /data to keep instance API keys across redeployments.

@@ -17,16 +17,18 @@ cp config.toml.example config.toml
 cp .env.example .env
 ```
 
-Set each API key in `.env`.
+Set the GUI login values in `.env`.
 Do not commit `.env`.
 
 ```dotenv
-SONARR_API_KEY=<sonarr-api-key>
-RADARR_API_KEY=<radarr-api-key>
-NZBHYDRA_API_KEY=
 SONARRI18N_GUI_USERNAME=<gui-username>
 SONARRI18N_GUI_PASSWORD=<gui-password>
+NZBHYDRA_API_KEY=
 ```
+
+The example config starts in GUI-only mode.
+You do not need `SONARR_API_KEY` or `RADARR_API_KEY` for the example config.
+Set `SONARR_API_KEY` and `RADARR_API_KEY` only when `config.toml` has `[[instances]]` seed entries.
 
 Leave `NZBHYDRA_API_KEY` empty while the config has no `[hydra]` section.
 A config without a `[hydra]` section disables the Hydra fallback.
@@ -38,7 +40,8 @@ The example config enables the GUI.
 The compose example requires both GUI values from `.env`.
 
 Edit `config.toml`.
-Set each `[[instances]]` entry for your Sonarr and Radarr instances.
+Add Sonarr and Radarr instances in the GUI.
+Use `[[instances]]` only for first-boot seeding.
 Set `[path_map]` so each *arr path maps to a local path.
 Keep the media mount read-only.
 
@@ -75,6 +78,7 @@ An unknown key fails startup validation.
 Every section except `[[instances]]` is optional.
 `[[instances]]` may be empty for a GUI-only deployment.
 Each present `[[instances]]` entry must still pass config validation.
+Seed instances require their named API key environment variables at boot.
 The app takes config API key secrets from environment variables only.
 Each `api_key_env` value names an environment variable.
 Never put a secret value in `config.toml`.
@@ -170,7 +174,10 @@ Never put a secret value in `config.toml`.
 
 ### Instances
 
-These entries seed the SQLite database on first boot only.
+These entries are optional.
+The example config has no active `[[instances]]` entries.
+Add Sonarr and Radarr instances in the GUI.
+Use `[[instances]]` only to seed the SQLite database on first boot.
 See [GUI instances](#gui-instances) for runtime management.
 
 Each `[[instances]]` entry sets these keys:
@@ -276,6 +283,7 @@ First boot seeds the database from `[[instances]]` in `config.toml` when no inst
 After seeding, the app ignores `config.toml` `[[instances]]`.
 `[[instances]]` may be empty for a GUI-only deployment.
 Each `[[instances]]` entry must still pass config validation.
+The example config has no seed entries and needs no *arr API keys.
 
 Open the Instances tab to list, add, edit, test, and delete instances.
 The Instances tab sits between Overview and Items.

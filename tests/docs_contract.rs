@@ -219,6 +219,10 @@ fn readme_documents_gui_instances() {
         "After seeding, the app ignores `config.toml` `[[instances]]`.",
         "`[[instances]]` may be empty for a GUI-only deployment.",
         "Each `[[instances]]` entry must still pass config validation.",
+        // GUI-only default requires no *arr API keys.
+        "The example config starts in GUI-only mode.",
+        "Add Sonarr and Radarr instances in the GUI.",
+        "You do not need `SONARR_API_KEY` or `RADARR_API_KEY` for the example config.",
         // API key write-only and masked behavior.
         "API keys are write-only in the GUI.",
         "The API returns only `api_key_set` and never the key value.",
@@ -265,6 +269,7 @@ fn config_example_documents_seed_only_instances() {
         "[[instances]] seeds the SQLite database on first boot only",
         "GUI is the source of truth after seeding",
         "Remove all [[instances]] entries for a GUI-only deployment",
+        "The example starts in GUI-only mode",
     ];
     for needle in required {
         assert!(

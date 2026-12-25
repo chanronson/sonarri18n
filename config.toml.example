@@ -61,22 +61,27 @@ session_ttl_secs = 86400    # > 0; default 86400
 # GUI-managed instances: [[instances]] seeds the SQLite database on first boot only.
 # The SQLite database is the source of truth after seeding.
 # The GUI is the source of truth after seeding.
+# The example starts in GUI-only mode with no active [[instances]] entries.
+# Add Sonarr and Radarr instances in the GUI.
 # The app ignores this list after seeding, but listed entries still pass config validation before seeding.
 # Remove all [[instances]] entries for a GUI-only deployment.
-[[instances]]
-kind = "sonarr"             # sonarr | radarr
-name = "sonarr-main"
-base_url = "http://sonarr:8989"
-url_base = ""               # e.g. "/sonarr" if proxied
-api_key_env = "SONARR_API_KEY"
-default_languages = ["en"]  # optional per-instance override
-check_mode = "any"          # optional per-instance override (absent = inherit)
-
-[[instances]]
-kind = "radarr"
-name = "radarr-main"
-base_url = "http://radarr:7878"
-api_key_env = "RADARR_API_KEY"
+# Uncomment seed entries only when you want to preconfigure instances on first boot.
+# Seed entries require the named API key environment variables at boot.
+#
+# [[instances]]
+# kind = "sonarr"             # sonarr | radarr
+# name = "sonarr-main"
+# base_url = "http://sonarr:8989"
+# url_base = ""               # e.g. "/sonarr" if proxied
+# api_key_env = "SONARR_API_KEY"
+# default_languages = ["en"]  # optional per-instance override
+# check_mode = "any"          # optional per-instance override (absent = inherit)
+#
+# [[instances]]
+# kind = "radarr"
+# name = "radarr-main"
+# base_url = "http://radarr:7878"
+# api_key_env = "RADARR_API_KEY"
 
 # [hydra]               # OPTIONAL: uncomment to enable §10.3; requires NZBHYDRA_API_KEY
 # base_url = "http://nzbhydra2:5076"
@@ -102,8 +107,10 @@ radarr_titles = { "Example Movie" = ["en"] }
 check_mode_ids = { "12345" = "audio" }     # per-kind digit string in Sonarr/Radarr context
 check_mode_titles = { "Example Series" = "audio" }  # ONE global table for both kinds
 
-[overrides.instance."sonarr-main"]
+# [overrides.instance."sonarr-main"]
+# Uncomment after an instance named "sonarr-main" exists.
+# For GUI-added instances, use the live overrides in the GUI Overrides tab.
 # Optional instance-scoped scope; ranks per §7 total order
-sonarr_ids = { "12345" = ["en"] }
-sonarr_titles = { "Example Series" = ["en"] }
-check_mode_titles = { "Example Series" = "any" }
+# sonarr_ids = { "12345" = ["en"] }
+# sonarr_titles = { "Example Series" = ["en"] }
+# check_mode_titles = { "Example Series" = "any" }
