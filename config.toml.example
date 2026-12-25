@@ -56,8 +56,10 @@ password_env = "SONARRI18N_GUI_PASSWORD"
 session_ttl_secs = 86400    # > 0; default 86400
 
 # GUI-managed instances: [[instances]] seeds the SQLite database on first boot only.
-# The SQLite database is the source of truth; the GUI is the source of truth after seeding.
-# The app ignores this list after seeding. Remove all [[instances]] entries for a GUI-only deployment.
+# The SQLite database is the source of truth after seeding.
+# The GUI is the source of truth after seeding.
+# The app ignores this list after seeding, but listed entries still pass config validation before seeding.
+# Remove all [[instances]] entries for a GUI-only deployment.
 [[instances]]
 kind = "sonarr"             # sonarr | radarr
 name = "sonarr-main"

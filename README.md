@@ -174,6 +174,7 @@ Each `[[instances]]` entry sets these keys:
 - `check_mode`: an optional per-instance check mode.
 
 The instance name must match `^[a-z0-9][a-z0-9_-]{0,63}$`.
+The name `test` is reserved.
 The app builds the *arr base as `{base_url}{url_base}/api/v3`.
 It sends the API key in the `X-Api-Key` header.
 
@@ -195,6 +196,8 @@ It sends the API key in the `X-Api-Key` header.
 - An unmapped path stays unreachable for local probing.
 - `[overrides]` sets global per-kind language and check-mode overrides.
 - `[overrides.instance."<name>"]` scopes overrides to one instance.
+- In `config.toml`, `[overrides.instance."<name>"]` must match a `[[instances]]` name in `config.toml`.
+- For GUI-added instances, use the live overrides in the GUI Overrides tab.
 - The override instance name must equal an existing instance name.
 - `QUEUE_GUARD_MAX_STOPS = 3` is fixed.
 - No config key changes `QUEUE_GUARD_MAX_STOPS`.

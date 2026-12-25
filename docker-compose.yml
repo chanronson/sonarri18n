@@ -42,6 +42,8 @@ volumes:
 #
 # GUI-managed instances: the SQLite database in /data is the source of truth.
 # config.toml [[instances]] seeds the database on first boot only; later GUI
-# edits and config changes after seeding ignore that list. Instance API keys
-# stay in the SQLite database under /data and are not encrypted at rest.
-# Back up /data to keep instance API keys across redeployments.
+# edits and config changes after seeding ignore that list. The compose stack
+# still requires SONARR_API_KEY and RADARR_API_KEY while config.toml contains
+# the seed [[instances]] entries. Instance API keys stay in the SQLite
+# database under /data and are not encrypted at rest. Back up /data to keep
+# instance API keys across redeployments.

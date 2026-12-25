@@ -154,7 +154,8 @@ missing instance 404 `not_found`; duplicate create 409 `conflict`.
   Option<Vec<String>>, check_mode: Option<String>, api_key_set: bool,
   health: "ok"|"unreachable", consecutive_failures, next_poll_at_ms:
   Option<i64> }` — api_key never included.
-- Validation: name matches existing instance name regex; unique on create;
+- Validation: name matches existing instance name regex and is not the
+  reserved literal `test`; unique on create;
   kind sonarr|radarr; base_url http/https; url_base empty or starts `/`
   (trim trailing slash; reuse config validation helper); languages
   non-empty if present, normalise via `normalise_config_language`;
