@@ -8,6 +8,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 use sqlx::{Row, SqlitePool};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -436,6 +437,48 @@ pub struct ActionRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiOverrideRow {
+    pub id: i64,
+    pub scope: String,
+    pub instance: String,
+    pub kind: String,
+    pub match_type: String,
+    pub match_value: String,
+    pub languages_json: Option<String>,
+    pub check_mode: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiOverrideWrite {
+    pub scope: String,
+    pub instance: String,
+    pub kind: String,
+    pub match_type: String,
+    pub match_value: String,
+    pub languages_json: Option<String>,
+    pub check_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemFilter {
+    pub instance: Option<String>,
+    pub state: Option<String>,
+    pub verdict: Option<String>,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionWithItem {
+    pub action: ActionRow,
+    pub item_key: String,
+    pub title: String,
+    pub kind: String,
+    pub instance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAction {
     pub item_pk: i64,
     pub attempt_no: u32,
@@ -514,6 +557,32 @@ fn parse_check_mode(s: String) -> Result<CheckMode, StoreError> {
 
 fn to_u32(value: i64, column: &str) -> Result<u32, StoreError> {
     u32::try_from(value).map_err(|_| invalid(format!("column {column} out of range: {value}")))
+}
+
+fn gui_override_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<GuiOverrideRow, StoreError> {
+    Ok(GuiOverrideRow {
+        id: row.try_get("id")?,
+        scope: row.try_get("scope")?,
+        instance: row.try_get("instance")?,
+        kind: row.try_get("kind")?,
+        match_type: row.try_get("match_type")?,
+        match_value: row.try_get("match_value")?,
+        languages_json: row.try_get("languages_json")?,
+        check_mode: row.try_get("check_mode")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn file_check_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<FileCheckRow, StoreError> {
+    Ok(FileCheckRow {
+        file_fingerprint: row.try_get("file_fingerprint")?,
+        item_pk: row.try_get("item_pk")?,
+        verdict: parse_verdict(row.try_get("verdict")?)?,
+        reason: parse_reason(row.try_get("reason")?)?,
+        evidence_source: parse_evidence_source(row.try_get("evidence_source")?)?,
+        corroboration_json: row.try_get("corroboration_json")?,
+        at: row.try_get("at")?,
+    })
 }
 
 fn item_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ItemRow, StoreError> {
@@ -599,6 +668,11 @@ impl Store {
                 .execute(&pool)
                 .await?;
         }
+        // Migration 0003 (GUI): every statement is idempotent
+        // (`CREATE TABLE IF NOT EXISTS`).
+        sqlx::raw_sql(include_str!("../migrations/0003_gui.sql"))
+            .execute(&pool)
+            .await?;
         Ok(Store { pool })
     }
 
@@ -1037,6 +1111,208 @@ impl Store {
                 outcome: ActionOutcome::from_str(&row.try_get::<String, _>("outcome")?)?,
                 detail_json: row.try_get("detail_json")?,
                 at: row.try_get("at")?,
+            });
+        }
+        Ok(actions)
+    }
+
+    pub async fn get_gui_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM gui_settings WHERE key=?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(value)
+    }
+
+    pub async fn set_gui_setting(
+        &self,
+        key: &str,
+        value: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        match value {
+            Some(value) => {
+                sqlx::query(
+                    "INSERT INTO gui_settings(key, value, updated_at) VALUES (?,?,?) \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value, \
+                     updated_at=excluded.updated_at",
+                )
+                .bind(key)
+                .bind(value)
+                .bind(now_ms)
+                .execute(&self.pool)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM gui_settings WHERE key=?")
+                    .bind(key)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn list_gui_overrides(&self) -> Result<Vec<GuiOverrideRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, scope, instance, kind, match_type, match_value, languages_json, \
+             check_mode, updated_at FROM gui_overrides ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut overrides = Vec::with_capacity(rows.len());
+        for row in rows {
+            overrides.push(gui_override_from_row(&row)?);
+        }
+        Ok(overrides)
+    }
+
+    pub async fn upsert_gui_override(
+        &self,
+        input: &GuiOverrideWrite,
+        now_ms: i64,
+    ) -> Result<GuiOverrideRow, StoreError> {
+        sqlx::query(
+            "INSERT INTO gui_overrides(scope, instance, kind, match_type, match_value, \
+             languages_json, check_mode, updated_at) VALUES (?,?,?,?,?,?,?,?) \
+             ON CONFLICT(scope, instance, kind, match_type, match_value) DO UPDATE SET \
+             languages_json=excluded.languages_json, check_mode=excluded.check_mode, \
+             updated_at=excluded.updated_at",
+        )
+        .bind(&input.scope)
+        .bind(&input.instance)
+        .bind(&input.kind)
+        .bind(&input.match_type)
+        .bind(&input.match_value)
+        .bind(&input.languages_json)
+        .bind(&input.check_mode)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(
+            "SELECT id, scope, instance, kind, match_type, match_value, languages_json, \
+             check_mode, updated_at FROM gui_overrides \
+             WHERE scope=? AND instance=? AND kind=? AND match_type=? AND match_value=?",
+        )
+        .bind(&input.scope)
+        .bind(&input.instance)
+        .bind(&input.kind)
+        .bind(&input.match_type)
+        .bind(&input.match_value)
+        .fetch_one(&self.pool)
+        .await?;
+        gui_override_from_row(&row)
+    }
+
+    pub async fn delete_gui_override(&self, id: i64) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM gui_overrides WHERE id=?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn list_items_filtered(
+        &self,
+        filter: &ItemFilter,
+    ) -> Result<(Vec<ItemRow>, i64), StoreError> {
+        let instance = filter.instance.as_deref();
+        let state = filter.state.as_deref();
+        let verdict = filter.verdict.as_deref();
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM items WHERE (? IS NULL OR instance=?) \
+             AND (? IS NULL OR state=?) AND (? IS NULL OR verdict=?)",
+        )
+        .bind(instance)
+        .bind(instance)
+        .bind(state)
+        .bind(state)
+        .bind(verdict)
+        .bind(verdict)
+        .fetch_one(&self.pool)
+        .await?;
+        let limit = if filter.limit == 0 {
+            100
+        } else {
+            filter.limit.clamp(1, 500)
+        };
+        let rows = sqlx::query(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items WHERE (? IS NULL OR instance=?) \
+             AND (? IS NULL OR state=?) AND (? IS NULL OR verdict=?) \
+             ORDER BY pk LIMIT ? OFFSET ?"
+        ))
+        .bind(instance)
+        .bind(instance)
+        .bind(state)
+        .bind(state)
+        .bind(verdict)
+        .bind(verdict)
+        .bind(limit as i64)
+        .bind(filter.offset as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            items.push(item_from_row(&row)?);
+        }
+        Ok((items, total))
+    }
+
+    pub async fn state_counts(&self) -> Result<BTreeMap<String, i64>, StoreError> {
+        let rows = sqlx::query("SELECT state, COUNT(*) AS cnt FROM items GROUP BY state")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let state: String = row.try_get("state")?;
+            let count: i64 = row.try_get("cnt")?;
+            counts.insert(state, count);
+        }
+        Ok(counts)
+    }
+
+    pub async fn list_file_checks(&self, item_pk: i64) -> Result<Vec<FileCheckRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT file_fingerprint, item_pk, verdict, reason, evidence_source, \
+             corroboration_json, at FROM file_checks WHERE item_pk=? \
+             ORDER BY at, file_fingerprint",
+        )
+        .bind(item_pk)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut checks = Vec::with_capacity(rows.len());
+        for row in rows {
+            checks.push(file_check_from_row(&row)?);
+        }
+        Ok(checks)
+    }
+
+    pub async fn list_recent_actions(&self, limit: u32) -> Result<Vec<ActionWithItem>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT a.id, a.item_pk, a.attempt_no, a.step, a.outcome, a.detail_json, a.at, \
+             i.item_key, i.title, i.kind, i.instance FROM actions a \
+             JOIN items i ON i.pk=a.item_pk ORDER BY a.at DESC, a.id DESC LIMIT ?",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut actions = Vec::with_capacity(rows.len());
+        for row in rows {
+            actions.push(ActionWithItem {
+                action: ActionRow {
+                    id: row.try_get("id")?,
+                    item_pk: row.try_get("item_pk")?,
+                    attempt_no: to_u32(row.try_get("attempt_no")?, "attempt_no")?,
+                    step: row.try_get("step")?,
+                    outcome: ActionOutcome::from_str(&row.try_get::<String, _>("outcome")?)?,
+                    detail_json: row.try_get("detail_json")?,
+                    at: row.try_get("at")?,
+                },
+                item_key: row.try_get("item_key")?,
+                title: row.try_get("title")?,
+                kind: row.try_get("kind")?,
+                instance: row.try_get("instance")?,
             });
         }
         Ok(actions)
