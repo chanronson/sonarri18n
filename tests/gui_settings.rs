@@ -6,7 +6,9 @@ mod common;
 use common::FakeArrClient;
 use serde_json::{json, Value};
 use sonarri18n::arr::ArrClient;
-use sonarri18n::config::{Config, HydraConfig, InstanceConfig, InstanceKind, RuntimeSettings};
+use sonarri18n::config::{
+    Config, EngineMode, HydraConfig, InstanceConfig, InstanceKind, RuntimeSettings,
+};
 use sonarri18n::engine::Engine;
 use sonarri18n::gui::runtime_from_config;
 use sonarri18n::health::HealthRegistry;
@@ -238,6 +240,15 @@ fn base_body() -> Value {
 async fn get_settings(base: &str, token: &str) -> reqwest::Response {
     reqwest::Client::new()
         .get(format!("{base}/api/settings"))
+        .header("cookie", cookie(token))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn get_overview(base: &str, token: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("{base}/api/overview"))
         .header("cookie", cookie(token))
         .send()
         .await
@@ -1067,4 +1078,141 @@ async fn settings_get_lists_webhook_paths_for_instances() {
         fetched["server"]["webhook_paths"],
         body["server"]["webhook_paths"]
     );
+}
+
+#[tokio::test]
+async fn overview_reports_settings_mode_and_live_override() {
+    let server = start_server().await;
+    let base = &server.base_url;
+    let (token, csrf) = login(base).await;
+
+    let initial: Value = get_overview(base, &token).await.json().await.unwrap();
+    assert_eq!(initial["mode"], "dry_run");
+    assert_eq!(initial["mode_source"], "config");
+    assert_eq!(initial["config_mode"], "dry_run");
+
+    let mut body = base_body();
+    body["engine"] = json!({"mode": "enforce"});
+    let response = put_settings(base, &token, &csrf, body).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let from_settings: Value = get_overview(base, &token).await.json().await.unwrap();
+    assert_eq!(from_settings["mode"], "enforce");
+    assert_eq!(from_settings["mode_source"], "settings");
+    assert_eq!(from_settings["config_mode"], "enforce");
+
+    server.live.write().unwrap().mode = Some(EngineMode::DryRun);
+    let overridden: Value = get_overview(base, &token).await.json().await.unwrap();
+    assert_eq!(overridden["mode"], "dry_run");
+    assert_eq!(overridden["mode_source"], "live");
+    assert_eq!(overridden["config_mode"], "enforce");
+}
+
+#[tokio::test]
+async fn hydra_static_key_does_not_revive_after_disable() {
+    let mut cfg = config();
+    cfg.hydra = Some(HydraConfig {
+        base_url: "http://static-hydra.test:5076".to_string(),
+        api_key_env: "NZBHYDRA_API_KEY".to_string(),
+        tv_categories: vec![111],
+        movie_categories: vec![222],
+    });
+    let mut static_env = env();
+    static_env.insert(
+        "NZBHYDRA_API_KEY".to_string(),
+        "static-hydra-secret-777".to_string(),
+    );
+    let server = start_server_with(cfg, static_env, Some("static-hydra-secret-777")).await;
+    let base = &server.base_url;
+    let (token, csrf) = login(base).await;
+
+    let mut body = base_body();
+    body["hydra"] = hydra_input(false, "http://ignored.test", Value::Null);
+    let response = put_settings(base, &token, &csrf, body).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let stored_disabled = server
+        .store
+        .get_gui_setting("runtime_settings")
+        .await
+        .unwrap();
+    assert!(stored_disabled.is_some());
+    let get_disabled: Value = get_settings(base, &token).await.json().await.unwrap();
+    assert_eq!(get_disabled["hydra"]["enabled"], false);
+    assert_eq!(get_disabled["hydra"]["api_key_set"], false);
+
+    for api_key in [Value::Null, json!("")] {
+        let mut body = base_body();
+        body["hydra"] = hydra_input(true, "http://hydra.test:5076", api_key);
+        let response = put_settings(base, &token, &csrf, body).await;
+        assert_eq!(response.status().as_u16(), 400);
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"], "bad_request");
+        assert_eq!(
+            server
+                .store
+                .get_gui_setting("runtime_settings")
+                .await
+                .unwrap(),
+            stored_disabled
+        );
+        assert!(server
+            .live
+            .read()
+            .unwrap()
+            .settings
+            .as_ref()
+            .unwrap()
+            .hydra
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn settings_response_redacts_secret_values_in_returned_fields() {
+    let server = start_server().await;
+    let base = &server.base_url;
+    let (token, csrf) = login(base).await;
+
+    let mut body = base_body();
+    body["webhook_token"] = json!("leak-token-abc123");
+    body["path_map"] = json!({
+        "/leak-token-abc123": "/media/leak-token-abc123"
+    });
+    body["notify"] = json!({
+        "url": "https://hooks.example.test/leak-token-abc123",
+        "timeout_secs": 5
+    });
+    body["hydra"] = hydra_input(
+        true,
+        "http://hydra.test/leak-hydra-key-999",
+        json!("leak-hydra-key-999"),
+    );
+    let response = put_settings(base, &token, &csrf, body).await;
+    assert_eq!(response.status().as_u16(), 200);
+    let put_text = response.text().await.unwrap();
+    assert!(!put_text.contains("leak-token-abc123"), "{put_text}");
+    assert!(!put_text.contains("leak-hydra-key-999"), "{put_text}");
+    assert!(put_text.contains("REDACTED"), "{put_text}");
+    let put_body: Value = serde_json::from_str(&put_text).unwrap();
+    assert_eq!(
+        put_body["notify"]["url"],
+        "https://hooks.example.test/REDACTED"
+    );
+    assert_eq!(put_body["hydra"]["base_url"], "http://hydra.test/REDACTED");
+    assert_eq!(put_body["path_map"]["/REDACTED"], "/media/REDACTED");
+
+    let get_text = get_settings(base, &token).await.text().await.unwrap();
+    assert!(!get_text.contains("leak-token-abc123"), "{get_text}");
+    assert!(!get_text.contains("leak-hydra-key-999"), "{get_text}");
+    assert!(get_text.contains("REDACTED"), "{get_text}");
+    let get_body: Value = serde_json::from_str(&get_text).unwrap();
+    assert_eq!(get_body, put_body);
+
+    let stored = server
+        .store
+        .get_gui_setting("runtime_settings")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.contains("leak-token-abc123"));
+    assert!(stored.contains("leak-hydra-key-999"));
 }

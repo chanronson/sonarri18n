@@ -429,15 +429,30 @@ async fn overview(
 ) -> Result<Json<Value>, ApiError> {
     let (_session, rt) = require_auth(&state, &headers, now_ms())?;
     let redactor = &rt.redactor;
-    let live_mode = state
-        .live
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .mode;
-    let config_mode = state.config.engine.mode;
-    let (mode, mode_source) = match live_mode {
-        Some(mode) => (mode, "live"),
-        None => (config_mode, "config"),
+    let (live_mode, has_settings, mode, config_mode) = {
+        let live = state
+            .live
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let effective = live.effective_config(&state.config);
+        let config_mode = match &live.settings {
+            Some(settings) => settings.engine.mode,
+            None => state.config.engine.mode,
+        };
+        (
+            live.mode,
+            live.settings.is_some(),
+            effective.engine.mode,
+            config_mode,
+        )
+    };
+    let mode_source = if live_mode.is_some() {
+        "live"
+    } else if has_settings {
+        "settings"
+    } else {
+        "config"
     };
     let managed_instances = state.instances.configs();
     let mut instances = Vec::with_capacity(managed_instances.len());
@@ -769,7 +784,26 @@ struct SettingsHydraInput {
     movie_categories: Vec<u32>,
 }
 
-fn settings_body(state: &AppState) -> Value {
+fn redact_value(value: &mut Value, redactor: &RedactSet) {
+    match value {
+        Value::String(text) => *text = redact(text, redactor),
+        Value::Array(items) => {
+            for item in items {
+                redact_value(item, redactor);
+            }
+        }
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (key, mut item) in entries {
+                redact_value(&mut item, redactor);
+                map.insert(redact(&key, redactor), item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn settings_body(state: &AppState, redactor: &RedactSet) -> Value {
     let (live, effective) = {
         let live = state
             .live
@@ -802,7 +836,7 @@ fn settings_body(state: &AppState) -> Value {
             .is_some_and(|hydra| !hydra.api_key.trim().is_empty()),
         None => state.engine.static_hydra_api_key().is_some(),
     };
-    json!({
+    let mut body = json!({
         "server": {
             "webhook_token_set": webhook_token_set,
             "webhook_path_template": webhook_path_template,
@@ -823,15 +857,17 @@ fn settings_body(state: &AppState) -> Value {
             "movie_categories": hydra_cfg.movie_categories,
             "api_key_set": hydra_api_key_set,
         },
-    })
+    });
+    redact_value(&mut body, redactor);
+    body
 }
 
 async fn get_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let (_session, _rt) = require_auth(&state, &headers, now_ms())?;
-    Ok(Json(settings_body(&state)))
+    let (_session, rt) = require_auth(&state, &headers, now_ms())?;
+    Ok(Json(settings_body(&state, &rt.redactor)))
 }
 
 async fn put_settings(
@@ -856,7 +892,10 @@ async fn put_settings(
             .and_then(|settings| settings.hydra.as_ref())
             .map(|hydra| hydra.api_key.clone())
             .filter(|key| !key.trim().is_empty());
-        let hydra_key = stored_key.or_else(|| state.engine.static_hydra_api_key());
+        let hydra_key = match &live.settings {
+            Some(_) => stored_key,
+            None => state.engine.static_hydra_api_key(),
+        };
         (effective_token, hydra_key)
     };
 
@@ -938,7 +977,8 @@ async fn put_settings(
         }
     }
     reload_live(&state, &rt).await?;
-    Ok(Json(settings_body(&state)))
+    state.poll_trigger.notify_one();
+    Ok(Json(settings_body(&state, &rt.redactor)))
 }
 
 #[derive(Deserialize)]
