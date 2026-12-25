@@ -8,6 +8,7 @@ pub mod evidence;
 pub mod health;
 pub mod hydra;
 pub mod lang;
+pub mod live;
 pub mod notify;
 pub mod poller;
 pub mod probe;

@@ -24,6 +24,7 @@ use crate::lang::{
     language_map_from_entries, language_matches, normalise_language, ChineseFamily, LangCode,
     LanguageMap, MatchClass,
 };
+use crate::live::{LiveInstanceOverrides, LiveOverrides, LiveState};
 use crate::probe::{title_language_tokens, ProbeCache, ProbeService};
 use crate::redact::{redact, RedactSet};
 use crate::store::{
@@ -32,7 +33,7 @@ use crate::store::{
     StoreError,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -228,27 +229,136 @@ fn instance_title_map(
     }
 }
 
-fn resolve_check_mode(
+fn live_instance_id_map(
+    overrides: &LiveInstanceOverrides,
+    kind: InstanceKind,
+) -> &BTreeMap<String, Vec<LangCode>> {
+    match kind {
+        InstanceKind::Sonarr => &overrides.sonarr_ids,
+        InstanceKind::Radarr => &overrides.radarr_ids,
+    }
+}
+
+fn live_instance_title_map(
+    overrides: &LiveInstanceOverrides,
+    kind: InstanceKind,
+) -> &BTreeMap<String, Vec<LangCode>> {
+    match kind {
+        InstanceKind::Sonarr => &overrides.sonarr_titles,
+        InstanceKind::Radarr => &overrides.radarr_titles,
+    }
+}
+
+fn live_global_id_map(
+    overrides: &LiveOverrides,
+    kind: InstanceKind,
+) -> &BTreeMap<String, Vec<LangCode>> {
+    match kind {
+        InstanceKind::Sonarr => &overrides.sonarr_ids,
+        InstanceKind::Radarr => &overrides.radarr_ids,
+    }
+}
+
+fn live_global_title_map(
+    overrides: &LiveOverrides,
+    kind: InstanceKind,
+) -> &BTreeMap<String, Vec<LangCode>> {
+    match kind {
+        InstanceKind::Sonarr => &overrides.sonarr_titles,
+        InstanceKind::Radarr => &overrides.radarr_titles,
+    }
+}
+
+fn live_instance_check_mode_ids(
+    overrides: &LiveInstanceOverrides,
+    kind: InstanceKind,
+) -> &BTreeMap<String, CheckMode> {
+    match kind {
+        InstanceKind::Sonarr => &overrides.sonarr_check_mode_ids,
+        InstanceKind::Radarr => &overrides.radarr_check_mode_ids,
+    }
+}
+
+fn live_instance_check_mode_titles(
+    overrides: &LiveInstanceOverrides,
+    kind: InstanceKind,
+) -> &BTreeMap<String, CheckMode> {
+    match kind {
+        InstanceKind::Sonarr => &overrides.sonarr_check_mode_titles,
+        InstanceKind::Radarr => &overrides.radarr_check_mode_titles,
+    }
+}
+
+fn live_global_check_mode_ids(
+    overrides: &LiveOverrides,
+    kind: InstanceKind,
+) -> &BTreeMap<String, CheckMode> {
+    match kind {
+        InstanceKind::Sonarr => &overrides.sonarr_check_mode_ids,
+        InstanceKind::Radarr => &overrides.radarr_check_mode_ids,
+    }
+}
+
+fn live_global_check_mode_titles(
+    overrides: &LiveOverrides,
+    kind: InstanceKind,
+) -> &BTreeMap<String, CheckMode> {
+    match kind {
+        InstanceKind::Sonarr => &overrides.sonarr_check_mode_titles,
+        InstanceKind::Radarr => &overrides.radarr_check_mode_titles,
+    }
+}
+
+/// Resolves check mode consulting live overrides before config at each
+/// rank (§6/§7). Live maps are kind-specific.
+pub fn resolve_check_mode_with_live(
     input: &DerivationInput,
     config: &Config,
     instance: &InstanceConfig,
+    live: &LiveOverrides,
 ) -> CheckMode {
     let id = item_id(input);
-    let instance_overrides = config.overrides.instance.get(&instance.name);
-    if let (Some(id), Some(overrides)) = (&id, instance_overrides) {
-        if let Some(mode) = overrides.check_mode_ids.get(id) {
+    let live_instance = live.instance.get(&instance.name);
+    let config_instance = config.overrides.instance.get(&instance.name);
+
+    // Rank 1: instance ID (live then config). Rank 2: global ID.
+    if let Some(id) = &id {
+        if let Some(overrides) = live_instance {
+            if let Some(mode) = live_instance_check_mode_ids(overrides, input.kind).get(id) {
+                return *mode;
+            }
+        }
+        if let Some(overrides) = config_instance {
+            if let Some(mode) = overrides.check_mode_ids.get(id) {
+                return *mode;
+            }
+        }
+        if let Some(mode) = live_global_check_mode_ids(live, input.kind).get(id) {
             return *mode;
         }
-    }
-    if let Some(id) = &id {
         if let Some(mode) = config.overrides.check_mode_ids.get(id) {
             return *mode;
         }
     }
-    if let Some(overrides) = instance_overrides {
+    // Rank 3: instance title (live then config). Rank 4: global title.
+    if let Some(overrides) = live_instance {
+        if let Some(mode) = lookup_check_mode_title(
+            live_instance_check_mode_titles(overrides, input.kind),
+            &input.title,
+        ) {
+            return mode;
+        }
+    }
+    if let Some(overrides) = config_instance {
         if let Some(mode) = lookup_check_mode_title(&overrides.check_mode_titles, &input.title) {
             return mode;
         }
+    }
+    if let Some(mode) = lookup_check_mode_title(
+        live_global_check_mode_titles(live, input.kind),
+        &input.title,
+    ) {
+        return mode;
     }
     if let Some(mode) = lookup_check_mode_title(&config.overrides.check_mode_titles, &input.title) {
         return mode;
@@ -259,32 +369,47 @@ fn resolve_check_mode(
     config.engine.check_mode
 }
 
-/// Computes `E` and `check_mode` for one item (§7 total order).
-/// Stops at the first rank returning a non-empty, normalisable value;
-/// rank 9 (`expected: None`, `no_expected_language`) is reached only
-/// when ranks 1-8 yield nothing, never by guessing.
-pub fn derive_languages(
+pub fn resolve_check_mode(
+    input: &DerivationInput,
+    config: &Config,
+    instance: &InstanceConfig,
+) -> CheckMode {
+    resolve_check_mode_with_live(input, config, instance, &LiveOverrides::default())
+}
+
+/// Computes `E` and `check_mode` for one item (§7 total order), with live
+/// overrides consulted before config at each rank. Stops at the first rank
+/// returning a non-empty, normalisable value.
+pub fn derive_languages_with_live(
     input: &DerivationInput,
     profile: Option<&QualityProfile>,
     custom_formats: &[CustomFormat],
     language_map: &LanguageMap,
     config: &Config,
     instance: &InstanceConfig,
+    live: &LiveOverrides,
 ) -> DerivationResult {
     // `profile_or_config` is the only v1 derivation strategy (§7, A1);
     // the enum has no other variant, so unknown values cannot reach here.
     let DerivationStrategy::ProfileOrConfig = config.language.derivation_strategy;
     let family = config.language.chinese_family;
-    let check_mode = resolve_check_mode(input, config, instance);
+    let check_mode = resolve_check_mode_with_live(input, config, instance, live);
     let instance_overrides = config.overrides.instance.get(&instance.name);
+    let live_instance = live.instance.get(&instance.name);
     let id = item_id(input);
 
-    // Rank 1: instance ID. Rank 2: global ID.
+    // Rank 1: instance ID (live then config). Rank 2: global ID.
     for candidate in [
+        live_instance.and_then(|overrides| {
+            id.as_ref()
+                .and_then(|id| live_instance_id_map(overrides, input.kind).get(id))
+        }),
         instance_overrides.and_then(|overrides| {
             id.as_ref()
                 .and_then(|id| instance_id_map(overrides, input.kind).get(id))
         }),
+        id.as_ref()
+            .and_then(|id| live_global_id_map(live, input.kind).get(id)),
         id.as_ref()
             .and_then(|id| global_id_map(&config.overrides, input.kind).get(id)),
     ] {
@@ -295,11 +420,15 @@ pub fn derive_languages(
             };
         }
     }
-    // Rank 3: instance title. Rank 4: global title.
+    // Rank 3: instance title (live then config). Rank 4: global title.
     for candidate in [
+        live_instance.and_then(|overrides| {
+            lookup_title(live_instance_title_map(overrides, input.kind), &input.title)
+        }),
         instance_overrides.and_then(|overrides| {
             lookup_title(instance_title_map(overrides, input.kind), &input.title)
         }),
+        lookup_title(live_global_title_map(live, input.kind), &input.title),
         lookup_title(
             global_title_map(&config.overrides, input.kind),
             &input.title,
@@ -364,6 +493,26 @@ pub fn derive_languages(
     }
 }
 
+/// Compatibility wrapper: derives with no live overrides.
+pub fn derive_languages(
+    input: &DerivationInput,
+    profile: Option<&QualityProfile>,
+    custom_formats: &[CustomFormat],
+    language_map: &LanguageMap,
+    config: &Config,
+    instance: &InstanceConfig,
+) -> DerivationResult {
+    derive_languages_with_live(
+        input,
+        profile,
+        custom_formats,
+        language_map,
+        config,
+        instance,
+        &LiveOverrides::default(),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Engine state machine, guards, retries, dry-run, and notifications (T9)
 // ---------------------------------------------------------------------------
@@ -380,6 +529,8 @@ pub enum EngineError {
     ItemNotFound(String),
     #[error("invalid engine state: {0}")]
     Invalid(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -416,6 +567,12 @@ pub struct NotifyTrigger {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProcessResult {
     pub notifications: Vec<NotifyTrigger>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiDeleteResult {
+    pub outcome: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -797,9 +954,35 @@ pub struct Engine {
     health_registry: Option<Arc<HealthRegistry>>,
     hydra: Option<Arc<HydraClient>>,
     redactor: Arc<RedactSet>,
+    live: Arc<RwLock<LiveState>>,
 }
 
 impl Engine {
+    /// Attaches the shared live state used by the GUI and engine (§6).
+    pub fn with_live_state(mut self, live: Arc<RwLock<LiveState>>) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// Returns the shared live state handle.
+    pub fn live_state(&self) -> Arc<RwLock<LiveState>> {
+        self.live.clone()
+    }
+
+    /// Live `engine_mode` if set, else `config.engine.mode`.
+    pub fn effective_mode(&self) -> EngineMode {
+        self.read_live_state()
+            .mode
+            .unwrap_or(self.config.engine.mode)
+    }
+
+    fn read_live_state(&self) -> LiveState {
+        self.live
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Attaches the shared instance health registry (T10 startup step 7;
     /// mirrors the Task 15 `with_hydra` pattern).
     pub fn with_health_registry(mut self, registry: Arc<HealthRegistry>) -> Self {
@@ -915,6 +1098,7 @@ impl Engine {
             health_registry: None,
             hydra: None,
             redactor: Arc::new(RedactSet::empty()),
+            live: Arc::new(RwLock::new(LiveState::default())),
         };
         // Boot load succeeded for an instance: revive terminal Unknowns a
         // previous run stamped cache_incomplete while its cache was down.
@@ -1157,13 +1341,15 @@ impl Engine {
             title: item.title.clone(),
             original_language,
         };
-        Ok(derive_languages(
+        let live = self.read_live_state();
+        Ok(derive_languages_with_live(
             &input,
             profile.as_ref(),
             &formats,
             &language_map,
             &self.config,
             instance,
+            &live.overrides,
         ))
     }
 
@@ -1352,19 +1538,26 @@ impl Engine {
         // config defaults (AG1). expected=None + cache_incomplete flag
         // flows to a revivable Unknown(no_expected_language).
         let cache_incomplete = !cache_complete || profile_unresolved;
+        let live = self.read_live_state();
         let derivation = if cache_complete && !profile_unresolved {
-            derive_languages(
+            derive_languages_with_live(
                 &input,
                 profile,
                 &formats,
                 &language_map,
                 &self.config,
                 instance,
+                &live.overrides,
             )
         } else {
             DerivationResult {
                 expected: None,
-                check_mode: resolve_check_mode(&input, &self.config, instance),
+                check_mode: resolve_check_mode_with_live(
+                    &input,
+                    &self.config,
+                    instance,
+                    &live.overrides,
+                ),
             }
         };
         let expected_json = expected_to_json(derivation.expected.as_ref());
@@ -1591,7 +1784,7 @@ impl Engine {
         }
 
         let mut guard_a_checked = false;
-        if self.config.engine.mode == EngineMode::Enforce {
+        if self.effective_mode() == EngineMode::Enforce {
             match item.current_step {
                 Some(RemediationStep::FinalRecheck) => {
                     return self.final_recheck_wake(item, now_ms).await;
@@ -1706,7 +1899,7 @@ impl Engine {
                 Ok(ProcessResult::default())
             }
             Verdict::Fail => {
-                if self.config.engine.mode == EngineMode::DryRun {
+                if self.effective_mode() == EngineMode::DryRun {
                     item.state = ItemState::WouldRemediate;
                     item.next_action_at = None;
                     clear_lease(&mut item);
@@ -3554,6 +3747,144 @@ impl Engine {
             }
         }
         Ok(names)
+    }
+
+    fn gui_item_busy(item: &ItemRow, now_ms: i64) -> bool {
+        item.state == ItemState::InProgress
+            || (item.lease_owner.is_some()
+                && item
+                    .lease_expires_at
+                    .is_none_or(|expires| expires >= now_ms))
+    }
+
+    /// GUI explicit re-check (§7): refuses leased/InProgress items, resets
+    /// state to Pending with probe retries cleared, keeps remediation
+    /// attempts, then runs the normal processing path.
+    pub async fn gui_recheck(
+        &self,
+        item_key: &str,
+        now_ms: i64,
+    ) -> Result<ProcessResult, EngineError> {
+        let mut item = self
+            .store
+            .get_item(item_key)
+            .await?
+            .ok_or_else(|| EngineError::ItemNotFound(item_key.to_string()))?;
+        if Self::gui_item_busy(&item, now_ms) {
+            return Err(EngineError::Conflict("item_busy".to_string()));
+        }
+        item.state = ItemState::Pending;
+        item.next_action_at = None;
+        item.probe_retries = 0;
+        clear_lease(&mut item);
+        clear_resume(&mut item);
+        self.store.save_item(&item, now_ms).await?;
+        self.process_item(item_key, now_ms).await
+    }
+
+    /// GUI explicit force remediation (§7): requires effective Enforce,
+    /// refuses leased/InProgress items, resets to Pending due now, and
+    /// keeps remediation attempts and normal guards/caps.
+    pub async fn gui_force_remediate(
+        &self,
+        item_key: &str,
+        now_ms: i64,
+    ) -> Result<ProcessResult, EngineError> {
+        let mut item = self
+            .store
+            .get_item(item_key)
+            .await?
+            .ok_or_else(|| EngineError::ItemNotFound(item_key.to_string()))?;
+        if self.effective_mode() != EngineMode::Enforce {
+            return Err(EngineError::Conflict("dry_run_active".to_string()));
+        }
+        if Self::gui_item_busy(&item, now_ms) {
+            return Err(EngineError::Conflict("item_busy".to_string()));
+        }
+        item.state = ItemState::Pending;
+        item.next_action_at = Some(now_ms);
+        clear_lease(&mut item);
+        clear_resume(&mut item);
+        self.store.save_item(&item, now_ms).await?;
+        self.process_item(item_key, now_ms).await
+    }
+
+    /// GUI explicit delete-file action (§7). Calls only the *arr API and
+    /// records a `delete_file` action; never changes item state or unlinks
+    /// local files.
+    pub async fn gui_delete_file(
+        &self,
+        item_key: &str,
+        now_ms: i64,
+    ) -> Result<GuiDeleteResult, EngineError> {
+        let item = self
+            .store
+            .get_item(item_key)
+            .await?
+            .ok_or_else(|| EngineError::ItemNotFound(item_key.to_string()))?;
+        let Some(file_id) = item.file_id else {
+            return Err(EngineError::Conflict("no_file_id".to_string()));
+        };
+        let client = self.arr_client(&item.instance)?;
+        let (outcome, action_outcome, message, detail_json) =
+            match client.delete_file(item.kind, file_id).await {
+                Ok(DeleteOutcome::Deleted) => (
+                    "deleted",
+                    ActionOutcome::Success,
+                    String::new(),
+                    r#"{"source":"gui"}"#.to_string(),
+                ),
+                Ok(DeleteOutcome::AlreadyGone) => (
+                    "already_gone",
+                    ActionOutcome::NoOp,
+                    String::new(),
+                    r#"{"source":"gui"}"#.to_string(),
+                ),
+                Ok(DeleteOutcome::Rejected { status, message }) => {
+                    let redacted = redact(&message, &self.redactor);
+                    let detail = format!(
+                        r#"{{"source":"gui","status":{},"message":{}}}"#,
+                        status,
+                        serde_json::to_string(&redacted).unwrap_or_else(|_| "\"\"".to_string())
+                    );
+                    ("rejected", ActionOutcome::Rejected, redacted, detail)
+                }
+                Err(error) if error.kind == ArrErrorKind::NotFound => (
+                    "already_gone",
+                    ActionOutcome::NoOp,
+                    String::new(),
+                    r#"{"source":"gui"}"#.to_string(),
+                ),
+                Err(error) => {
+                    let redacted = redact(&error.message, &self.redactor);
+                    let message_json =
+                        serde_json::to_string(&redacted).unwrap_or_else(|_| "\"\"".to_string());
+                    let detail = match error.status {
+                        Some(status) => format!(
+                            r#"{{"source":"gui","status":{},"message":{}}}"#,
+                            status, message_json
+                        ),
+                        None => {
+                            format!(r#"{{"source":"gui","message":{}}}"#, message_json)
+                        }
+                    };
+                    ("error", ActionOutcome::Error, redacted, detail)
+                }
+            };
+        self.store
+            .insert_action(&NewAction {
+                item_pk: item.pk,
+                attempt_no: item.remediation_attempts,
+                step: "delete_file".to_string(),
+                outcome: action_outcome,
+                detail_json,
+                at: now_ms,
+            })
+            .await?;
+        Ok(GuiDeleteResult {
+            outcome: outcome.to_string(),
+            message,
+        })
     }
 
     async fn save_and_notify(
