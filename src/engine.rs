@@ -3800,6 +3800,43 @@ impl Engine {
         }
     }
 
+    /// Persists GUI re-derivation output and resets the item atomically.
+    /// Re-reads the row and refuses busy/concurrently changed items without
+    /// overwriting state, lease, or progress.
+    async fn persist_gui_derivation_and_reset(
+        &self,
+        item_key: &str,
+        expected_updated_at: i64,
+        derived: &ItemRow,
+        next_action_at: Option<i64>,
+        now_ms: i64,
+    ) -> Result<(), EngineError> {
+        let current = self
+            .store
+            .get_item(item_key)
+            .await?
+            .ok_or_else(|| EngineError::ItemNotFound(item_key.to_string()))?;
+        if Self::gui_item_busy(&current, now_ms) {
+            return Err(EngineError::Conflict("item_busy".to_string()));
+        }
+        let applied = self
+            .store
+            .gui_apply_derivation_and_reset(
+                item_key,
+                expected_updated_at,
+                &derived.expected_json,
+                derived.check_mode,
+                derived.cache_incomplete,
+                next_action_at,
+                now_ms,
+            )
+            .await?;
+        if !applied {
+            return Err(EngineError::Conflict("item_busy".to_string()));
+        }
+        Ok(())
+    }
+
     /// GUI explicit re-check (§7): refuses leased/InProgress items, resets
     /// state to Pending with probe retries cleared, keeps remediation
     /// attempts, then runs the normal processing path.
@@ -3816,13 +3853,10 @@ impl Engine {
         if Self::gui_item_busy(&item, now_ms) {
             return Err(EngineError::Conflict("item_busy".to_string()));
         }
+        let original_updated_at = item.updated_at;
         self.refresh_derivation_for_gui(&mut item).await;
-        item.state = ItemState::Pending;
-        item.next_action_at = None;
-        item.probe_retries = 0;
-        clear_lease(&mut item);
-        clear_resume(&mut item);
-        self.store.save_item(&item, now_ms).await?;
+        self.persist_gui_derivation_and_reset(item_key, original_updated_at, &item, None, now_ms)
+            .await?;
         self.process_item(item_key, now_ms).await
     }
 
@@ -3845,12 +3879,19 @@ impl Engine {
         if Self::gui_item_busy(&item, now_ms) {
             return Err(EngineError::Conflict("item_busy".to_string()));
         }
+        let original_updated_at = item.updated_at;
         self.refresh_derivation_for_gui(&mut item).await;
-        item.state = ItemState::Pending;
-        item.next_action_at = Some(now_ms);
-        clear_lease(&mut item);
-        clear_resume(&mut item);
-        self.store.save_item(&item, now_ms).await?;
+        if self.effective_mode() != EngineMode::Enforce {
+            return Err(EngineError::Conflict("dry_run_active".to_string()));
+        }
+        self.persist_gui_derivation_and_reset(
+            item_key,
+            original_updated_at,
+            &item,
+            Some(now_ms),
+            now_ms,
+        )
+        .await?;
         self.process_item(item_key, now_ms).await
     }
 

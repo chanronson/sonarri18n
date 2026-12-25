@@ -710,6 +710,43 @@ impl Store {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Atomically applies GUI re-derivation output and resets the item for
+    /// processing. Updates only the derivation/reset fields so a stale row
+    /// cannot overwrite identity, progress, or lease changes. Returns false
+    /// when the row is missing, changed since `expected_updated_at`, or busy
+    /// (InProgress or an unexpired/indefinite lease), leaving it untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn gui_apply_derivation_and_reset(
+        &self,
+        item_key: &str,
+        expected_updated_at: i64,
+        expected_json: &str,
+        check_mode: CheckMode,
+        cache_incomplete: bool,
+        next_action_at: Option<i64>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE items SET expected_json=?, check_mode=?, cache_incomplete=?, state='Pending', \
+             next_action_at=?, probe_retries=0, current_step=NULL, recheck_next_step=NULL, \
+             arr_command_id=NULL, arr_search_issued_at=NULL, round_started_at=NULL, \
+             lease_owner=NULL, lease_expires_at=NULL, updated_at=? \
+             WHERE item_key=? AND updated_at=? AND state != 'InProgress' AND \
+             (lease_owner IS NULL OR (lease_expires_at IS NOT NULL AND lease_expires_at < ?))",
+        )
+        .bind(expected_json)
+        .bind(enum_text(&Some(check_mode)).unwrap_or_default())
+        .bind(cache_incomplete as i64)
+        .bind(next_action_at)
+        .bind(now_ms)
+        .bind(item_key)
+        .bind(expected_updated_at)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Release the lease before a durable wait (§9.5): an `InProgress`
     /// row moves to `WaitingAction`; terminal/other states keep their
     /// state and only lose the lease fields.

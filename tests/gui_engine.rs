@@ -35,9 +35,17 @@ struct ArrState {
     delete_calls: Vec<(InstanceKind, i64)>,
     fail_languages: bool,
     fail_series: bool,
+    claim_on_series: Option<ConcurrentClaim>,
     history: HistoryPage,
     queue: Vec<QueueItem>,
     mutating_log: Vec<String>,
+}
+
+struct ConcurrentClaim {
+    store: Arc<Store>,
+    item_key: String,
+    now_ms: i64,
+    lease_secs: i64,
 }
 
 struct ScriptedArr {
@@ -75,6 +83,21 @@ impl ScriptedArr {
 
     fn set_fail_series(&self, fail: bool) {
         self.state.lock().unwrap().fail_series = fail;
+    }
+
+    fn set_claim_on_series(
+        &self,
+        store: Arc<Store>,
+        item_key: String,
+        now_ms: i64,
+        lease_secs: i64,
+    ) {
+        self.state.lock().unwrap().claim_on_series = Some(ConcurrentClaim {
+            store,
+            item_key,
+            now_ms,
+            lease_secs,
+        });
     }
 
     fn set_delete_result(&self, result: Result<DeleteOutcome, ArrError>) {
@@ -117,6 +140,20 @@ impl ArrClient for ScriptedArr {
                 None,
                 "series unavailable",
             ));
+        }
+        let claim = self.state.lock().unwrap().claim_on_series.take();
+        if let Some(claim) = claim {
+            let claimed = claim
+                .store
+                .claim_item(
+                    &claim.item_key,
+                    "poller:concurrent",
+                    claim.now_ms,
+                    claim.lease_secs,
+                )
+                .await
+                .unwrap();
+            assert!(claimed, "concurrent claim must win during series fetch");
         }
         Ok(Series::default())
     }
@@ -1197,6 +1234,73 @@ async fn gui_recheck_fails_closed_when_rederivation_fails() {
     assert_eq!(row.verdict, Some(Verdict::Unknown));
     assert_eq!(row.reason, Some(ReasonCode::NoExpectedLanguage));
     assert_eq!(row.state, ItemState::DoneUnknown);
+}
+
+#[tokio::test]
+async fn gui_recheck_and_force_reject_concurrent_claim_during_rederivation() {
+    // Re-check in dry-run.
+    let rig = Rig::new(EngineMode::DryRun, |_| {}).await;
+    let p = rig.payload(7, &[1], "dl-1");
+    let mut row = rig.accept(&p, NOW).await;
+    row.expected_json = r#"["en"]"#.to_string();
+    row.check_mode = CheckMode::Any;
+    row.state = ItemState::DonePass;
+    row.verdict = Some(Verdict::Pass);
+    rig.save(&row).await;
+    rig.live
+        .write()
+        .unwrap()
+        .overrides
+        .sonarr_ids
+        .insert("7".to_string(), vec!["ja".to_string()]);
+    rig.arr
+        .set_claim_on_series(rig.store.clone(), p.item_key.clone(), NOW + 10, 120);
+    match rig.engine.gui_recheck(&p.item_key, NOW + 10).await {
+        Err(EngineError::Conflict(message)) => assert_eq!(message, "item_busy"),
+        other => panic!("expected item_busy conflict, got {other:?}"),
+    }
+    let row = rig.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::InProgress);
+    assert_eq!(row.lease_owner.as_deref(), Some("poller:concurrent"));
+    assert_eq!(row.expected_json, r#"["en"]"#);
+    assert_eq!(row.next_action_at, None);
+    assert!(rig.arr.mutating_calls().is_empty());
+    assert!(rig.actions(&p.item_key).await.is_empty());
+
+    // Force remediation in enforce mode.
+    let rig = Rig::new(EngineMode::Enforce, |cfg| {
+        cfg.remediation.mark_failed = true;
+    })
+    .await;
+    let p = rig.payload(7, &[1], "dl-1");
+    let mut row = rig.accept(&p, NOW).await;
+    row.expected_json = r#"["en"]"#.to_string();
+    row.check_mode = CheckMode::Any;
+    row.state = ItemState::DonePass;
+    row.verdict = Some(Verdict::Pass);
+    row.remediation_attempts = 1;
+    rig.save(&row).await;
+    let next_action_before = rig.item(&p.item_key).await.next_action_at;
+    rig.live
+        .write()
+        .unwrap()
+        .overrides
+        .sonarr_ids
+        .insert("7".to_string(), vec!["ja".to_string()]);
+    let mutations_before = rig.arr.mutating_calls();
+    rig.arr
+        .set_claim_on_series(rig.store.clone(), p.item_key.clone(), NOW + 100, 120);
+    match rig.engine.gui_force_remediate(&p.item_key, NOW + 100).await {
+        Err(EngineError::Conflict(message)) => assert_eq!(message, "item_busy"),
+        other => panic!("expected item_busy conflict, got {other:?}"),
+    }
+    let row = rig.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::InProgress);
+    assert_eq!(row.lease_owner.as_deref(), Some("poller:concurrent"));
+    assert_eq!(row.expected_json, r#"["en"]"#);
+    assert_eq!(row.remediation_attempts, 1);
+    assert_eq!(row.next_action_at, next_action_before);
+    assert_eq!(rig.arr.mutating_calls(), mutations_before);
 }
 
 #[tokio::test]
