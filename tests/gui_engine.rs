@@ -729,6 +729,34 @@ async fn live_check_mode_precedence_per_kind_and_incomplete_cache_path() {
 }
 
 #[tokio::test]
+async fn invalid_languages_json_returns_store_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("ledger.db")).await.unwrap();
+    let row = store
+        .upsert_gui_override(
+            &GuiOverrideWrite {
+                scope: "global".to_string(),
+                instance: String::new(),
+                kind: "sonarr".to_string(),
+                match_type: "id".to_string(),
+                match_value: "100".to_string(),
+                languages_json: Some("{not-json".to_string()),
+                check_mode: Some("any".to_string()),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    match load_live_state(&store).await {
+        Err(StoreError::Invalid(message)) => {
+            assert!(message.contains(&row.id.to_string()));
+            assert!(message.contains("languages_json"));
+        }
+        other => panic!("expected StoreError::Invalid, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn mode_override_changes_effective_mode_and_enforce_decisions() {
     let rig = Rig::new(EngineMode::Enforce, |cfg| {
         cfg.remediation.mark_failed = true;

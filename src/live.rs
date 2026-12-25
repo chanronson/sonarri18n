@@ -87,7 +87,14 @@ pub async fn load_live_state(store: &Store) -> Result<LiveState, StoreError> {
             }
         };
         let languages = match &row.languages_json {
-            Some(json) => Some(serde_json::from_str::<Vec<LangCode>>(json)?),
+            Some(json) => Some(
+                serde_json::from_str::<Vec<LangCode>>(json).map_err(|error| {
+                    StoreError::Invalid(format!(
+                        "override {} field languages_json is invalid: {error}",
+                        row.id
+                    ))
+                })?,
+            ),
             None => None,
         };
         let check_mode = match &row.check_mode {
