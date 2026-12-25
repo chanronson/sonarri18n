@@ -1,5 +1,7 @@
 # sonarri18n
 
+<p align="center"><img src="src/gui/assets/logo.webp" alt="sonarri18n logo" width="180"></p>
+
 sonarri18n verifies the language of media that Sonarr or Radarr downloads.
 It probes each file with ffprobe and compares the result with the expected language.
 It remediates a confirmed mismatch through the *arr API only in `enforce` mode.

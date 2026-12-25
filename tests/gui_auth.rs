@@ -155,6 +155,7 @@ async fn disabled_gui_routes_return_404() {
         "/",
         "/assets/gui.css",
         "/assets/gui.js",
+        "/assets/logo.webp",
         "/api/overview",
         "/api/items",
         "/api/items/missing",
@@ -180,6 +181,30 @@ async fn disabled_gui_routes_return_404() {
         assert_eq!(status, 404, "POST {path}");
         assert_eq!(code, "not_found", "POST {path}");
     }
+}
+
+#[tokio::test]
+async fn logo_asset_served_as_webp() {
+    let server = start_server(enabled_config(3600), gui_env()).await;
+    let response = client()
+        .get(format!("{}/assets/logo.webp", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("image/webp")
+    );
+    let bytes = response.bytes().await.unwrap();
+    let expected = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui/assets/logo.webp"),
+    )
+    .unwrap();
+    assert_eq!(&bytes[..], &expected[..]);
 }
 
 #[tokio::test]
@@ -542,7 +567,12 @@ async fn auth_responses_no_store_and_gui_has_frame_headers() {
         Some("no-store")
     );
 
-    for route in ["/", "/assets/gui.css", "/assets/gui.js"] {
+    for route in [
+        "/",
+        "/assets/gui.css",
+        "/assets/gui.js",
+        "/assets/logo.webp",
+    ] {
         let response = client().get(format!("{base}{route}")).send().await.unwrap();
         assert_eq!(response.status().as_u16(), 200);
         assert_eq!(

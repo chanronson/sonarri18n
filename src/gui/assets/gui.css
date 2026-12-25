@@ -175,6 +175,29 @@ label {
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.08);
 }
 
+.logo {
+  display: block;
+  object-fit: contain;
+  border-radius: 18%;
+}
+
+.logo-login {
+  width: 7rem;
+  height: 7rem;
+  margin: 0 auto 0.75rem;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.logo-topbar {
+  width: 2rem;
+  height: 2rem;
+}
+
 .stack {
   display: flex;
   flex-direction: column;

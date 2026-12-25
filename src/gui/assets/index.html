@@ -4,11 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>sonarri18n</title>
+  <link rel="icon" type="image/webp" href="/assets/logo.webp">
   <link rel="stylesheet" href="/assets/gui.css">
 </head>
 <body>
   <div id="login-view" class="login-view">
     <main class="login-card">
+      <img class="logo logo-login" src="/assets/logo.webp" alt="sonarri18n logo">
       <h1>sonarri18n</h1>
       <p class="muted">Log in to manage the media ledger.</p>
       <form id="login-form" class="stack">
@@ -24,7 +26,10 @@
 
   <div id="app-view" class="app-view hidden">
     <header class="topbar">
-      <h1>sonarri18n</h1>
+      <h1 class="brand">
+        <img class="logo logo-topbar" src="/assets/logo.webp" alt="">
+        sonarri18n
+      </h1>
       <nav class="tabs" role="tablist" aria-label="Views">
         <button type="button" class="tab active" data-tab="overview" role="tab" aria-selected="true">Overview</button>
         <button type="button" class="tab" data-tab="instances" role="tab" aria-selected="false">Instances</button>

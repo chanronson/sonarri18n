@@ -122,6 +122,39 @@ fn js_requests_all_api_routes() {
 }
 
 #[test]
+fn index_uses_embedded_logo_as_brand_and_favicon() {
+    let html = asset("index.html");
+    assert!(
+        html.contains("rel=\"icon\" type=\"image/webp\" href=\"/assets/logo.webp\""),
+        "index.html must use the logo as favicon"
+    );
+    assert!(
+        html.contains("class=\"logo logo-login\" src=\"/assets/logo.webp\""),
+        "login view must show the app logo"
+    );
+    assert!(
+        html.contains("class=\"logo logo-topbar\" src=\"/assets/logo.webp\""),
+        "topbar must show the app logo"
+    );
+    let css = asset("gui.css");
+    assert!(
+        css.contains(".logo-login"),
+        "gui.css must style the login logo"
+    );
+    assert!(
+        css.contains(".logo-topbar"),
+        "gui.css must style the topbar logo"
+    );
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui/assets/logo.webp");
+    let bytes = fs::read(&path).expect("read logo.webp");
+    assert!(bytes.starts_with(b"RIFF"), "logo.webp must be a WebP image");
+    assert!(
+        &bytes[8..12] == b"WEBP",
+        "logo.webp must have WEBP signature"
+    );
+}
+
+#[test]
 fn css_has_no_external_urls() {
     for (name, text) in [
         ("gui.css", asset("gui.css")),

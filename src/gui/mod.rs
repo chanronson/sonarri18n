@@ -39,6 +39,7 @@ use tokio::sync::Notify;
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const GUI_CSS: &str = include_str!("assets/gui.css");
 const GUI_JS: &str = include_str!("assets/gui.js");
+const LOGO_WEBP: &[u8] = include_bytes!("assets/logo.webp");
 const RECENT_ACTIONS_LIMIT: u32 = 20;
 const ACTIONS_DEFAULT_LIMIT: u32 = 100;
 
@@ -74,6 +75,7 @@ pub fn routes() -> Router<AppState> {
         .route("/", get(index_html))
         .route("/assets/gui.css", get(gui_css))
         .route("/assets/gui.js", get(gui_js))
+        .route("/assets/logo.webp", get(gui_logo))
         .route("/api/auth/login", post(login))
         .route("/api/auth/session", get(session_info))
         .route("/api/auth/logout", post(logout))
@@ -318,11 +320,11 @@ fn no_store(response: &mut Response) {
 
 fn static_response(
     state: &AppState,
-    body: &'static str,
+    body: &'static [u8],
     content_type: &'static str,
 ) -> Result<Response, ApiError> {
     require_gui(state)?;
-    let mut response = body.into_response();
+    let mut response = Response::new(axum::body::Body::from(body));
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -334,15 +336,23 @@ fn static_response(
 }
 
 async fn index_html(State(state): State<AppState>) -> Result<Response, ApiError> {
-    static_response(&state, INDEX_HTML, "text/html; charset=utf-8")
+    static_response(&state, INDEX_HTML.as_bytes(), "text/html; charset=utf-8")
 }
 
 async fn gui_css(State(state): State<AppState>) -> Result<Response, ApiError> {
-    static_response(&state, GUI_CSS, "text/css; charset=utf-8")
+    static_response(&state, GUI_CSS.as_bytes(), "text/css; charset=utf-8")
 }
 
 async fn gui_js(State(state): State<AppState>) -> Result<Response, ApiError> {
-    static_response(&state, GUI_JS, "application/javascript; charset=utf-8")
+    static_response(
+        &state,
+        GUI_JS.as_bytes(),
+        "application/javascript; charset=utf-8",
+    )
+}
+
+async fn gui_logo(State(state): State<AppState>) -> Result<Response, ApiError> {
+    static_response(&state, LOGO_WEBP, "image/webp")
 }
 
 #[derive(Deserialize)]
