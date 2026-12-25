@@ -11,6 +11,7 @@ pub mod health;
 pub mod hydra;
 pub mod instances;
 pub mod lang;
+pub mod library;
 pub mod live;
 pub mod notify;
 pub mod poller;

@@ -21,6 +21,7 @@ use crate::hydra::{
     HydraQuery, HYDRA_HTTP_TIMEOUT,
 };
 use crate::instances::InstanceManager;
+use crate::library::{LibraryQueueOutcome, LIBRARY_SCAN_ANNOTATION};
 use crate::lang::{
     language_map_from_entries, language_matches, normalise_language, ChineseFamily, LangCode,
     LanguageMap, MatchClass,
@@ -1584,11 +1585,11 @@ impl Engine {
         }
     }
 
-    pub async fn accept_download(
+    async fn prepare_download_payload(
         &self,
         payload: &DownloadPayload,
         now_ms: i64,
-    ) -> Result<ProcessResult, EngineError> {
+    ) -> Result<(String, CheckMode, bool, FileIdentity), EngineError> {
         let instance = self
             .instance_config(&payload.instance)
             .ok_or_else(|| EngineError::UnknownInstance(payload.instance.clone()))?;
@@ -1664,12 +1665,28 @@ impl Engine {
         };
         let expected_json = expected_to_json(derivation.expected.as_ref());
         let identity = self.file_identity(payload).await;
+        Ok((
+            expected_json,
+            derivation.check_mode,
+            cache_incomplete,
+            identity,
+        ))
+    }
+
+    pub async fn accept_download(
+        &self,
+        payload: &DownloadPayload,
+        now_ms: i64,
+    ) -> Result<ProcessResult, EngineError> {
+        let (expected_json, check_mode, cache_incomplete, identity) = self
+            .prepare_download_payload(payload, now_ms)
+            .await?;
         let fingerprint = identity.file_fingerprint.clone().unwrap_or_default();
         let seed = self.item_seed(
             payload,
             &identity,
             expected_json,
-            derivation.check_mode,
+            check_mode,
             cache_incomplete,
         );
 
@@ -1733,6 +1750,114 @@ impl Engine {
             .await
     }
 
+    /// Creates or revives a ledger row for an existing library file without
+    /// claiming or probing it. The poller processes the row on its normal
+    /// due-work path under the live effective mode.
+    pub async fn queue_library_file(
+        &self,
+        payload: &DownloadPayload,
+        now_ms: i64,
+    ) -> Result<LibraryQueueOutcome, EngineError> {
+        let (expected_json, check_mode, cache_incomplete, identity) = self
+            .prepare_download_payload(payload, now_ms)
+            .await?;
+        let fingerprint = identity.file_fingerprint.clone().unwrap_or_default();
+        let mut seed = self.item_seed(
+            payload,
+            &identity,
+            expected_json,
+            check_mode,
+            cache_incomplete,
+        );
+        let payload_has_download_id = payload
+            .download_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty());
+        if !payload_has_download_id {
+            seed.annotation = Some(LIBRARY_SCAN_ANNOTATION.to_string());
+        }
+
+        let existing = match self.store.get_item(&payload.item_key).await? {
+            Some(row) => Some(row),
+            None => {
+                if self.store.insert_item_if_absent(&seed, now_ms).await? {
+                    return Ok(LibraryQueueOutcome::Created);
+                }
+                self.store.get_item(&payload.item_key).await?
+            }
+        };
+        let Some(existing) = existing else {
+            return Err(EngineError::Invalid(
+                "item missing after library insert".to_string(),
+            ));
+        };
+        if matches!(
+            existing.state,
+            ItemState::Pending | ItemState::InProgress | ItemState::WaitingAction
+        ) {
+            return Ok(LibraryQueueOutcome::Unchanged);
+        }
+        let same_fingerprint =
+            existing.file_fingerprint.as_deref() == Some(fingerprint.as_str());
+        if same_fingerprint && existing.state == ItemState::DonePass {
+            return Ok(LibraryQueueOutcome::Unchanged);
+        }
+
+        let has_download_id = existing
+            .download_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty());
+        let mut row = existing.clone();
+        row.title = seed.title;
+        row.episode_label = seed.episode_label;
+        row.episode_ids_json = seed.episode_ids_json;
+        row.expected_json = seed.expected_json;
+        row.check_mode = seed.check_mode;
+        row.cache_incomplete = seed.cache_incomplete;
+        row.annotation = if has_download_id {
+            existing.annotation.clone()
+        } else {
+            Some(LIBRARY_SCAN_ANNOTATION.to_string())
+        };
+        row.download_id = existing.download_id.clone();
+        row.history_id = existing.history_id;
+        row.state = ItemState::Pending;
+        row.probe_retries = 0;
+        row.next_action_at = None;
+        row.current_step = None;
+        row.recheck_next_step = None;
+        row.arr_command_id = None;
+        row.arr_search_issued_at = None;
+        row.round_started_at = None;
+        row.lease_owner = None;
+        row.lease_expires_at = None;
+        row.verdict = None;
+        row.reason = None;
+        row.evidence_source = None;
+        row.corroboration_json = None;
+        if !same_fingerprint {
+            row.file_id = identity.file_id;
+            row.path = identity.path;
+            row.size = identity.size;
+            row.mtime_ns = identity.mtime_ns;
+            row.inode = identity.inode;
+            row.ctime_ns = identity.ctime_ns;
+            row.file_fingerprint = identity.file_fingerprint;
+            row.guard_stops = 0;
+        }
+        let applied = self
+            .store
+            .update_item_if_not_busy(&row, existing.updated_at, now_ms)
+            .await?;
+        Ok(if applied {
+            LibraryQueueOutcome::Revived
+        } else {
+            LibraryQueueOutcome::Unchanged
+        })
+    }
+
     pub async fn process_item(
         &self,
         item_key: &str,
@@ -1789,13 +1914,15 @@ impl Engine {
     ) -> Result<ProcessResult, EngineError> {
         let mut expected = expected_from_json(&item.expected_json)?;
 
-        // Manual-import guard: no downloadId => SkippedManual, log-only.
+        // Manual-import guard: no downloadId => SkippedManual, log-only,
+        // except files explicitly queued by a library scan.
         if item
             .download_id
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .is_none()
+            && item.annotation.as_deref() != Some(LIBRARY_SCAN_ANNOTATION)
         {
             item.verdict = Some(Verdict::SkippedManual);
             item.reason = Some(ReasonCode::ManualImport);

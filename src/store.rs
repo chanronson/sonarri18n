@@ -818,6 +818,83 @@ impl Store {
         Ok(())
     }
 
+    /// Inserts a seed only when its `item_key` is absent. Returns `true` for
+    /// a new row and `false` when another writer already created the key.
+    pub async fn insert_item_if_absent(
+        &self,
+        seed: &ItemSeed,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "INSERT INTO items (item_key, instance, kind, media_id, title, episode_label, \
+             episode_ids_json, file_id, download_id, history_id, path, size, mtime_ns, inode, \
+             ctime_ns, file_fingerprint, expected_json, check_mode, verdict, reason, \
+             evidence_source, corroboration_json, state, next_action_at, annotation, cache_incomplete, \
+             first_seen_at, updated_at) \
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+             ON CONFLICT(item_key) DO NOTHING",
+        )
+        .bind(&seed.item_key)
+        .bind(&seed.instance)
+        .bind(kind_str(seed.kind))
+        .bind(seed.media_id)
+        .bind(&seed.title)
+        .bind(&seed.episode_label)
+        .bind(&seed.episode_ids_json)
+        .bind(seed.file_id)
+        .bind(&seed.download_id)
+        .bind(seed.history_id)
+        .bind(&seed.path)
+        .bind(seed.size)
+        .bind(seed.mtime_ns)
+        .bind(seed.inode)
+        .bind(seed.ctime_ns)
+        .bind(&seed.file_fingerprint)
+        .bind(&seed.expected_json)
+        .bind(enum_text(&Some(seed.check_mode)).unwrap_or_default())
+        .bind(enum_text(&seed.verdict))
+        .bind(enum_text(&seed.reason))
+        .bind(enum_text(&seed.evidence_source))
+        .bind(&seed.corroboration_json)
+        .bind(seed.state.as_str())
+        .bind(seed.next_action_at)
+        .bind(&seed.annotation)
+        .bind(seed.cache_incomplete as i64)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Saves a row only while its `updated_at` matches and it is not busy
+    /// (`Pending`, `WaitingAction`, `InProgress`, or an active lease).
+    pub async fn update_item_if_not_busy(
+        &self,
+        item: &ItemRow,
+        expected_updated_at: i64,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let available: Option<i64> = sqlx::query_scalar(
+            "SELECT pk FROM items WHERE pk=? AND updated_at=? \
+             AND state NOT IN ('Pending','InProgress','WaitingAction') \
+             AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at < ?)",
+        )
+        .bind(item.pk)
+        .bind(expected_updated_at)
+        .bind(now_ms)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if available.is_none() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        self.update_item_row(&mut tx, item, now_ms).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub async fn upsert_item(&self, seed: &ItemSeed, now_ms: i64) -> Result<ItemRow, StoreError> {
         sqlx::query(
             "INSERT INTO items (item_key, instance, kind, media_id, title, episode_label, \
