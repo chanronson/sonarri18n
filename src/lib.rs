@@ -5,6 +5,7 @@ pub mod cli;
 pub mod config;
 pub mod engine;
 pub mod evidence;
+pub mod gui;
 pub mod health;
 pub mod hydra;
 pub mod lang;

@@ -11,7 +11,8 @@ use sonarri18n::hydra::{HydraClient, HydraEndpoint, HydraError, HydraQuery};
 use sonarri18n::redact::{install_panic_hook, new_redact_set, redact, RedactSet};
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::Notify;
 use tracing_subscriber::fmt::MakeWriter;
 
 const SONARR_KEY: &str = "sonarr-super-secret-111";
@@ -374,6 +375,9 @@ async fn access_log_and_redacting_make_writer_mask_webhook_token_and_secrets() {
                     .unwrap(),
             ),
         )),
+        live: Arc::new(RwLock::new(sonarri18n::live::LiveState::default())),
+        poll_trigger: Arc::new(Notify::new()),
+        gui: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -8,8 +8,10 @@ use crate::engine::{format_episode_label, DownloadPayload, Engine};
 use crate::evidence::{
     CheckMode, Corroboration, EvidenceSource, ExpectedLanguages, ReasonCode, Verdict,
 };
+use crate::gui::GuiRuntime;
 use crate::health::{HealthRegistry, InstanceHealthState};
 use crate::lang::{normalise_config_language, ChineseFamily};
+use crate::live::LiveState;
 use crate::notify::{NotifyError, NotifyService};
 use crate::probe::{ProbeError, ProbeService};
 use crate::redact::{redact, RedactSet};
@@ -23,9 +25,10 @@ use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_CONFIG_PATH: &str = "/config/config.toml";
@@ -57,6 +60,9 @@ pub struct AppState {
     pub probe: Arc<ProbeService>,
     pub health: Arc<HealthRegistry>,
     pub notify: Arc<NotifyService>,
+    pub live: Arc<RwLock<LiveState>>,
+    pub poll_trigger: Arc<Notify>,
+    pub gui: Option<Arc<GuiRuntime>>,
 }
 
 /// Exact §14 `check` CLI JSON shape. `corroboration` is omitted when disabled.
@@ -86,6 +92,7 @@ pub fn router_with_redactor(state: AppState, redactor: Arc<RedactSet>) -> Router
         .route("/webhook/{instance_name}/{token}", post(webhook_with_token))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .merge(crate::gui::routes())
         .layer(axum::middleware::from_fn_with_state(redactor, access_log))
         .with_state(state)
 }

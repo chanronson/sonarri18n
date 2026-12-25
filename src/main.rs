@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use sonarri18n::arr::{ArrClient, HttpArrClient};
 use sonarri18n::cli::{parse_cli, CliCommand};
 use sonarri18n::config::{load_config_with_env, Config, EngineMode};
 use sonarri18n::engine::Engine;
+use sonarri18n::gui::runtime_from_config;
 use sonarri18n::health::{HealthRegistry, HealthyArrClient};
+use sonarri18n::live::LiveState;
 use sonarri18n::notify::NotifyService;
 use sonarri18n::poller::Poller;
 use sonarri18n::probe::ProbeService;
@@ -19,6 +21,7 @@ use sonarri18n::server::{
     run_check, run_healthcheck, run_server_with_redactor, AppState, ServerError,
 };
 use sonarri18n::store::Store;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -239,6 +242,15 @@ async fn run_service(
 
     // 8. AppState first, then the poller on the shared shutdown token,
     // then serve until that token is cancelled.
+    let live = Arc::new(RwLock::new(LiveState::default()));
+    let poll_trigger: Arc<Notify> = Arc::new(Notify::new());
+    let gui = runtime_from_config(
+        &config,
+        env,
+        live.clone(),
+        poll_trigger.clone(),
+        redact_set.clone(),
+    )?;
     let state = AppState {
         config: config.clone(),
         store: store.clone(),
@@ -246,6 +258,9 @@ async fn run_service(
         probe,
         health: health.clone(),
         notify: notify.clone(),
+        live,
+        poll_trigger,
+        gui,
     };
     let poller = Poller::new(
         store.clone(),

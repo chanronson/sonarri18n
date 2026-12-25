@@ -5,13 +5,15 @@ use sonarri18n::arr::ArrClient;
 use sonarri18n::config::{Config, EngineMode, InstanceConfig, InstanceKind};
 use sonarri18n::engine::{format_episode_label, Engine};
 use sonarri18n::health::{HealthRegistry, HealthyArrClient};
+use sonarri18n::live::LiveState;
 use sonarri18n::notify::NotifyService;
 use sonarri18n::probe::ProbeService;
 use sonarri18n::server::{router, run_server, AppState};
 use sonarri18n::store::Store;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -116,6 +118,9 @@ impl Harness {
             probe,
             health,
             notify,
+            live: Arc::new(RwLock::new(LiveState::default())),
+            poll_trigger: Arc::new(Notify::new()),
+            gui: None,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -371,6 +376,9 @@ async fn webhook_through_engine_dispatches_exactly_one_notify_post_for_fail() {
         probe,
         health,
         notify,
+        live: Arc::new(RwLock::new(LiveState::default())),
+        poll_trigger: Arc::new(Notify::new()),
+        gui: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -589,6 +597,9 @@ async fn boot_with_garbage_api_version_still_reaches_serving() {
             probe,
             health,
             notify,
+            live: Arc::new(RwLock::new(LiveState::default())),
+            poll_trigger: Arc::new(Notify::new()),
+            gui: None,
         };
         let shutdown = CancellationToken::new();
         let server_token = shutdown.clone();
@@ -688,6 +699,9 @@ fn run_server_stops_on_shutdown_token() {
             probe,
             health,
             notify,
+            live: Arc::new(RwLock::new(LiveState::default())),
+            poll_trigger: Arc::new(Notify::new()),
+            gui: None,
         };
         let shutdown = CancellationToken::new();
         let server_token = shutdown.clone();
