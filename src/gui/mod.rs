@@ -8,21 +8,26 @@ pub use auth::{
     SESSION_COOKIE_NAME,
 };
 
-use crate::config::{Config, ConfigError, EngineMode};
+use crate::config::{
+    validate_instance_name, Config, ConfigError, EngineMode, InstanceConfig, InstanceKind,
+};
 use crate::engine::{EngineError, ProcessResult};
+use crate::evidence::CheckMode;
 use crate::health::InstanceHealthState;
+use crate::instances::TestConnectionResult;
 use crate::lang::normalise_config_language;
 use crate::live::{load_live_state, LiveState};
 use crate::redact::{redact, RedactSet};
 use crate::server::AppState;
 use crate::store::{
-    ActionRow, ActionWithItem, FileCheckRow, GuiOverrideRow, GuiOverrideWrite, ItemFilter, ItemRow,
+    ActionRow, ActionWithItem, FileCheckRow, GuiInstanceRow, GuiInstanceWrite, GuiOverrideRow,
+    GuiOverrideWrite, ItemFilter, ItemRow, StoreError,
 };
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -85,6 +90,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/overrides", get(list_overrides).post(write_override))
         .route("/api/overrides/mode", post(set_mode_override))
         .route("/api/overrides/{id}", delete(delete_override))
+        .route("/api/instances", get(list_instances).post(create_instance))
+        .route("/api/instances/test", post(test_instance))
+        .route(
+            "/api/instances/{name}",
+            put(update_instance).delete(delete_instance),
+        )
         .route("/api/poll/now", post(poll_now))
 }
 
@@ -143,6 +154,36 @@ pub struct OverrideView {
     pub languages: Option<Vec<String>>,
     pub check_mode: Option<String>,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstanceInput {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub kind: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub url_base: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub default_languages: Option<Vec<String>>,
+    #[serde(default)]
+    pub check_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InstanceView {
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub url_base: String,
+    pub default_languages: Option<Vec<String>>,
+    pub check_mode: Option<String>,
+    pub api_key_set: bool,
+    pub health: String,
+    pub consecutive_failures: u32,
+    pub next_poll_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -385,8 +426,9 @@ async fn overview(
         Some(mode) => (mode, "live"),
         None => (config_mode, "config"),
     };
-    let mut instances = Vec::with_capacity(state.config.instances.len());
-    for instance in &state.config.instances {
+    let managed_instances = state.instances.configs();
+    let mut instances = Vec::with_capacity(managed_instances.len());
+    for instance in &managed_instances {
         let snapshot = state.health.snapshot(&instance.name);
         let health = match &snapshot {
             Some(snapshot) if snapshot.state == InstanceHealthState::Healthy => "ok",
@@ -729,7 +771,7 @@ async fn write_override(
     }
     let instance = if scope == "instance" {
         let name = body.instance.as_deref().unwrap_or("");
-        let Some(configured) = state.config.instance_by_name(name) else {
+        let Some(configured) = state.instances.config(name) else {
             return Err(bad_request(&rt, "unknown instance"));
         };
         if enum_string(&configured.kind) != kind {
@@ -812,6 +854,469 @@ async fn delete_override(
     }
     reload_live(&state, &rt).await?;
     Ok(Json(json!({"deleted": true})))
+}
+
+fn instance_kind_text(kind: InstanceKind) -> &'static str {
+    match kind {
+        InstanceKind::Sonarr => "sonarr",
+        InstanceKind::Radarr => "radarr",
+    }
+}
+
+fn parse_check_mode_text(value: &str) -> Option<CheckMode> {
+    match value {
+        "audio" => Some(CheckMode::Audio),
+        "subtitles" => Some(CheckMode::Subtitles),
+        "any" => Some(CheckMode::Any),
+        "all" => Some(CheckMode::All),
+        _ => None,
+    }
+}
+
+/// Converts a stored GUI instance row into the runtime instance config.
+/// Used by main boot wiring and GUI handlers.
+pub fn instance_config_from_row(row: &GuiInstanceRow) -> Result<InstanceConfig, String> {
+    let kind = match row.kind.as_str() {
+        "sonarr" => InstanceKind::Sonarr,
+        "radarr" => InstanceKind::Radarr,
+        other => return Err(format!("invalid instance kind {other:?}")),
+    };
+    let default_languages = match &row.default_languages_json {
+        Some(text) => Some(
+            serde_json::from_str::<Vec<String>>(text)
+                .map_err(|error| format!("invalid default_languages_json: {error}"))?,
+        ),
+        None => None,
+    };
+    let check_mode = match row.check_mode.as_deref() {
+        Some(value) => Some(
+            parse_check_mode_text(value).ok_or_else(|| format!("invalid check_mode {value:?}"))?,
+        ),
+        None => None,
+    };
+    Ok(InstanceConfig {
+        kind,
+        name: row.name.clone(),
+        base_url: row.base_url.clone(),
+        url_base: row.url_base.clone(),
+        api_key_env: String::new(),
+        default_languages,
+        check_mode,
+    })
+}
+
+fn build_instance_config(
+    name: String,
+    kind: InstanceKind,
+    base_url: String,
+    url_base: String,
+    default_languages: Option<Vec<String>>,
+    check_mode: Option<String>,
+) -> InstanceConfig {
+    InstanceConfig {
+        kind,
+        name,
+        base_url,
+        url_base,
+        api_key_env: String::new(),
+        default_languages,
+        check_mode: check_mode.as_deref().and_then(parse_check_mode_text),
+    }
+}
+
+fn validate_instance_kind(rt: &GuiRuntime, raw: &str) -> Result<InstanceKind, ApiError> {
+    match raw {
+        "sonarr" => Ok(InstanceKind::Sonarr),
+        "radarr" => Ok(InstanceKind::Radarr),
+        _ => Err(bad_request(rt, "invalid kind")),
+    }
+}
+
+fn validate_base_url(rt: &GuiRuntime, value: &str) -> Result<(), ApiError> {
+    let parsed = reqwest::Url::parse(value)
+        .map_err(|error| bad_request(rt, &format!("invalid base_url: {error}")))?;
+    let empty_authority = value
+        .split_once("://")
+        .is_none_or(|(_, rest)| rest.starts_with('/'));
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || empty_authority
+    {
+        return Err(bad_request(
+            rt,
+            "invalid base_url (must be absolute http or https URL)",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_url_base(rt: &GuiRuntime, value: &str) -> Result<String, ApiError> {
+    if !value.is_empty() && !value.starts_with('/') {
+        return Err(bad_request(
+            rt,
+            "invalid url_base (must be empty or start with '/')",
+        ));
+    }
+    Ok(value.trim_end_matches('/').to_string())
+}
+
+fn validate_instance_languages(
+    state: &AppState,
+    rt: &GuiRuntime,
+    raw: Option<Vec<String>>,
+) -> Result<(Option<Vec<String>>, Option<String>), ApiError> {
+    let Some(values) = raw else {
+        return Ok((None, None));
+    };
+    if values.is_empty() {
+        return Err(bad_request(rt, "default_languages must not be empty"));
+    }
+    let family = state.config.language.chinese_family;
+    let mut codes: Vec<String> = Vec::with_capacity(values.len());
+    for raw in &values {
+        let code = normalise_config_language(raw, family)
+            .ok_or_else(|| bad_request(rt, "invalid default_languages entry"))?;
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    let json = serde_json::to_string(&codes)
+        .map_err(|error| ApiError::internal(&rt.redactor, error.to_string()))?;
+    Ok((Some(codes), Some(json)))
+}
+
+fn validate_instance_check_mode(
+    rt: &GuiRuntime,
+    raw: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    match raw {
+        Some(value) if parse_check_mode_text(&value).is_some() => Ok(Some(value)),
+        Some(_) => Err(bad_request(rt, "invalid check_mode")),
+        None => Ok(None),
+    }
+}
+
+fn instance_store_error(rt: &GuiRuntime, error: StoreError) -> ApiError {
+    match error {
+        StoreError::Invalid(message) => bad_request(rt, &message),
+        other => store_error(rt, other),
+    }
+}
+
+fn instance_view(
+    row: &GuiInstanceRow,
+    state: &AppState,
+    redactor: &RedactSet,
+) -> Result<InstanceView, ApiError> {
+    let default_languages = match &row.default_languages_json {
+        Some(text) => Some(serde_json::from_str::<Vec<String>>(text).map_err(|error| {
+            ApiError::internal(redactor, format!("invalid default_languages_json: {error}"))
+        })?),
+        None => None,
+    };
+    let snapshot = state.health.snapshot(&row.name);
+    let health = match &snapshot {
+        Some(snapshot) if snapshot.state == InstanceHealthState::Healthy => "ok",
+        _ => "unreachable",
+    };
+    let consecutive_failures = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.consecutive_failures)
+        .unwrap_or(0);
+    let next_poll_at_ms = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.next_poll_at_ms)
+        .filter(|value| *value != 0);
+    Ok(InstanceView {
+        name: red_string(&row.name, redactor),
+        kind: row.kind.clone(),
+        base_url: red_string(&row.base_url, redactor),
+        url_base: red_string(&row.url_base, redactor),
+        default_languages: default_languages.map(|codes| {
+            codes
+                .into_iter()
+                .map(|code| red_string(&code, redactor))
+                .collect()
+        }),
+        check_mode: red_opt(row.check_mode.clone(), redactor),
+        api_key_set: !row.api_key.is_empty(),
+        health: health.to_string(),
+        consecutive_failures,
+        next_poll_at_ms,
+    })
+}
+
+async fn probe_instance_health(state: &AppState, rt: &GuiRuntime, name: &str) {
+    let Some(entry) = state.instances.get(name) else {
+        return;
+    };
+    match entry.client.api_version().await {
+        Ok(info) => {
+            tracing::info!(
+                instance = %name,
+                version = %info.current,
+                deprecated = ?info.deprecated,
+                "arr api version detected"
+            );
+        }
+        Err(err) => {
+            tracing::info!(
+                instance = %name,
+                error = %redact(&err.to_string(), &rt.redactor),
+                "arr api version unavailable; using /api/v3"
+            );
+        }
+    }
+    let outcome = match entry.client.status().await {
+        Ok(_) => Ok(()),
+        Err(err) => Err(Some(err.kind().health_kind().to_string())),
+    };
+    match outcome {
+        Ok(()) => {
+            state.health.record_boot(name, true, None);
+        }
+        Err(error_kind) => {
+            state.health.record_boot(name, false, error_kind);
+        }
+    }
+}
+
+async fn list_instances(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (_session, rt) = require_auth(&state, &headers, now_ms())?;
+    let rows = state
+        .store
+        .list_gui_instances()
+        .await
+        .map_err(|error| store_error(&rt, error))?;
+    let mut instances = Vec::with_capacity(rows.len());
+    for row in &rows {
+        instances.push(instance_view(row, &state, &rt.redactor)?);
+    }
+    Ok(Json(json!({"instances": instances})))
+}
+
+async fn create_instance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<InstanceInput>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let Json(input) = body.map_err(|_| bad_request(&rt, "invalid request body"))?;
+    let InstanceInput {
+        name: input_name,
+        kind: kind_raw,
+        base_url,
+        url_base: url_base_raw,
+        api_key: api_key_raw,
+        default_languages: languages_raw,
+        check_mode: check_mode_raw,
+    } = input;
+    let name = input_name.unwrap_or_default();
+    validate_instance_name(&name).map_err(|error| bad_request(&rt, &error.to_string()))?;
+    let kind = validate_instance_kind(&rt, &kind_raw)?;
+    validate_base_url(&rt, &base_url)?;
+    let url_base = validate_url_base(&rt, &url_base_raw)?;
+    let api_key = match api_key_raw {
+        Some(key) if !key.is_empty() => key,
+        _ => return Err(bad_request(&rt, "api_key is required")),
+    };
+    let (default_languages, default_languages_json) =
+        validate_instance_languages(&state, &rt, languages_raw)?;
+    let check_mode = validate_instance_check_mode(&rt, check_mode_raw)?;
+    if state
+        .store
+        .get_gui_instance(&name)
+        .await
+        .map_err(|error| store_error(&rt, error))?
+        .is_some()
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            "instance name already exists",
+        ));
+    }
+    let write = GuiInstanceWrite {
+        name: name.clone(),
+        kind: instance_kind_text(kind).to_string(),
+        base_url,
+        url_base: url_base.clone(),
+        api_key: Some(api_key),
+        default_languages_json,
+        check_mode: check_mode.clone(),
+    };
+    let row = state
+        .store
+        .upsert_gui_instance(&write, now_ms())
+        .await
+        .map_err(|error| instance_store_error(&rt, error))?;
+    let config = build_instance_config(
+        row.name.clone(),
+        kind,
+        row.base_url.clone(),
+        row.url_base.clone(),
+        default_languages,
+        check_mode,
+    );
+    state.instances.upsert_config(config, row.api_key.clone());
+    probe_instance_health(&state, &rt, &row.name).await;
+    state
+        .engine
+        .reload_instance_cache(&row.name, now_ms())
+        .await;
+    let view = instance_view(&row, &state, &rt.redactor)?;
+    Ok(Json(json!({"instance": view})))
+}
+
+async fn update_instance(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<InstanceInput>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let Json(input) = body.map_err(|_| bad_request(&rt, "invalid request body"))?;
+    let InstanceInput {
+        name: input_name,
+        kind: kind_raw,
+        base_url,
+        url_base: url_base_raw,
+        api_key: api_key_raw,
+        default_languages: languages_raw,
+        check_mode: check_mode_raw,
+    } = input;
+    validate_instance_name(&name).map_err(|error| bad_request(&rt, &error.to_string()))?;
+    if let Some(body_name) = input_name.as_deref() {
+        if body_name != name {
+            return Err(bad_request(&rt, "instance name mismatch"));
+        }
+    }
+    if state
+        .store
+        .get_gui_instance(&name)
+        .await
+        .map_err(|error| store_error(&rt, error))?
+        .is_none()
+    {
+        return Err(ApiError::not_found());
+    }
+    let kind = validate_instance_kind(&rt, &kind_raw)?;
+    validate_base_url(&rt, &base_url)?;
+    let url_base = validate_url_base(&rt, &url_base_raw)?;
+    let api_key = api_key_raw.filter(|key| !key.is_empty());
+    let (default_languages, default_languages_json) =
+        validate_instance_languages(&state, &rt, languages_raw)?;
+    let check_mode = validate_instance_check_mode(&rt, check_mode_raw)?;
+    let write = GuiInstanceWrite {
+        name: name.clone(),
+        kind: instance_kind_text(kind).to_string(),
+        base_url,
+        url_base: url_base.clone(),
+        api_key,
+        default_languages_json,
+        check_mode: check_mode.clone(),
+    };
+    let row = state
+        .store
+        .upsert_gui_instance(&write, now_ms())
+        .await
+        .map_err(|error| instance_store_error(&rt, error))?;
+    let config = build_instance_config(
+        row.name.clone(),
+        kind,
+        row.base_url.clone(),
+        row.url_base.clone(),
+        default_languages,
+        check_mode,
+    );
+    state.instances.upsert_config(config, row.api_key.clone());
+    probe_instance_health(&state, &rt, &row.name).await;
+    state
+        .engine
+        .reload_instance_cache(&row.name, now_ms())
+        .await;
+    let view = instance_view(&row, &state, &rt.redactor)?;
+    Ok(Json(json!({"instance": view})))
+}
+
+async fn delete_instance(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let deleted = state
+        .store
+        .delete_gui_instance(&name)
+        .await
+        .map_err(|error| store_error(&rt, error))?;
+    if !deleted {
+        return Err(ApiError::not_found());
+    }
+    state.instances.remove(&name);
+    state.engine.forget_instance_cache(&name);
+    Ok(Json(json!({"deleted": true})))
+}
+
+async fn test_instance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<InstanceInput>, JsonRejection>,
+) -> Result<Json<TestConnectionResult>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let Json(input) = body.map_err(|_| bad_request(&rt, "invalid request body"))?;
+    let InstanceInput {
+        name: input_name,
+        kind: kind_raw,
+        base_url,
+        url_base: url_base_raw,
+        api_key: api_key_raw,
+        default_languages: languages_raw,
+        check_mode: check_mode_raw,
+    } = input;
+    if let Some(name) = input_name.as_deref() {
+        validate_instance_name(name).map_err(|error| bad_request(&rt, &error.to_string()))?;
+    }
+    let kind = validate_instance_kind(&rt, &kind_raw)?;
+    validate_base_url(&rt, &base_url)?;
+    let url_base = validate_url_base(&rt, &url_base_raw)?;
+    let (default_languages, _default_languages_json) =
+        validate_instance_languages(&state, &rt, languages_raw)?;
+    let check_mode = validate_instance_check_mode(&rt, check_mode_raw)?;
+    let api_key = match api_key_raw {
+        Some(key) if !key.is_empty() => key,
+        _ => {
+            let Some(name) = input_name.as_deref() else {
+                return Err(bad_request(&rt, "api_key is required"));
+            };
+            match state
+                .store
+                .get_gui_instance(name)
+                .await
+                .map_err(|error| store_error(&rt, error))?
+            {
+                Some(row) => row.api_key,
+                None => return Err(bad_request(&rt, "api_key is required")),
+            }
+        }
+    };
+    let config = build_instance_config(
+        input_name.unwrap_or_default(),
+        kind,
+        base_url,
+        url_base,
+        default_languages,
+        check_mode,
+    );
+    let result = state.instances.test_connection(&config, api_key).await;
+    Ok(Json(result))
 }
 
 async fn item_action_response(

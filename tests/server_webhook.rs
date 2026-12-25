@@ -114,6 +114,7 @@ impl Harness {
         let state = AppState {
             config,
             store: store.clone(),
+            instances: engine.instance_manager(),
             engine,
             probe,
             health,
@@ -372,6 +373,7 @@ async fn webhook_through_engine_dispatches_exactly_one_notify_post_for_fail() {
     let state = AppState {
         config,
         store: store.clone(),
+        instances: engine.instance_manager(),
         engine,
         probe,
         health,
@@ -593,6 +595,7 @@ async fn boot_with_garbage_api_version_still_reaches_serving() {
         let state = AppState {
             config,
             store,
+            instances: engine.instance_manager(),
             engine,
             probe,
             health,
@@ -695,6 +698,7 @@ fn run_server_stops_on_shutdown_token() {
         let state = AppState {
             config,
             store,
+            instances: engine.instance_manager(),
             engine,
             probe,
             health,

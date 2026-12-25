@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
-use sonarri18n::arr::{ArrClient, HttpArrClient};
 use sonarri18n::cli::{parse_cli, CliCommand};
-use sonarri18n::config::{load_config_with_env, Config, EngineMode};
+use sonarri18n::config::{load_config_with_env, Config, ConfigError, EngineMode, InstanceKind};
 use sonarri18n::engine::Engine;
-use sonarri18n::gui::runtime_from_config;
-use sonarri18n::health::{HealthRegistry, HealthyArrClient};
+use sonarri18n::evidence::CheckMode;
+use sonarri18n::gui::{instance_config_from_row, runtime_from_config};
+use sonarri18n::health::HealthRegistry;
+use sonarri18n::instances::InstanceManager;
 use sonarri18n::live::load_live_state;
 use sonarri18n::notify::NotifyService;
 use sonarri18n::poller::Poller;
@@ -20,7 +20,7 @@ use sonarri18n::redact::{
 use sonarri18n::server::{
     run_check, run_healthcheck, run_server_with_redactor, AppState, ServerError,
 };
-use sonarri18n::store::Store;
+use sonarri18n::store::{GuiInstanceSeed, Store, StoreError};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -124,25 +124,69 @@ async fn run_service(
     let live_state = load_live_state(&store).await?;
     let live = Arc::new(RwLock::new(live_state));
 
+    // 2b. Seed SQLite from config instances (once; marker owned by store).
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut seeds = Vec::with_capacity(config.instances.len());
+    for instance in &config.instances {
+        let api_key = config
+            .instance_api_key(&instance.name, env)?
+            .unwrap_or_default();
+        let kind = match instance.kind {
+            InstanceKind::Sonarr => "sonarr",
+            InstanceKind::Radarr => "radarr",
+        };
+        let default_languages_json = match &instance.default_languages {
+            Some(languages) => Some(serde_json::to_string(languages).map_err(|error| {
+                AppError::Config(ConfigError::Validation(format!(
+                    "serialize default_languages for {}: {error}",
+                    instance.name
+                )))
+            })?),
+            None => None,
+        };
+        let check_mode = instance.check_mode.map(|mode| {
+            match mode {
+                CheckMode::Audio => "audio",
+                CheckMode::Subtitles => "subtitles",
+                CheckMode::Any => "any",
+                CheckMode::All => "all",
+            }
+            .to_string()
+        });
+        seeds.push(GuiInstanceSeed {
+            name: instance.name.clone(),
+            kind: kind.to_string(),
+            base_url: instance.base_url.clone(),
+            url_base: instance.url_base.clone(),
+            api_key,
+            default_languages_json,
+            check_mode,
+        });
+    }
+    store.seed_gui_instances_if_needed(&seeds, now_ms).await?;
+
     // 3. Construct the shared probe service (kept as `state.probe`).
     let probe = Arc::new(ProbeService::from_config(&config)?.with_redactor(redact_set.clone()));
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
+    // 4. Build the shared health registry and runtime instance manager from
+    // the DB rows (DB is source of truth after seeding).
+    let health = Arc::new(HealthRegistry::new(&[]));
+    let manager = InstanceManager::new(health.clone(), redact_set.clone());
+    for row in &store.list_gui_instances().await? {
+        let instance_config = instance_config_from_row(row)
+            .map_err(|message| AppError::Store(StoreError::Invalid(message)))?;
+        manager.upsert_config(instance_config, row.api_key.clone());
+    }
+    let managed_configs = manager.configs();
 
-    // 4. On each raw HttpArrClient: api_version (tolerant info log) then
-    // status. Neither call ever fails boot.
-    let mut raw_clients: HashMap<String, Arc<HttpArrClient>> = HashMap::new();
+    // 5. On each manager client: api_version (tolerant info log) then status.
+    // Neither call ever fails boot.
     let mut boot_outcomes: HashMap<String, Result<(), Option<String>>> = HashMap::new();
-    for instance in &config.instances {
-        let api_key = env.get(&instance.api_key_env).cloned().unwrap_or_default();
-        let raw = Arc::new(
-            HttpArrClient::new(instance, api_key, http.clone()).with_redactor(redact_set.clone()),
-        );
-        raw_clients.insert(instance.name.clone(), raw.clone());
-
-        match raw.api_version().await {
+    for instance in &managed_configs {
+        let Some(client) = manager.client(&instance.name) else {
+            continue;
+        };
+        match client.api_version().await {
             Ok(info) => {
                 tracing::info!(
                     instance = %instance.name,
@@ -154,73 +198,60 @@ async fn run_service(
             Err(err) => {
                 tracing::info!(
                     instance = %instance.name,
-                    error = %err,
+                    error = %redact(&err.to_string(), &redact_set),
                     "arr api version unavailable; using /api/v3"
                 );
             }
         }
-        let outcome = match raw.status().await {
+        let outcome = match client.status().await {
             Ok(_) => Ok(()),
             Err(err) => Err(Some(err.kind().health_kind().to_string())),
         };
         boot_outcomes.insert(instance.name.clone(), outcome);
     }
 
-    // 5. One shared health registry, one tracker per configured instance,
-    // seeded from the boot status outcome (no notify at boot per §14).
-    let config = Arc::new(config);
-    let health = Arc::new(HealthRegistry::new(&config.instances));
-    for instance in &config.instances {
-        let tracker = health.register(&instance.name);
-        let outcome = boot_outcomes.get(&instance.name).cloned().unwrap_or(Ok(()));
-        match outcome {
+    // Seed each tracker from the boot status outcome (no notify at boot per §14).
+    for instance in &managed_configs {
+        match boot_outcomes.get(&instance.name).cloned().unwrap_or(Ok(())) {
             Ok(()) => {
-                tracker.record_boot(true, None);
+                health.record_boot(&instance.name, true, None);
             }
             Err(error_kind) => {
-                tracker.record_boot(false, error_kind);
+                health.record_boot(&instance.name, false, error_kind);
             }
         }
     }
     let _ = health.drain_health_events();
 
-    // 6. Wrap each raw client in HealthyArrClient.
-    let mut arr_clients: HashMap<String, Arc<dyn sonarri18n::arr::ArrClient>> = HashMap::new();
-    for instance in &config.instances {
-        if let (Some(raw), Some(tracker)) = (
-            raw_clients.remove(&instance.name),
-            health.tracker(&instance.name),
-        ) {
-            arr_clients.insert(
-                instance.name.clone(),
-                Arc::new(HealthyArrClient {
-                    inner: raw,
-                    tracker,
-                }),
-            );
-        }
-    }
-
-    // 7. Engine -> with_hydra -> NotifyService -> AppState. Engine::new probes
+    // 6. Engine -> with_hydra -> NotifyService -> AppState. Engine::new probes
     // each instance's derivation metadata through the health-wrapped clients,
     // which now queue edge transitions into the shared registry. Drain and
-    // DROP those boot-era events before re-seeding health from the step-4
+    // DROP those boot-era events before re-seeding health from the step-5
     // status outcome, so no boot notify is ever dispatched (§14).
+    let config = Arc::new(config);
     let engine = Engine::new(
         store.clone(),
         config.clone(),
         probe.clone(),
-        arr_clients.clone(),
+        manager.clients_snapshot(),
     )
     .await?
+    .with_instance_manager(manager.clone())
     .with_health_registry(health.clone())
     .with_redactor(redact_set.clone())
     .with_live_state(live.clone());
+    // Instances present only in SQLite were not part of Engine::new's default
+    // config loop; load their derivation caches through the runtime manager.
+    for instance in manager.configs() {
+        if config.instance_by_name(&instance.name).is_none() {
+            engine.reload_instance_cache(&instance.name, now_ms).await;
+        }
+    }
     let hydra = sonarri18n::hydra::hydra_client_from_config(&config, env)?
         .map(|client| Arc::new((*client).clone().with_redactor(redact_set.clone())));
     let engine = Arc::new(engine.with_hydra(hydra));
     let _ = health.drain_health_events();
-    for instance in &config.instances {
+    for instance in manager.configs() {
         match boot_outcomes.get(&instance.name).cloned().unwrap_or(Ok(())) {
             Ok(()) => {
                 health.record_boot(&instance.name, true, None);
@@ -244,13 +275,13 @@ async fn run_service(
         }
     }
 
-    // 8. Build the poller first so its trigger handle is shared with the
+    // 7. Build the poller first so its trigger handle is shared with the
     // GUI runtime and AppState, then serve until shutdown is cancelled.
     let poller = Poller::new(
         store.clone(),
         engine.clone(),
         config.clone(),
-        arr_clients.clone(),
+        manager.clients_snapshot(),
         health.clone(),
         notify.clone(),
     );
@@ -268,6 +299,7 @@ async fn run_service(
         engine: engine.clone(),
         probe,
         health: health.clone(),
+        instances: manager.clone(),
         notify: notify.clone(),
         live,
         poll_trigger,

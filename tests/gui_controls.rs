@@ -257,6 +257,7 @@ async fn start_server_with(
     let state = AppState {
         config,
         store: store.clone(),
+        instances: engine.instance_manager(),
         engine,
         probe,
         health,

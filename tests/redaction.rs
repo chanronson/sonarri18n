@@ -367,6 +367,10 @@ async fn access_log_and_redacting_make_writer_mask_webhook_token_and_secrets() {
             .unwrap(),
         ),
         health: Arc::new(sonarri18n::health::HealthRegistry::new(&[instance])),
+        instances: sonarri18n::instances::InstanceManager::new(
+            Arc::new(sonarri18n::health::HealthRegistry::new(&[])),
+            Arc::new(RedactSet::empty()),
+        ),
         notify: Arc::new(sonarri18n::notify::NotifyService::new(
             Arc::new(sonarri18n::config::Config::default()),
             Arc::new(

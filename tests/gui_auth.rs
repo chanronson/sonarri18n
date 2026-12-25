@@ -77,6 +77,7 @@ async fn start_server(config: Config, env: HashMap<String, String>) -> TestServe
     let state = AppState {
         config,
         store,
+        instances: engine.instance_manager(),
         engine,
         probe,
         health,

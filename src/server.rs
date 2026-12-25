@@ -10,6 +10,7 @@ use crate::evidence::{
 };
 use crate::gui::GuiRuntime;
 use crate::health::{HealthRegistry, InstanceHealthState};
+use crate::instances::InstanceManager;
 use crate::lang::{normalise_config_language, ChineseFamily};
 use crate::live::LiveState;
 use crate::notify::{NotifyError, NotifyService};
@@ -59,6 +60,7 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub probe: Arc<ProbeService>,
     pub health: Arc<HealthRegistry>,
+    pub instances: Arc<InstanceManager>,
     pub notify: Arc<NotifyService>,
     pub live: Arc<RwLock<LiveState>>,
     pub poll_trigger: Arc<Notify>,
