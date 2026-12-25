@@ -62,6 +62,7 @@ pub struct Config {
     pub remediation: RemediationConfig,
     pub polling: PollingConfig,
     pub notify: NotifyConfig,
+    pub force_import: ForceImportConfig,
     pub gui: GuiConfig,
     pub instances: Vec<InstanceConfig>,
     pub hydra: Option<HydraConfig>,
@@ -225,6 +226,18 @@ impl Default for NotifyConfig {
             url: String::new(),
             timeout_secs: 10,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ForceImportConfig {
+    pub enabled: bool,
+}
+
+impl Default for ForceImportConfig {
+    fn default() -> Self {
+        ForceImportConfig { enabled: true }
     }
 }
 

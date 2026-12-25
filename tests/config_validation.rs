@@ -1,6 +1,7 @@
 use sonarri18n::config::{
     effective_port, load_check_config, load_config_with_env, map_media_path,
-    validate_instance_name, CheckConfig, DerivationStrategy, EngineMode, GuiConfig, InstanceKind,
+    validate_instance_name, CheckConfig, DerivationStrategy, EngineMode, ForceImportConfig,
+    GuiConfig, InstanceKind,
 };
 use sonarri18n::evidence::CheckMode;
 use sonarri18n::lang::ChineseFamily;
@@ -721,6 +722,30 @@ fn gui_password_in_secret_values() {
 fn gui_unknown_key_rejected() {
     let body = format!(
         "{}\n[gui]\nenabled = false\nunknown_key = 1\n",
+        minimal_toml()
+    );
+    let (_d, env) = env_with_config(&body, &[("SONARR_API_KEY", "a")]);
+    assert!(load_config_with_env(&env).is_err());
+}
+
+#[test]
+fn force_import_defaults_enabled() {
+    assert!(ForceImportConfig::default().enabled);
+
+    let (_d, env) = env_with_minimal(&[("SONARR_API_KEY", "a")]);
+    let cfg = load_config_with_env(&env).unwrap();
+    assert!(cfg.force_import.enabled);
+
+    let body = format!("{}\n[force_import]\nenabled = false\n", minimal_toml());
+    let (_d, env) = env_with_config(&body, &[("SONARR_API_KEY", "a")]);
+    let cfg = load_config_with_env(&env).unwrap();
+    assert!(!cfg.force_import.enabled);
+}
+
+#[test]
+fn force_import_unknown_key_rejected() {
+    let body = format!(
+        "{}\n[force_import]\nenabled = true\nunknown_key = 1\n",
         minimal_toml()
     );
     let (_d, env) = env_with_config(&body, &[("SONARR_API_KEY", "a")]);
