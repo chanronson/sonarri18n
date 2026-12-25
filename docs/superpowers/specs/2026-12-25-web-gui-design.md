@@ -72,15 +72,19 @@ Validation:
 - When `enabled = true`, both named env vars exist in the env map and
   are non-empty; else boot fails fast (`ConfigError::Validation`).
 - `session_ttl_secs` must be > 0.
-- GUI password env value enters `Config::secret_values` and the shared
-  redaction set (AG2). Username is not a secret.
-- Absent `[gui]` keeps v1 behavior: no GUI routes mounted; `/` → 404.
+- GUI password env value enters `Config::secret_values`, `new_redact_set`,
+  and the shared redaction set (AG2). Username is not a secret.
+- `gui::routes()` is always merged in `router_with_redactor`; every GUI
+  handler (static `/`, assets, all `/api/*`) returns 404 when the GUI
+  runtime is absent (`enabled = false`). Effective behavior matches v1:
+  `/` → 404 and `/api/*` → 404.
 - Example config and compose enable the GUI and pass both env vars from
   `.env`. `.env.example` documents them.
 
 ## 5. Authentication and session
 
-- Routes exist only when `gui.enabled = true`.
+- All GUI handlers return 404 when the runtime is absent
+  (`gui.enabled = false`); the router always merges `gui::routes()`.
 - Credentials: env values resolved at boot into memory. Compare with a
   constant-time byte comparison (existing pattern). Failed login waits
   300 ms before replying. No lockout in v1 (documented limit).
@@ -100,8 +104,16 @@ Validation:
 - All `/api/*` routes except login require a valid session cookie →
   else 401. All mutating methods (POST/PUT/DELETE) except login require
   header `X-CSRF-Token` equal to the session's `csrf_token` → else 403.
-- Random tokens: use OS randomness (`rand` crate or `getrandom`; pinned
-  new dependency in Cargo.toml is allowed for this feature). Hex-encoded.
+- Random tokens: use OS randomness via `getrandom = "0.4"` (existing
+  lock/cache version 0.4.4) and `getrandom::fill(&mut bytes)` for token
+  and CSRF bytes; hex-encoded. RNG error returns internal 500.
+- Auth helper signatures:
+  - `pub fn session_from_headers(rt: &GuiRuntime, headers: &axum::http::HeaderMap, now_ms: i64) -> Result<Session, ApiError>`
+  - `pub fn require_auth(state: &AppState, headers: &axum::http::HeaderMap, now_ms: i64) -> Result<(Session, Arc<GuiRuntime>), ApiError>`
+  - `pub fn require_csrf(rt: &GuiRuntime, headers: &axum::http::HeaderMap, session: &Session) -> Result<(), ApiError>`
+  - `SessionStore::create(&self, username: &str, ttl_secs: u64, now_ms: i64) -> Result<Session, ApiError>`
+  - `SessionStore::get_valid(&self, token: &str, now_ms: i64) -> Option<Session>`
+  - `SessionStore::remove(&self, token: &str)`; `SessionStore::prune(&self, now_ms: i64)`
 
 ## 6. Live overrides and mode
 
@@ -134,11 +146,43 @@ CREATE TABLE IF NOT EXISTS gui_overrides (
   title non-empty; languages (if present) non-empty and normalise via
   `normalise_config_language` (invalid → 400); check_mode valid; at least
   one of languages/check_mode present.
-- Runtime state `LiveState { mode: Option<EngineMode>, overrides:
-  LiveOverrides }` lives in `Arc<RwLock<LiveState>>` shared by Engine
-  and GUI server. Boot loads it from `gui_settings` + `gui_overrides`.
+- Runtime state lives in `Arc<RwLock<LiveState>>` shared by Engine and
+  GUI server. Boot loads it from `gui_settings` + `gui_overrides`.
   Every GUI write updates SQLite and the shared state in the same
   handler before returning 200.
+- Concrete live types (all maps are kind-specific; the `kind` column
+  separates `sonarr` and `radarr` maps and never cross-matches):
+  ```rust
+  pub struct LiveState {
+      pub mode: Option<EngineMode>,
+      pub overrides: LiveOverrides,
+  }
+  pub struct LiveOverrides {
+      pub sonarr_ids: BTreeMap<String, Vec<LangCode>>,
+      pub radarr_ids: BTreeMap<String, Vec<LangCode>>,
+      pub sonarr_titles: BTreeMap<String, Vec<LangCode>>,
+      pub radarr_titles: BTreeMap<String, Vec<LangCode>>,
+      pub sonarr_check_mode_ids: BTreeMap<String, CheckMode>,
+      pub radarr_check_mode_ids: BTreeMap<String, CheckMode>,
+      pub sonarr_check_mode_titles: BTreeMap<String, CheckMode>,
+      pub radarr_check_mode_titles: BTreeMap<String, CheckMode>,
+      pub instance: BTreeMap<String, LiveInstanceOverrides>,
+  }
+  pub struct LiveInstanceOverrides {
+      pub sonarr_ids: BTreeMap<String, Vec<LangCode>>,
+      pub radarr_ids: BTreeMap<String, Vec<LangCode>>,
+      pub sonarr_titles: BTreeMap<String, Vec<LangCode>>,
+      pub radarr_titles: BTreeMap<String, Vec<LangCode>>,
+      pub sonarr_check_mode_ids: BTreeMap<String, CheckMode>,
+      pub radarr_check_mode_ids: BTreeMap<String, CheckMode>,
+      pub sonarr_check_mode_titles: BTreeMap<String, CheckMode>,
+      pub radarr_check_mode_titles: BTreeMap<String, CheckMode>,
+  }
+  ```
+  `load_live_state` fills global and instance maps per kind/match_type;
+  `languages_json = null` rows only affect kind-specific check_mode
+  maps and do not consume a language rank. `GET /api/overrides` rows
+  include `kind` so the UI knows which kind map owns each override.
 
 ### Precedence (highest first)
 
@@ -155,12 +199,21 @@ CREATE TABLE IF NOT EXISTS gui_overrides (
   7. instance default
   8. global default
   9. none → `Unknown(no_expected_language)`
-- Title match is case-insensitive exact title (same as config).
-- Live override with `languages = null` only affects check_mode; it does
-  not consume the language rank.
+- Check mode follows the same ranks using kind-specific
+  `sonarr_check_mode_ids`/`radarr_check_mode_ids` and
+  `sonarr_check_mode_titles`/`radarr_check_mode_titles`, then instance
+  default, then engine check_mode.
+- Title match is case-insensitive exact title (same as config). ID and
+  title lookups for both languages and check_mode use only the
+  kind-specific maps for `input.kind`; `sonarr` and `radarr` maps never
+  cross-match.
 - `derive_languages` existing signature stays for compatibility; add
   `derive_languages_with_live(..., live: &LiveOverrides)` and have the
   old function call it with empty live. Engine uses the live version.
+- Add `pub fn resolve_check_mode_with_live(input: &DerivationInput, config: &Config, instance: &InstanceConfig, live: &LiveOverrides) -> CheckMode`;
+  `resolve_check_mode` is a wrapper calling it with empty live. Engine
+  uses `resolve_check_mode_with_live` on BOTH the normal derive path
+  (via `derive_languages_with_live`) and the incomplete-cache path.
 
 ## 7. Engine controls
 
@@ -177,14 +230,30 @@ Add public Engine methods (all take `now_ms`):
   `next_action_at=now_ms`, keep `remediation_attempts`; run
   `process_item`. Existing round-start guard, cap, and cooldown rules
   still apply (cap reached → normal `DoneExhausted`).
-- `gui_delete_file(item_key, now_ms) -> Result<DeleteOutcome, EngineError>`:
-  requires `file_id`; calls the instance *arr client `delete_file`
-  (`AlreadyGone` counts success). Records an `actions` row step
-  `delete_file`, outcome mapped (`success`/`no_op`/`rejected`/`error`),
-  `detail_json = {"source":"gui"}` (redacted). Does not change item
+- `pub struct GuiDeleteResult { pub outcome: String, pub message: String }`
+  (outcome exactly `"deleted" | "already_gone" | "rejected" | "error"`).
+- `gui_delete_file(item_key, now_ms) -> Result<GuiDeleteResult, EngineError>`:
+  missing item → `EngineError::ItemNotFound`; no `file_id` →
+  `Conflict("no_file_id")` before any *arr call or action row; otherwise
+  calls the instance *arr client `delete_file`. Mapping:
+  - `DeleteOutcome::Deleted` → outcome `"deleted"`, action outcome
+    `Success`, message `""`, detail `{"source":"gui"}`.
+  - `DeleteOutcome::AlreadyGone` → outcome `"already_gone"`, action
+    outcome `NoOp`, message `""`, detail `{"source":"gui"}`.
+  - `DeleteOutcome::Rejected { status, message }` → outcome `"rejected"`,
+    action outcome `Rejected`, message redacted, detail
+    `{"source":"gui","status":status,"message":<redacted>}`.
+  - `Err(ArrError)` with kind `ArrErrorKind::NotFound` → outcome
+    `"already_gone"`, action outcome `NoOp`, message `""`, detail
+    `{"source":"gui"}`.
+  - Other `Err(ArrError)` → outcome `"error"`, action outcome `Error`,
+    message redacted, detail `{"source":"gui"}` plus optional `"status"`
+    when `error.status` is `Some` plus `"message":<redacted>`.
+  Records an `actions` row step `delete_file`; does not change item
   state. Allowed in either mode because it is an explicit operator
   action, but API requires `confirm: "DELETE"`. Never unlinks files
-  locally.
+  locally. HTTP delete handler returns 200 for all four outcome strings
+  (guards return 404/409/400 as defined in §8).
 - `POST /api/poll/now`: shared `Arc<tokio::sync::Notify>` trigger wakes
   the poller loop for an immediate sweep; 202 `{"triggered":true}`.
   Poller `run` selects on shutdown token, notify, and interval sleep.
@@ -192,19 +261,44 @@ Add public Engine methods (all take `now_ms`):
 ## 8. HTTP API
 
 All JSON. All `/api/*` require session (except login) and mutations
-require CSRF header. Errors: `{"error":"<code>","message":"<text>"}`
-with codes `unauthorized` 401, `forbidden` 403, `not_found` 404,
-`bad_request` 400, `conflict` 409, `internal` 500. Messages redacted.
+require CSRF header. Every GUI handler returns 404 `not_found` when
+`state.gui` is `None`. Errors:
+`{"error":"<code>","message":"<text>"}` with codes `unauthorized` 401,
+`forbidden` 403, `not_found` 404, `bad_request` 400, `confirm_required`
+400 (delete confirm missing/wrong), `conflict` 409, `item_busy` 409,
+`dry_run_active` 409, `no_file_id` 409, `internal` 500. Messages
+redacted.
 
 ### Static
 
 - `GET /` → `index.html` (login form or app shell; auth checked by JS).
 - `GET /assets/gui.css`, `GET /assets/gui.js` → embedded assets.
+- All static handlers return 404 when GUI runtime is absent.
 
 ### Auth
 
 - `POST /api/auth/login`, `GET /api/auth/session`,
   `POST /api/auth/logout` per §5.
+
+### Views
+
+Exact serializable view fields:
+
+- `ItemView`: `item_key, instance, kind, media_id, title,
+  episode_label, path, state, verdict, reason, evidence_source,
+  expected (array), check_mode, probe_retries, remediation_attempts,
+  guard_stops, next_action_at, cache_incomplete, annotation,
+  updated_at`.
+- `FileCheckView`: `file_fingerprint, verdict, reason, evidence_source,
+  corroboration_json, at`.
+- `ActionView`: `id, attempt_no, step, outcome, detail_json (redacted),
+  at`.
+- `OverrideView`: `id, scope, instance, kind, match_type, match_value,
+  languages: Option<Vec<String>>, check_mode: Option<String>,
+  updated_at`.
+- `NotifyView`: `event` (stored event string), `state`, `reason`,
+  `actions: Vec<String>`; serialized ProcessResult notifications use this
+  shape (all strings redacted).
 
 ### Read
 
@@ -218,49 +312,50 @@ with codes `unauthorized` 401, `forbidden` 403, `not_found` 404,
     "instances": [{"name":"sonarr-main","kind":"sonarr",
       "base_url":"http://...","health":"ok"|"unreachable",
       "consecutive_failures":0,"next_poll_at_ms":null}],
-    "counts": {"Pass":12,"Fail":2,"Unknown":1},
+    "counts": {"DonePass":12,"DoneUnknown":2,"WouldRemediate":1},
     "recent_actions": [ActionView...]
   }
   ```
-  Counts come from ledger grouped by state (all items). `health` uses
-  `HealthRegistry::snapshot` (`Healthy` ok; others unreachable).
+  `counts` groups all ledger items by exact stored `items.state` strings
+  (`Pending`, `InProgress`, `WaitingAction`, `DonePass`, `DoneUnknown`,
+  `DoneExhausted`, `DoneManual`, `DoneGone`, `WouldRemediate`); the UI
+  maps display labels. `health` uses `HealthRegistry::snapshot` (`Healthy`
+  ok; others unreachable). `next_poll_at_ms` is `null` when
+  `HealthSnapshot.next_poll_at_ms == 0`, else that exact value.
 - `GET /api/items?instance=&state=&verdict=&limit=&offset=` →
   `{"items":[ItemView...],"total":N}`. Default limit 100, max 500.
-  `ItemView`: `item_key, instance, kind, media_id, title,
-  episode_label, path, state, verdict, reason, evidence_source,
-  expected (array), check_mode, probe_retries, remediation_attempts,
-  guard_stops, next_action_at, cache_incomplete, annotation,
-  updated_at`.
 - `GET /api/items/{item_key}` →
   `{"item": ItemView, "files":[FileCheckView...],
-  "actions":[ActionView...]}`. `ActionView`: `id, attempt_no, step,
-  outcome, detail_json (redacted), at`.
+  "actions":[ActionView...]}`.
 - `GET /api/actions?limit=` → recent actions across items:
   `{"actions":[{...,"item_key","title","kind","instance"}]}`.
 - `GET /api/overrides` →
   `{"mode_override":"dry_run"|"enforce"|null,
-  "overrides":[{id,scope,instance,kind,match_type,match_value,
-  languages:[...]|null,check_mode:...|null,updated_at}]}`.
+  "overrides":[OverrideView...]}`; rows include `kind` so the UI knows
+  which kind map owns each override.
 - Config summary comes inside `/api/overview` only (`config_mode`,
   instances). No API keys or env secrets ever serialized.
 
 ### Mutations
 
 - `POST /api/overrides/mode` body `{"mode":"dry_run"|"enforce"|"inherit"}`
-  → set/delete `engine_mode` in DB + LiveState; 200 with `/api/overrides`
-  shape.
+  → set/delete `engine_mode` in DB + LiveState; 200
+  `{"mode_override":"dry_run"|"enforce"|null,
+  "overrides":[OverrideView...]}`.
 - `POST /api/overrides` body `{scope,instance?,kind,match_type,
-  match_value,languages?,check_mode?}` → upsert; 200 with created/updated
-  row.
+  match_value,languages?,check_mode?}` → upsert; 200
+  `{"override": OverrideView}`.
 - `DELETE /api/overrides/{id}` → 200 `{"deleted":true}` or 404.
 - `POST /api/items/{item_key}/recheck` → 200 `{"item": ItemView,
-  "notifications":[...]}`; 409 `item_busy` if leased/InProgress.
+  "notifications":[NotifyView...]}`; 409 `item_busy` if
+  leased/InProgress; 404 unknown item.
 - `POST /api/items/{item_key}/force-remediate` → 200 same shape; 409
   `dry_run_active` or `item_busy`, 404 unknown item.
 - `POST /api/items/{item_key}/delete-file` body `{"confirm":"DELETE"}`
   → 200 `{"outcome":"deleted"|"already_gone"|"rejected"|"error",
-  "message": "..."}`; 400 `confirm_required` if confirm missing/wrong;
-  409 `no_file_id`; 404 unknown item.
+  "message":"..."}` for every outcome (message redacted; guards: 400
+  `confirm_required` if confirm missing/wrong, 409 `no_file_id`, 404
+  unknown item).
 - `POST /api/poll/now` → 202 `{"triggered":true}`.
 
 ## 9. GUI pages and behavior
@@ -270,7 +365,8 @@ Single-page app, vanilla JS, no external CDN (offline friendly).
 - **Login view:** username, password, submit; error text; CSRF not needed
   for login.
 - **Shell:** header `sonarri18n`, tabs Overview, Items, Overrides,
-  Actions; logout button.
+  Actions; logout button (`logout-btn`), poll-now button
+  (`poll-now-btn`).
 - **Overview:** mode banner (`ENFORCE` highlighted, shows live vs
   config); instance cards with health; state count tiles; recent actions.
 - **Items:** filter inputs (instance, state, verdict); table of title,
@@ -280,13 +376,16 @@ Single-page app, vanilla JS, no external CDN (offline friendly).
   corroboration in detail if present), actions list, buttons: Re-check
   now, Force remediation, Delete file via *arr. Delete opens confirm
   dialog requiring typing `DELETE`. Buttons disabled while request runs.
-- **Overrides:** effective mode selector (`inherit`/`dry_run`/`enforce`)
-  with warning text on enforce; override table with delete; add form:
-  scope, instance (when instance), kind, match type, match value,
-  languages comma list, check mode. Errors shown inline.
+- **Overrides:** effective mode selector (`mode-select`,
+  `inherit`/`dry_run`/`enforce`) with warning text on enforce; override
+  table with delete; add form (`override-form`): scope, instance (when
+  instance), kind, match type, match value, languages comma list, check
+  mode. Errors shown inline.
 - **Actions:** recent actions table with detail_json pretty text.
-- Refresh active view every 5 seconds; use `textContent` only for data
-  (no `innerHTML` with server data).
+- Delete dialog uses `delete-confirm-input` and `delete-confirm-btn`.
+- Refresh active view every 5 seconds; use `textContent`/`replaceChildren()`
+  only for data; never use `innerHTML`. Route substrings in gui.js cover
+  all API routes in §8.
 
 ## 10. Safety, redaction, and tests
 
@@ -298,20 +397,25 @@ Single-page app, vanilla JS, no external CDN (offline friendly).
 - GUI delete requires confirm string and records audit action; effective
   mode unrelated. README documents recycle-bin prerequisite.
 - Tests:
-  - Config `[gui]` defaults, validation failures, secret_values includes
-    password env value.
+  - Config `[gui]` defaults, validation failures, `secret_values` and
+    `new_redact_set` include password env value; docker assets env map
+    includes GUI credentials.
   - Store migration + live override CRUD + item list/filter/actions view
-    queries.
+    queries; overview counts use raw state keys.
   - Auth: login ok/bad, 401/403 matrix (no cookie, bad cookie, missing
-    CSRF, wrong CSRF), logout invalidation, expiry.
+    CSRF, wrong CSRF), logout invalidation, expiry; disabled GUI 404s.
   - Overview/items/actions/overrides JSON contracts with temp store and
-    mock clients; secrets absent.
+    mock clients; `next_poll_at_ms` null when 0; wrappers and view fields
+    exact; secrets absent.
   - Engine live override precedence (instance ID > global ID > instance
-    title > global title above config), check_mode override, mode
-    override dry_run↔enforce; recheck/force/delete controls incl caps and
-    409 dry_run_active; poll trigger wakes poller.
-  - Frontend asset content test: required tab labels, login form ids,
-    confirm `DELETE`, no `innerHTML` usage.
+    title > global title above config), kind-specific check_mode
+    override on normal and incomplete-cache paths, mode override
+    dry_run↔enforce; recheck/force/delete controls incl caps, 409
+    dry_run_active, and `GuiDeleteResult` action/detail outcomes; poll
+    trigger wakes poller.
+  - Frontend asset content test: required tab labels, pinned ids, route
+    substrings, confirm `DELETE`, `replaceChildren` present, no
+    `innerHTML` usage.
   - Redaction test: password and arr keys never in GUI JSON or actions.
 
 ## 11. Deployment and docs
