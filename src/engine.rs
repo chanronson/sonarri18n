@@ -18,7 +18,7 @@ use crate::evidence::{
 use crate::health::HealthRegistry;
 use crate::hydra::{
     release_push_for, select_candidate, ExcludedCandidates, HydraClient, HydraEndpoint, HydraError,
-    HydraQuery,
+    HydraQuery, HYDRA_HTTP_TIMEOUT,
 };
 use crate::instances::InstanceManager;
 use crate::lang::{
@@ -970,11 +970,16 @@ impl Engine {
         self.live.clone()
     }
 
-    /// Live `engine_mode` if set, else `config.engine.mode`.
+    /// Effective config snapshot overlaid with stored runtime settings and
+    /// the live GUI mode override.
+    pub fn effective_config(&self) -> Config {
+        let live = self.read_live_state();
+        live.effective_config(&self.config)
+    }
+
+    /// Live `engine_mode` if set, else effective `config.engine.mode`.
     pub fn effective_mode(&self) -> EngineMode {
-        self.read_live_state()
-            .mode
-            .unwrap_or(self.config.engine.mode)
+        self.effective_config().engine.mode
     }
 
     fn read_live_state(&self) -> LiveState {
@@ -982,6 +987,45 @@ impl Engine {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn resolve_hydra_client(
+        &self,
+        live: &LiveState,
+        effective: &Config,
+    ) -> (Option<crate::config::HydraConfig>, Option<Arc<HydraClient>>) {
+        let Some(hydra_cfg) = effective.hydra.clone() else {
+            return (None, None);
+        };
+        if live.settings.is_some() {
+            let api_key = live
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.hydra.as_ref())
+                .map(|hydra| hydra.api_key.clone())
+                .unwrap_or_default();
+            if api_key.is_empty() {
+                return (Some(hydra_cfg), None);
+            }
+            let client = HydraClient::new(
+                &hydra_cfg,
+                api_key,
+                effective.language.chinese_family,
+                HYDRA_HTTP_TIMEOUT,
+            )
+            .with_redactor(self.redactor.clone());
+            (Some(hydra_cfg), Some(Arc::new(client)))
+        } else {
+            (Some(hydra_cfg), self.hydra.clone())
+        }
+    }
+
+    /// Static boot-configured Hydra API key, if a client was attached.
+    pub fn static_hydra_api_key(&self) -> Option<String> {
+        self.hydra.as_ref().and_then(|hydra| {
+            let key = hydra.api_key();
+            (!key.is_empty()).then(|| key.to_string())
+        })
     }
 
     /// Attaches the shared instance health registry (T10 startup step 7;
@@ -1180,7 +1224,7 @@ impl Engine {
         profiles: Result<Vec<QualityProfile>, ArrError>,
         formats: Result<Vec<CustomFormat>, ArrError>,
     ) -> bool {
-        let family = self.config.language.chinese_family;
+        let family = self.effective_config().language.chinese_family;
         let mut complete = true;
         let mut guard = self.caches.lock().unwrap();
         match languages {
@@ -1398,12 +1442,13 @@ impl Engine {
             original_language,
         };
         let live = self.read_live_state();
+        let config = live.effective_config(&self.config);
         Ok(derive_languages_with_live(
             &input,
             profile.as_ref(),
             &formats,
             &language_map,
-            &self.config,
+            &config,
             &instance,
             &live.overrides,
         ))
@@ -1412,7 +1457,8 @@ impl Engine {
     async fn file_identity(&self, payload: &DownloadPayload) -> FileIdentity {
         let file_id = payload.file_id.unwrap_or(0);
         let arr_path = payload.path.as_deref().unwrap_or("");
-        if let Some(mapped) = map_media_path(&self.config.path_map, arr_path) {
+        let config = self.effective_config();
+        if let Some(mapped) = map_media_path(&config.path_map, arr_path) {
             if let Ok(meta) = tokio::fs::metadata(&mapped).await {
                 if meta.is_file() {
                     let (mtime_ns, inode, ctime_ns) = stat_fields(&meta);
@@ -1594,13 +1640,14 @@ impl Engine {
         // flows to a revivable Unknown(no_expected_language).
         let cache_incomplete = !cache_complete || profile_unresolved;
         let live = self.read_live_state();
+        let config = live.effective_config(&self.config);
         let derivation = if cache_complete && !profile_unresolved {
             derive_languages_with_live(
                 &input,
                 profile,
                 &formats,
                 &language_map,
-                &self.config,
+                &config,
                 &instance,
                 &live.overrides,
             )
@@ -1609,7 +1656,7 @@ impl Engine {
                 expected: None,
                 check_mode: resolve_check_mode_with_live(
                     &input,
-                    &self.config,
+                    &config,
                     &instance,
                     &live.overrides,
                 ),
@@ -1669,14 +1716,10 @@ impl Engine {
         };
 
         let lease_owner = format!("engine:{}", std::process::id());
+        let lease_secs = self.effective_config().engine.lease_secs as i64;
         let claimed = self
             .store
-            .claim_item(
-                &item.item_key,
-                &lease_owner,
-                now_ms,
-                self.config.engine.lease_secs as i64,
-            )
+            .claim_item(&item.item_key, &lease_owner, now_ms, lease_secs)
             .await?;
         if !claimed {
             return Ok(ProcessResult::default());
@@ -1722,14 +1765,10 @@ impl Engine {
             return Ok(ProcessResult::default());
         }
         let lease_owner = format!("engine:{}", std::process::id());
+        let lease_secs = self.effective_config().engine.lease_secs as i64;
         let claimed = self
             .store
-            .claim_item(
-                item_key,
-                &lease_owner,
-                now_ms,
-                self.config.engine.lease_secs as i64,
-            )
+            .claim_item(item_key, &lease_owner, now_ms, lease_secs)
             .await?;
         if !claimed {
             return Ok(ProcessResult::default());
@@ -1933,6 +1972,7 @@ impl Engine {
             .map(|corroboration| serde_json::to_string(corroboration).unwrap_or_default());
         self.record_check(&item, now_ms).await?;
         let reason_str = reason_code_text(outcome.reason);
+        let config = self.effective_config();
 
         match outcome.verdict {
             Verdict::Pass => {
@@ -2009,7 +2049,7 @@ impl Engine {
             Verdict::Unknown => {
                 if probe_retry_reason(outcome.reason) {
                     item.probe_retries = item.probe_retries.saturating_add(1);
-                    if item.probe_retries >= self.config.engine.unknown_retries {
+                    if item.probe_retries >= config.engine.unknown_retries {
                         item.state = ItemState::DoneUnknown;
                         item.next_action_at = None;
                         clear_lease(&mut item);
@@ -2030,7 +2070,7 @@ impl Engine {
                     } else {
                         item.state = ItemState::WaitingAction;
                         item.next_action_at = Some(now_ms.saturating_add(
-                            (self.config.engine.probe_retry_delay_secs as i64).saturating_mul(1000),
+                            (config.engine.probe_retry_delay_secs as i64).saturating_mul(1000),
                         ));
                         clear_lease(&mut item);
                         self.store.save_item(&item, now_ms).await?;
@@ -2117,9 +2157,10 @@ impl Engine {
         let attempt_no = item.remediation_attempts;
         let reason = item.reason.map(reason_code_text).unwrap_or_default();
         let evidence = item.evidence_source.map(evidence_text).unwrap_or_default();
+        let config = self.effective_config();
 
         let mut steps: Vec<(&'static str, String)> = Vec::new();
-        if self.config.remediation.mark_failed {
+        if config.remediation.mark_failed {
             let detail = serde_json::json!({
                 "would_mark_failed": true,
                 "history_id": item.history_id,
@@ -2128,7 +2169,7 @@ impl Engine {
             .to_string();
             steps.push(("mark_failed", detail));
         }
-        if self.config.remediation.delete_wrong_file {
+        if config.remediation.delete_wrong_file {
             let detail = serde_json::json!({
                 "would_delete_file": true,
                 "kind": kind_text(item.kind),
@@ -2137,7 +2178,7 @@ impl Engine {
             .to_string();
             steps.push(("delete_file", detail));
         }
-        if self.config.remediation.arr_search {
+        if config.remediation.arr_search {
             let detail = match item.kind {
                 InstanceKind::Sonarr => {
                     let episode_ids: Vec<i64> =
@@ -2157,7 +2198,7 @@ impl Engine {
             .to_string();
             steps.push(("arr_search", detail));
         }
-        if self.config.hydra.is_some() && self.config.remediation.hydra_fallback {
+        if config.hydra.is_some() && config.remediation.hydra_fallback {
             steps.push((
                 "hydra_push",
                 r#"{"would_search_hydra":true,"dry_run":true}"#.to_string(),
@@ -2200,13 +2241,15 @@ impl Engine {
     }
 
     fn hydra_active(&self) -> bool {
-        self.config.hydra.is_some() && self.config.remediation.hydra_fallback
+        let config = self.effective_config();
+        config.hydra.is_some() && config.remediation.hydra_fallback
     }
 
     fn next_after_mark_failed(&self) -> Option<RecheckNextStep> {
-        if self.config.remediation.arr_search {
+        let config = self.effective_config();
+        if config.remediation.arr_search {
             Some(RecheckNextStep::ArrSearch)
-        } else if self.hydra_active() {
+        } else if config.hydra.is_some() && config.remediation.hydra_fallback {
             Some(RecheckNextStep::HydraPush)
         } else {
             None
@@ -2261,7 +2304,7 @@ impl Engine {
             Hit,
             ReadError,
         }
-        let family = self.config.language.chinese_family;
+        let family = self.effective_config().language.chinese_family;
         let owned_map = self.cached_language_map(&item.instance);
         let outcome = match client.queue().await {
             Ok(queue) => {
@@ -2324,7 +2367,7 @@ impl Engine {
         }
         item.state = ItemState::WaitingAction;
         item.next_action_at = Some(now_ms.saturating_add(
-            (self.config.engine.attempt_cooldown_secs as i64).saturating_mul(1000),
+            (self.effective_config().engine.attempt_cooldown_secs as i64).saturating_mul(1000),
         ));
         clear_lease(item);
         self.store.save_item(item, now_ms).await?;
@@ -2396,7 +2439,8 @@ impl Engine {
             .has_success_action(item.pk, attempt_no, "hydra_push")
             .await?
         {
-            let delay = (self.config.engine.search_grab_delay_secs as i64).saturating_mul(1000);
+            let delay =
+                (self.effective_config().engine.search_grab_delay_secs as i64).saturating_mul(1000);
             item.arr_command_id = None;
             item.arr_search_issued_at = None;
             self.write_final_recheck_wait(item, None, now_ms.saturating_add(delay), now_ms)
@@ -2408,7 +2452,10 @@ impl Engine {
             item.recheck_next_step = None;
             self.store.save_item(item, now_ms).await?;
         }
-        let Some(hydra_cfg) = self.config.hydra.clone() else {
+        let live = self.read_live_state();
+        let config = live.effective_config(&self.config);
+        let (hydra_cfg, hydra) = self.resolve_hydra_client(&live, &config);
+        let Some(hydra_cfg) = hydra_cfg else {
             let detail = serde_json::json!({
                 "stage": "config",
                 "error": "hydra section missing",
@@ -2418,7 +2465,7 @@ impl Engine {
             notifications.extend(self.end_round(item, now_ms).await?);
             return Ok(());
         };
-        let Some(hydra) = self.hydra.clone() else {
+        let Some(hydra) = hydra else {
             let detail = serde_json::json!({
                 "stage": "client",
                 "error": "hydra client not configured",
@@ -2544,7 +2591,7 @@ impl Engine {
         let Some(candidate) = select_candidate(
             candidates,
             &expected,
-            self.config.language.chinese_family,
+            config.language.chinese_family,
             &excluded,
         ) else {
             self.record_hydra_marker(item, "hydra_no_candidate", now_ms)
@@ -2582,7 +2629,8 @@ impl Engine {
                 .await?;
                 item.arr_command_id = None;
                 item.arr_search_issued_at = None;
-                let delay = (self.config.engine.search_grab_delay_secs as i64).saturating_mul(1000);
+                let delay = (self.effective_config().engine.search_grab_delay_secs as i64)
+                    .saturating_mul(1000);
                 self.write_final_recheck_wait(item, None, now_ms.saturating_add(delay), now_ms)
                     .await?;
             }
@@ -2779,10 +2827,12 @@ impl Engine {
 
         // All mutating steps off in enforce: no round starts, no attempt
         // increment; record `no_mutating_steps` and terminate (§10.2.1).
-        if !self.config.remediation.mark_failed
-            && !self.config.remediation.delete_wrong_file
-            && !self.config.remediation.arr_search
-            && !self.hydra_active()
+        let config = self.effective_config();
+        let hydra_active = config.hydra.is_some() && config.remediation.hydra_fallback;
+        if !config.remediation.mark_failed
+            && !config.remediation.delete_wrong_file
+            && !config.remediation.arr_search
+            && !hydra_active
         {
             let detail = serde_json::json!({"marker": "no_mutating_steps"});
             self.insert_enforce_action(
@@ -2800,7 +2850,7 @@ impl Engine {
             return Ok(ProcessResult { notifications });
         }
 
-        if item.remediation_attempts >= self.config.engine.max_attempts {
+        if item.remediation_attempts >= config.engine.max_attempts {
             notifications.extend(
                 self.finish_exhausted(&mut item, "attempts_exhausted", now_ms)
                     .await?,
@@ -2834,26 +2884,29 @@ impl Engine {
                 let result = self.delete_file_step(&mut item, now_ms).await?;
                 if result == StepResult::EndRound {
                     notifications.extend(self.end_round(&mut item, now_ms).await?);
-                } else if self.config.remediation.mark_failed {
-                    let delay = (self.config.engine.post_failure_search_delay_secs as i64)
-                        .saturating_mul(1000);
-                    let next = self.next_after_mark_failed();
-                    item.arr_command_id = None;
-                    item.arr_search_issued_at = None;
-                    self.write_final_recheck_wait(
-                        &mut item,
-                        next,
-                        now_ms.saturating_add(delay),
-                        now_ms,
-                    )
-                    .await?;
-                } else if self.config.remediation.arr_search {
-                    notifications.extend(self.arr_search_step(&mut item, now_ms).await?);
-                } else if self.hydra_active() {
-                    self.hydra_push_with_guard(&mut item, now_ms, &mut notifications)
-                        .await?;
                 } else {
-                    notifications.extend(self.end_round(&mut item, now_ms).await?);
+                    let config = self.effective_config();
+                    if config.remediation.mark_failed {
+                        let delay = (config.engine.post_failure_search_delay_secs as i64)
+                            .saturating_mul(1000);
+                        let next = self.next_after_mark_failed();
+                        item.arr_command_id = None;
+                        item.arr_search_issued_at = None;
+                        self.write_final_recheck_wait(
+                            &mut item,
+                            next,
+                            now_ms.saturating_add(delay),
+                            now_ms,
+                        )
+                        .await?;
+                    } else if config.remediation.arr_search {
+                        notifications.extend(self.arr_search_step(&mut item, now_ms).await?);
+                    } else if config.hydra.is_some() && config.remediation.hydra_fallback {
+                        self.hydra_push_with_guard(&mut item, now_ms, &mut notifications)
+                            .await?;
+                    } else {
+                        notifications.extend(self.end_round(&mut item, now_ms).await?);
+                    }
                 }
             }
             Some(RemediationStep::ArrSearch) => {
@@ -2881,21 +2934,23 @@ impl Engine {
         now_ms: i64,
         notifications: &mut Vec<NotifyTrigger>,
     ) -> Result<(), EngineError> {
-        if self.config.remediation.mark_failed {
+        let config = self.effective_config();
+        if config.remediation.mark_failed {
             return self.run_mark_failed_path(item, now_ms, notifications).await;
         }
-        if self.config.remediation.delete_wrong_file {
+        if config.remediation.delete_wrong_file {
             let result = self.delete_file_step(item, now_ms).await?;
             if result == StepResult::EndRound {
                 notifications.extend(self.end_round(item, now_ms).await?);
                 return Ok(());
             }
         }
-        if self.config.remediation.arr_search {
+        let config = self.effective_config();
+        if config.remediation.arr_search {
             notifications.extend(self.arr_search_step(item, now_ms).await?);
             return Ok(());
         }
-        if self.hydra_active() {
+        if config.hydra.is_some() && config.remediation.hydra_fallback {
             self.hydra_push_with_guard(item, now_ms, notifications)
                 .await?;
             return Ok(());
@@ -2915,14 +2970,19 @@ impl Engine {
             notifications.extend(self.end_round(item, now_ms).await?);
             return Ok(());
         }
-        if self.config.remediation.delete_wrong_file {
+        let config = self.effective_config();
+        if config.remediation.delete_wrong_file {
             let delete = self.delete_file_step(item, now_ms).await?;
             if delete == StepResult::EndRound {
                 notifications.extend(self.end_round(item, now_ms).await?);
                 return Ok(());
             }
         }
-        let delay = (self.config.engine.post_failure_search_delay_secs as i64).saturating_mul(1000);
+        let delay = (self
+            .effective_config()
+            .engine
+            .post_failure_search_delay_secs as i64)
+            .saturating_mul(1000);
         let next = self.next_after_mark_failed();
         item.arr_command_id = None;
         item.arr_search_issued_at = None;
@@ -3255,7 +3315,8 @@ impl Engine {
             .has_success_action(item.pk, attempt_no, "arr_search")
             .await?
         {
-            let delay = (self.config.engine.search_grab_delay_secs as i64).saturating_mul(1000);
+            let delay =
+                (self.effective_config().engine.search_grab_delay_secs as i64).saturating_mul(1000);
             let next_action_at = match item.arr_search_issued_at {
                 Some(issued) => now_ms.max(issued.saturating_add(delay)),
                 None => now_ms.saturating_add(delay),
@@ -3281,7 +3342,8 @@ impl Engine {
                     now_ms,
                 )
                 .await?;
-                let delay = (self.config.engine.search_grab_delay_secs as i64).saturating_mul(1000);
+                let delay = (self.effective_config().engine.search_grab_delay_secs as i64)
+                    .saturating_mul(1000);
                 let started = item.round_started_at.unwrap_or(now_ms);
                 let next_action_at = now_ms.max(started.saturating_add(delay));
                 item.arr_command_id = None;
@@ -3398,8 +3460,9 @@ impl Engine {
         command_id: i64,
         now_ms: i64,
     ) -> Result<Vec<NotifyTrigger>, EngineError> {
-        let max_attempts = self.config.engine.command_poll_max_attempts.max(1);
-        let interval = Duration::from_secs(self.config.engine.command_poll_interval_secs);
+        let config = self.effective_config();
+        let max_attempts = config.engine.command_poll_max_attempts.max(1);
+        let interval = Duration::from_secs(config.engine.command_poll_interval_secs);
         for attempt in 0..max_attempts {
             match client.command_status(command_id).await {
                 Ok(status) => {
@@ -3438,7 +3501,8 @@ impl Engine {
                 }
             }
         }
-        let delay = (self.config.engine.search_grab_delay_secs as i64).saturating_mul(1000);
+        let delay =
+            (self.effective_config().engine.search_grab_delay_secs as i64).saturating_mul(1000);
         let issued_at = item.arr_search_issued_at.unwrap_or(now_ms);
         let next_action_at = now_ms.max(issued_at.saturating_add(delay));
         item.arr_command_id = None;
@@ -3535,9 +3599,12 @@ impl Engine {
                 // the wait with step fields and actions untouched; retry after
                 // one attempt cooldown. No step advance, no mutating call.
                 item.state = ItemState::WaitingAction;
-                item.next_action_at = Some(now_ms.saturating_add(
-                    (self.config.engine.attempt_cooldown_secs as i64).saturating_mul(1000),
-                ));
+                item.next_action_at = Some(
+                    now_ms.saturating_add(
+                        (self.effective_config().engine.attempt_cooldown_secs as i64)
+                            .saturating_mul(1000),
+                    ),
+                );
                 clear_lease(&mut item);
                 self.store.save_item(&item, now_ms).await?;
                 return Ok(ProcessResult { notifications });
@@ -3560,7 +3627,9 @@ impl Engine {
                     }
                     RecheckNextStep::DeleteFile => {
                         let result = self.delete_file_step(&mut item, now_ms).await?;
-                        if result == StepResult::EndRound || !self.config.remediation.arr_search {
+                        if result == StepResult::EndRound
+                            || !self.effective_config().remediation.arr_search
+                        {
                             notifications.extend(self.end_round(&mut item, now_ms).await?);
                         } else {
                             notifications.extend(self.arr_search_step(&mut item, now_ms).await?);
@@ -3727,7 +3796,7 @@ impl Engine {
         clear_resume(item);
         item.state = ItemState::WaitingAction;
         item.next_action_at = Some(now_ms.saturating_add(
-            (self.config.engine.attempt_cooldown_secs as i64).saturating_mul(1000),
+            (self.effective_config().engine.attempt_cooldown_secs as i64).saturating_mul(1000),
         ));
         clear_lease(item);
         self.store.save_item(item, now_ms).await?;
@@ -3756,15 +3825,15 @@ impl Engine {
         now_ms: i64,
     ) -> Result<Vec<NotifyTrigger>, EngineError> {
         clear_resume(item);
-        if item.remediation_attempts >= self.config.engine.max_attempts {
+        let config = self.effective_config();
+        if item.remediation_attempts >= config.engine.max_attempts {
             return self
                 .finish_exhausted(item, "attempts_exhausted", now_ms)
                 .await;
         }
+        let cooldown_ms = (config.engine.attempt_cooldown_secs as i64).saturating_mul(1000);
         item.state = ItemState::WaitingAction;
-        item.next_action_at = Some(now_ms.saturating_add(
-            (self.config.engine.attempt_cooldown_secs as i64).saturating_mul(1000),
-        ));
+        item.next_action_at = Some(now_ms.saturating_add(cooldown_ms));
         clear_lease(item);
         self.store.save_item(item, now_ms).await?;
         Ok(Vec::new())
@@ -3845,12 +3914,9 @@ impl Engine {
                         original_language: None,
                     };
                     let live = self.read_live_state();
-                    item.check_mode = resolve_check_mode_with_live(
-                        &input,
-                        &self.config,
-                        &instance,
-                        &live.overrides,
-                    );
+                    let config = live.effective_config(&self.config);
+                    item.check_mode =
+                        resolve_check_mode_with_live(&input, &config, &instance, &live.overrides);
                 }
                 item.expected_json = expected_to_json(None);
                 item.cache_incomplete = true;

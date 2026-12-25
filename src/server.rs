@@ -161,14 +161,20 @@ async fn handle_webhook(
     };
 
     // 2. Path token check. The token value is never logged.
-    let configured_token = state.config.server.webhook_token.as_str();
+    let configured_token = {
+        let live = state
+            .live
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.effective_config(&state.config).server.webhook_token
+    };
     if configured_token.is_empty() {
         if token.is_some() {
             return StatusCode::NOT_FOUND;
         }
     } else {
         match token {
-            Some(provided) if constant_time_eq(provided, configured_token) => {}
+            Some(provided) if constant_time_eq(provided, &configured_token) => {}
             _ => return StatusCode::FORBIDDEN,
         }
     }

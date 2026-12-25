@@ -299,6 +299,10 @@ impl HydraClient {
         self
     }
 
+    pub fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
     fn sanitize(&self, message: String) -> String {
         let message = redact(&message, &self.redactor);
         if self.api_key.is_empty() {

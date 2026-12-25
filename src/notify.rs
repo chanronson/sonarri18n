@@ -6,11 +6,12 @@
 use crate::config::{Config, InstanceKind};
 use crate::engine::NotifyTrigger;
 use crate::health::HealthNotifyEvent;
+use crate::live::LiveState;
 use crate::redact::{redact, RedactSet};
 use crate::store::{Store, StoreError};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -76,6 +77,7 @@ pub struct NotifyService {
     store: Arc<Store>,
     http: reqwest::Client,
     redactor: Arc<RedactSet>,
+    live: Option<Arc<RwLock<LiveState>>>,
 }
 
 impl NotifyService {
@@ -89,6 +91,7 @@ impl NotifyService {
             store,
             http,
             redactor: Arc::new(RedactSet::empty()),
+            live: None,
         }
     }
 
@@ -98,11 +101,28 @@ impl NotifyService {
         self
     }
 
+    pub fn with_live_state(mut self, live: Arc<RwLock<LiveState>>) -> Self {
+        self.live = Some(live);
+        self
+    }
+
+    fn effective_notify(&self) -> crate::config::NotifyConfig {
+        match &self.live {
+            Some(live) => {
+                let live = live.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                live.effective_config(&self.config).notify
+            }
+            None => self.config.notify.clone(),
+        }
+    }
+
     async fn post(&self, payload: &NotifyPayload) -> Result<(), NotifyError> {
-        let url = self.config.notify.url.trim();
+        let notify = self.effective_notify();
+        let url = notify.url.trim();
         if url.is_empty() {
             return Ok(());
         }
+        let timeout = Duration::from_secs(notify.timeout_secs.max(1));
         // Redact the FULL serialized payload before it is sent or converted
         // into any error message (AG4).
         let body = redact(
@@ -112,6 +132,7 @@ impl NotifyService {
         let response = self
             .http
             .post(url)
+            .timeout(timeout)
             .header("content-type", "application/json")
             .body(body)
             .send()

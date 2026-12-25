@@ -122,6 +122,16 @@ async fn run_service(
     // Invalid stored live state (bad mode, override row, or languages JSON)
     // must fail boot rather than silently fall back.
     let live_state = load_live_state(&store).await?;
+    if let Some(settings) = &live_state.settings {
+        if !settings.webhook_token.is_empty() {
+            redact_set.add_secret(settings.webhook_token.clone());
+        }
+        if let Some(hydra) = &settings.hydra {
+            if !hydra.api_key.is_empty() {
+                redact_set.add_secret(hydra.api_key.clone());
+            }
+        }
+    }
     let live = Arc::new(RwLock::new(live_state));
 
     // 2b. Seed SQLite from config instances (once; marker owned by store).
@@ -166,7 +176,11 @@ async fn run_service(
     store.seed_gui_instances_if_needed(&seeds, now_ms).await?;
 
     // 3. Construct the shared probe service (kept as `state.probe`).
-    let probe = Arc::new(ProbeService::from_config(&config)?.with_redactor(redact_set.clone()));
+    let probe = Arc::new(
+        ProbeService::from_config(&config)?
+            .with_redactor(redact_set.clone())
+            .with_live_state(live.clone()),
+    );
 
     // 4. Build the shared health registry and runtime instance manager from
     // the DB rows (DB is source of truth after seeding).
@@ -263,7 +277,9 @@ async fn run_service(
     }
     let boot_health_events = health.drain_health_events();
     let notify = Arc::new(
-        NotifyService::new(config.clone(), store.clone()).with_redactor(redact_set.clone()),
+        NotifyService::new(config.clone(), store.clone())
+            .with_redactor(redact_set.clone())
+            .with_live_state(live.clone()),
     );
     for event in boot_health_events {
         if let Err(err) = notify.dispatch_health(&event).await {

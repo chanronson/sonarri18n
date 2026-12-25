@@ -125,6 +125,12 @@ impl Poller {
         self.queue.clone()
     }
 
+    pub fn effective_config(&self) -> Config {
+        let live = self.engine.live_state();
+        let guard = live.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.effective_config(&self.config)
+    }
+
     /// Shared handle used by `POST /api/poll/now` to wake the poller loop.
     pub fn trigger_handle(&self) -> Arc<Notify> {
         self.trigger.clone()
@@ -142,6 +148,7 @@ impl Poller {
     pub async fn sweep_once(&self, now_ms: i64) -> Result<SweepReport, PollerError> {
         let mut report = SweepReport::default();
         let mut any_swept = false;
+        let effective = self.effective_config();
         let manager = self.engine.instance_manager();
         for instance in manager.configs() {
             if !self.health.is_backoff_due(&instance.name, now_ms) {
@@ -167,7 +174,7 @@ impl Poller {
                     .refresh_instance_cache_at(&instance.name, now_ms)
                     .await;
             }
-            if self.config.force_import.enabled {
+            if effective.force_import.enabled {
                 let enforce = self.engine.effective_mode() == EngineMode::Enforce;
                 if let Err(error) = self
                     .force_import
@@ -255,10 +262,9 @@ impl Poller {
 
     /// Periodic sweep loop until `shutdown` is cancelled. When polling is
     /// disabled, only explicit triggers run a sweep+drain+flush cycle.
+    /// Polling settings are recomputed after each trigger or sleep.
     pub async fn run(self, shutdown: CancellationToken) {
-        let polling_enabled = self.config.polling.enabled;
-        let interval = Duration::from_secs(self.config.polling.interval_secs.max(1));
-        let mut sweep_now = polling_enabled;
+        let mut sweep_now = self.effective_config().polling.enabled;
         loop {
             if shutdown.is_cancelled() {
                 return;
@@ -273,19 +279,21 @@ impl Poller {
                 }
                 self.flush_health().await;
             }
-            if polling_enabled {
+            let polling = self.effective_config().polling;
+            let triggered = if polling.enabled {
+                let interval = Duration::from_secs(polling.interval_secs.max(1));
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    _ = self.trigger.notified() => {}
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = self.trigger.notified() => true,
+                    _ = tokio::time::sleep(interval) => false,
                 }
             } else {
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    _ = self.trigger.notified() => {}
+                    _ = self.trigger.notified() => true,
                 }
-            }
-            sweep_now = true;
+            };
+            sweep_now = triggered || self.effective_config().polling.enabled;
         }
     }
 
@@ -301,11 +309,11 @@ impl Poller {
             None => None,
         };
         let initial = cursor.is_none();
+        let lookback_hours = self.effective_config().polling.initial_lookback_hours;
         let since = match &cursor {
             Some(cursor) => cursor.date.clone(),
             None => {
-                let lookback_ms =
-                    (self.config.polling.initial_lookback_hours as i64).saturating_mul(3_600_000);
+                let lookback_ms = (lookback_hours as i64).saturating_mul(3_600_000);
                 iso_from_ms(now_ms.saturating_sub(lookback_ms))
             }
         };

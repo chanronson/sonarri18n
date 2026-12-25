@@ -7,13 +7,14 @@ use crate::evidence::{
     EvidenceSource, ExpectedLanguages, RawMediaInfo, ReasonCode, SidecarEvidence, Verdict,
 };
 use crate::lang::{normalise_language, ChineseFamily, LangCode, LanguageMap};
+use crate::live::LiveState;
 use crate::redact::{redact, RedactSet};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -397,6 +398,17 @@ fn file_is_readable(_meta: &std::fs::Metadata) -> bool {
 }
 
 pub struct ProbeService {
+    baseline_probe: ProbeConfig,
+    baseline_language: LanguageConfig,
+    baseline_path_map: BTreeMap<String, String>,
+    live: Option<Arc<RwLock<LiveState>>>,
+    ffprobe_path: PathBuf,
+    ffprobe_version: Option<String>,
+    semaphore: Mutex<(usize, Arc<Semaphore>)>,
+    redactor: Arc<RedactSet>,
+}
+
+struct ProbeSnapshot {
     enabled: bool,
     timeout_secs: u64,
     extensions: HashSet<String>,
@@ -405,10 +417,7 @@ pub struct ProbeService {
     allow_filename_fallback: bool,
     chinese_family: ChineseFamily,
     path_map: BTreeMap<String, String>,
-    ffprobe_path: PathBuf,
-    ffprobe_version: Option<String>,
-    semaphore: Arc<Semaphore>,
-    redactor: Arc<RedactSet>,
+    concurrency: usize,
 }
 
 impl ProbeService {
@@ -417,6 +426,68 @@ impl ProbeService {
     pub fn with_redactor(mut self, set: Arc<RedactSet>) -> Self {
         self.redactor = set;
         self
+    }
+
+    pub fn with_live_state(mut self, live: Arc<RwLock<LiveState>>) -> Self {
+        self.live = Some(live);
+        self
+    }
+
+    fn snapshot(&self) -> ProbeSnapshot {
+        let (probe, language, path_map) = match &self.live {
+            Some(live) => {
+                let live = live.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                match &live.settings {
+                    Some(settings) => (
+                        settings.probe.clone(),
+                        settings.language.clone(),
+                        settings.path_map.clone(),
+                    ),
+                    None => (
+                        self.baseline_probe.clone(),
+                        self.baseline_language.clone(),
+                        self.baseline_path_map.clone(),
+                    ),
+                }
+            }
+            None => (
+                self.baseline_probe.clone(),
+                self.baseline_language.clone(),
+                self.baseline_path_map.clone(),
+            ),
+        };
+        ProbeSnapshot {
+            enabled: probe.enabled,
+            timeout_secs: probe.timeout_secs.max(1),
+            extensions: probe
+                .extensions
+                .iter()
+                .map(|ext| ext.to_lowercase())
+                .collect(),
+            evidence_options: EvidenceOptions {
+                accept_forced_subtitles: language.accept_forced_subtitles,
+                accept_hearing_impaired: language.accept_hearing_impaired,
+                require_default_stream_match: language.require_default_stream_match,
+                chinese_family: language.chinese_family,
+            },
+            allow_mediainfo_fallback: probe.allow_mediainfo_fallback,
+            allow_filename_fallback: probe.allow_filename_fallback,
+            chinese_family: language.chinese_family,
+            path_map,
+            concurrency: probe.concurrency.max(1),
+        }
+    }
+
+    fn semaphore_for(&self, concurrency: usize) -> Arc<Semaphore> {
+        let concurrency = concurrency.max(1);
+        let mut guard = self
+            .semaphore
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.0 != concurrency {
+            *guard = (concurrency, Arc::new(Semaphore::new(concurrency)));
+        }
+        guard.1.clone()
     }
 
     pub fn from_config(config: &Config) -> Result<Self, ProbeError> {
@@ -442,28 +513,15 @@ impl ProbeService {
         } else {
             None
         };
-        let extensions = probe
-            .extensions
-            .iter()
-            .map(|ext| ext.to_lowercase())
-            .collect();
+        let concurrency = probe.concurrency.max(1);
         Ok(ProbeService {
-            enabled: probe.enabled,
-            timeout_secs,
-            extensions,
-            evidence_options: EvidenceOptions {
-                accept_forced_subtitles: language.accept_forced_subtitles,
-                accept_hearing_impaired: language.accept_hearing_impaired,
-                require_default_stream_match: language.require_default_stream_match,
-                chinese_family: language.chinese_family,
-            },
-            allow_mediainfo_fallback: probe.allow_mediainfo_fallback,
-            allow_filename_fallback: probe.allow_filename_fallback,
-            chinese_family: language.chinese_family,
-            path_map: path_map.clone(),
+            baseline_probe: probe.clone(),
+            baseline_language: language.clone(),
+            baseline_path_map: path_map.clone(),
+            live: None,
             ffprobe_path,
             ffprobe_version,
-            semaphore: Arc::new(Semaphore::new(probe.concurrency.max(1))),
+            semaphore: Mutex::new((concurrency, Arc::new(Semaphore::new(concurrency)))),
             redactor: Arc::new(RedactSet::empty()),
         })
     }
@@ -472,9 +530,9 @@ impl ProbeService {
         self.ffprobe_version.as_deref()
     }
 
-    fn has_supported_extension(&self, arr_path: &str) -> bool {
+    fn has_supported_extension(snapshot: &ProbeSnapshot, arr_path: &str) -> bool {
         match Path::new(arr_path).extension().and_then(|ext| ext.to_str()) {
-            Some(ext) => self.extensions.contains(&ext.to_lowercase()),
+            Some(ext) => snapshot.extensions.contains(&ext.to_lowercase()),
             None => false,
         }
     }
@@ -488,8 +546,10 @@ impl ProbeService {
         mode: CheckMode,
         language_map: Option<&LanguageMap>,
     ) -> ProbeOutcome {
+        let snapshot = self.snapshot();
         if has_in_progress_suffix(arr_path) {
             return self.finalize(
+                &snapshot,
                 Verdict::Unknown,
                 ReasonCode::DownloadInProgress,
                 EvidenceSource::None,
@@ -500,8 +560,9 @@ impl ProbeService {
                 language_map,
             );
         }
-        if !self.has_supported_extension(arr_path) {
+        if !Self::has_supported_extension(&snapshot, arr_path) {
             return self.finalize(
+                &snapshot,
                 Verdict::Unknown,
                 ReasonCode::UnsupportedExtension,
                 EvidenceSource::None,
@@ -512,8 +573,9 @@ impl ProbeService {
                 language_map,
             );
         }
-        if !self.enabled {
+        if !snapshot.enabled {
             return self.unusable_outcome(
+                &snapshot,
                 ReasonCode::ProbeDisabled,
                 arr_path,
                 None,
@@ -524,11 +586,12 @@ impl ProbeService {
             );
         }
 
-        let mapped = match crate::config::map_media_path(&self.path_map, arr_path) {
+        let mapped = match crate::config::map_media_path(&snapshot.path_map, arr_path) {
             Some(mapped) => mapped,
             None => {
                 warn_unmapped_once(&redact(arr_path, &self.redactor));
                 return self.unusable_outcome(
+                    &snapshot,
                     ReasonCode::PathUnreachable,
                     arr_path,
                     None,
@@ -543,6 +606,7 @@ impl ProbeService {
             Ok(meta) if meta.is_file() && file_is_readable(&meta) => meta,
             _ => {
                 return self.unusable_outcome(
+                    &snapshot,
                     ReasonCode::PathUnreachable,
                     arr_path,
                     Some(Path::new(&mapped)),
@@ -555,6 +619,7 @@ impl ProbeService {
         };
         if tokio::fs::File::open(&mapped).await.is_err() {
             return self.unusable_outcome(
+                &snapshot,
                 ReasonCode::PathUnreachable,
                 arr_path,
                 Some(Path::new(&mapped)),
@@ -586,7 +651,7 @@ impl ProbeService {
                         &outcome.subtitles,
                         expected,
                         mode,
-                        self.chinese_family,
+                        snapshot.chinese_family,
                     );
                     outcome.verdict = verdict;
                     outcome.reason = verdict_reason(verdict);
@@ -600,13 +665,14 @@ impl ProbeService {
         }
 
         let mut parsed_outcome: Option<ProbeOutcome> = None;
-        let outcome = match self.run_ffprobe(&mapped).await {
+        let outcome = match self.run_ffprobe(&snapshot, &mapped).await {
             ProbeRun::Parsed(streams) => {
-                let (audio, subtitles) = self.filter_streams(streams, language_map);
+                let (audio, subtitles) = self.filter_streams(&snapshot, streams, language_map);
                 let verdict =
-                    evaluate_verdict(&audio, &subtitles, expected, mode, self.chinese_family);
+                    evaluate_verdict(&audio, &subtitles, expected, mode, snapshot.chinese_family);
                 let reason = verdict_reason(verdict);
                 let outcome = self.finalize(
+                    &snapshot,
                     verdict,
                     reason,
                     EvidenceSource::Probe,
@@ -620,6 +686,7 @@ impl ProbeService {
                 outcome
             }
             ProbeRun::Failed(reason) => self.finalize(
+                &snapshot,
                 Verdict::Unknown,
                 reason,
                 EvidenceSource::None,
@@ -642,6 +709,7 @@ impl ProbeService {
     #[allow(clippy::too_many_arguments)]
     fn unusable_outcome(
         &self,
+        snapshot: &ProbeSnapshot,
         base_reason: ReasonCode,
         arr_path: &str,
         scan_path: Option<&Path>,
@@ -650,8 +718,9 @@ impl ProbeService {
         mode: CheckMode,
         language_map: Option<&LanguageMap>,
     ) -> ProbeOutcome {
-        if !self.allow_mediainfo_fallback {
+        if !snapshot.allow_mediainfo_fallback {
             return self.finalize(
+                snapshot,
                 Verdict::Unknown,
                 ReasonCode::MediainfoDisabled,
                 EvidenceSource::None,
@@ -663,14 +732,14 @@ impl ProbeService {
             );
         }
         if let Some(raw) = media_info {
-            let evidence = extract_media_info(raw, &self.evidence_options, language_map);
+            let evidence = extract_media_info(raw, &snapshot.evidence_options, language_map);
             if evidence.has_evidence() {
                 let verdict = evaluate_verdict(
                     &evidence.audio,
                     &evidence.subtitles,
                     expected,
                     mode,
-                    self.chinese_family,
+                    snapshot.chinese_family,
                 );
                 let reason = match verdict {
                     Verdict::Pass => ReasonCode::OkMediainfo,
@@ -678,6 +747,7 @@ impl ProbeService {
                     Verdict::Unknown | Verdict::SkippedManual => ReasonCode::UndOnly,
                 };
                 return self.finalize(
+                    snapshot,
                     verdict,
                     reason,
                     EvidenceSource::Mediainfo,
@@ -690,6 +760,7 @@ impl ProbeService {
             }
         }
         self.finalize(
+            snapshot,
             Verdict::Unknown,
             base_reason,
             EvidenceSource::None,
@@ -704,6 +775,7 @@ impl ProbeService {
     #[allow(clippy::too_many_arguments)]
     fn finalize(
         &self,
+        snapshot: &ProbeSnapshot,
         verdict: Verdict,
         reason: ReasonCode,
         evidence_source: EvidenceSource,
@@ -713,8 +785,8 @@ impl ProbeService {
         scan_path: Option<&Path>,
         language_map: Option<&LanguageMap>,
     ) -> ProbeOutcome {
-        let corroboration = if self.allow_filename_fallback {
-            let filename_tokens = filename_tokens_for_path(arr_path, self.chinese_family);
+        let corroboration = if snapshot.allow_filename_fallback {
+            let filename_tokens = filename_tokens_for_path(arr_path, snapshot.chinese_family);
             if filename_tokens.len() > 1 {
                 tracing::info!(
                     detail = "filename_conflict",
@@ -726,7 +798,7 @@ impl ProbeService {
             let scan_target = scan_path
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(arr_path));
-            let sidecars = self.scan_sidecars(&scan_target, self.chinese_family, language_map);
+            let sidecars = self.scan_sidecars(&scan_target, snapshot.chinese_family, language_map);
             Some(Corroboration {
                 filename_tokens,
                 sidecars,
@@ -776,8 +848,12 @@ impl ProbeService {
         sidecars
     }
 
-    async fn run_ffprobe(&self, mapped_path: &str) -> ProbeRun {
-        let permit = match self.semaphore.clone().acquire_owned().await {
+    async fn run_ffprobe(&self, snapshot: &ProbeSnapshot, mapped_path: &str) -> ProbeRun {
+        let permit = match self
+            .semaphore_for(snapshot.concurrency)
+            .acquire_owned()
+            .await
+        {
             Ok(permit) => permit,
             Err(_) => return ProbeRun::Failed(ReasonCode::ProbeFailed),
         };
@@ -800,7 +876,7 @@ impl ProbeService {
                 };
             }
         };
-        let timeout = Duration::from_secs(self.timeout_secs);
+        let timeout = Duration::from_secs(snapshot.timeout_secs);
         let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
             Err(_) => {
                 let _permit = permit;
@@ -825,10 +901,11 @@ impl ProbeService {
 
     fn filter_streams(
         &self,
+        snapshot: &ProbeSnapshot,
         streams: Vec<FfprobeStream>,
         language_map: Option<&LanguageMap>,
     ) -> (Vec<LangCode>, Vec<LangCode>) {
-        let opts = &self.evidence_options;
+        let opts = &snapshot.evidence_options;
         let mut audio = Vec::new();
         let mut subtitles = Vec::new();
         for stream in streams {
@@ -854,7 +931,7 @@ impl ProbeService {
                 if let Some(code) = tags
                     .language
                     .as_deref()
-                    .and_then(|raw| normalise_language(raw, self.chinese_family, language_map))
+                    .and_then(|raw| normalise_language(raw, snapshot.chinese_family, language_map))
                 {
                     push_unique(&mut audio, code);
                 }
@@ -871,7 +948,7 @@ impl ProbeService {
                 if let Some(code) = tags
                     .language
                     .as_deref()
-                    .and_then(|raw| normalise_language(raw, self.chinese_family, language_map))
+                    .and_then(|raw| normalise_language(raw, snapshot.chinese_family, language_map))
                 {
                     push_unique(&mut subtitles, code);
                 }
