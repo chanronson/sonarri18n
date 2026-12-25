@@ -85,8 +85,9 @@
     username: "",
     activeTab: "overview",
     selectedItemKey: null,
-    selectedItemTitle: "",
     detailKey: null,
+    detailItem: null,
+    detailRequestId: 0,
     pendingDeleteKey: null,
     itemsOffset: 0,
     refreshTimer: null,
@@ -220,8 +221,9 @@
     state.csrfToken = null;
     state.username = "";
     state.selectedItemKey = null;
-    state.selectedItemTitle = "";
     state.detailKey = null;
+    state.detailItem = null;
+    state.detailRequestId += 1;
     state.pendingDeleteKey = null;
     state.itemsOffset = 0;
     state.actionBusy = false;
@@ -475,7 +477,7 @@
       row.appendChild(td(item.remediation_attempts));
       row.appendChild(td(formatTime(item.updated_at)));
       const open = () => {
-        void selectItem(item.item_key, item.title);
+        void selectItem(item.item_key);
       };
       row.addEventListener("click", open);
       row.addEventListener("keydown", (event) => {
@@ -496,18 +498,23 @@
     }
   }
 
-  async function selectItem(itemKey, title) {
+  async function selectItem(itemKey) {
     state.selectedItemKey = itemKey;
-    state.selectedItemTitle = title || itemKey;
     updateSelectedRow();
     clearBanner();
     setText(dom.detailNotice, "");
     try {
-      await loadDetail(itemKey, false);
+      const loaded = await loadDetail(itemKey, false);
+      if (!loaded) {
+        return;
+      }
       if (typeof dom.itemDetail.scrollIntoView === "function") {
         dom.itemDetail.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     } catch (error) {
+      if (state.selectedItemKey !== itemKey) {
+        return;
+      }
       if (error.status !== 401) {
         setText(dom.detailNotice, error.message || "Failed to load item");
         showError(error.message || "Failed to load item");
@@ -519,8 +526,18 @@
     if (!preserveNotice) {
       setText(dom.detailNotice, "");
     }
+    const requestId = state.detailRequestId + 1;
+    state.detailRequestId = requestId;
     const data = await api(`/api/items/${encodeURIComponent(itemKey)}`);
+    if (requestId !== state.detailRequestId || state.selectedItemKey !== itemKey) {
+      return false;
+    }
+    const item = data && data.item;
+    if (!item || item.item_key !== itemKey) {
+      return false;
+    }
     renderDetail(data);
+    return true;
   }
 
   function renderDetail(data) {
@@ -529,6 +546,7 @@
       return;
     }
     state.detailKey = item.item_key;
+    state.detailItem = item;
     setText(dom.detailTitle, item.title);
     renderDetailFields(item);
     renderDetailFiles(Array.isArray(data.files) ? data.files : []);
@@ -631,8 +649,9 @@
 
   function hideDetail() {
     state.detailKey = null;
+    state.detailItem = null;
+    state.detailRequestId += 1;
     state.selectedItemKey = null;
-    state.selectedItemTitle = "";
     dom.itemDetail.classList.add("hidden");
     setText(dom.detailTitle, "Item detail");
     dom.detailFields.replaceChildren();
@@ -963,11 +982,11 @@
     });
 
     dom.deleteBtn.addEventListener("click", () => {
-      const key = state.detailKey;
-      if (!key || state.actionBusy) {
+      const detail = state.detailItem;
+      if (!detail || !detail.item_key || state.actionBusy) {
         return;
       }
-      openDeleteDialog(key, state.selectedItemTitle || key);
+      openDeleteDialog(detail.item_key, detail.title || detail.item_key);
     });
 
     dom.deleteConfirmInput.addEventListener("input", () => {

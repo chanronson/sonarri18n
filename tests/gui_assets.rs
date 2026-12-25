@@ -112,3 +112,25 @@ fn delete_dialog_requires_DELETE() {
         "gui.js must require the typed DELETE confirmation"
     );
 }
+
+#[test]
+fn detail_race_guard_and_delete_dialog_use_rendered_item() {
+    let js = asset("gui.js");
+    for needle in [
+        "detailRequestId",
+        "requestId !== state.detailRequestId || state.selectedItemKey !== itemKey",
+        "item.item_key !== itemKey",
+        "state.detailItem = item",
+        "openDeleteDialog(detail.item_key, detail.title || detail.item_key)",
+        "state.pendingDeleteKey = itemKey",
+    ] {
+        assert!(
+            js.contains(needle),
+            "gui.js must contain detail race guard or detail-item usage: {needle:?}"
+        );
+    }
+    assert!(
+        !js.contains("selectedItemTitle"),
+        "delete dialog must not use a stale list title"
+    );
+}
