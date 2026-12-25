@@ -86,7 +86,7 @@ Never put a secret value in `config.toml`.
 These runtime settings start from `config.toml` defaults.
 The Settings tab stores runtime settings in the SQLite database.
 Saved runtime settings replace the editable `config.toml` sections.
-`config.toml` only supplies bootstrap settings before the first save.
+`config.toml` still supplies bootstrap settings after the first save.
 Bootstrap settings include `server.host`, `server.port`, GUI env names, baseline overrides, and seed instances.
 The GUI never changes `server.host`, `server.port`, or GUI credentials.
 
@@ -264,7 +264,8 @@ Logout removes the server session and clears the cookie.
 
 The header has six tabs: Overview, Instances, Items, Overrides, Actions, and Settings.
 The header has a `Poll now` button and a `Log out` button.
-The active view refreshes every 5 seconds.
+The active view refreshes every 5 seconds for Overview, Instances, Items, Overrides, and Actions.
+The Settings tab loads on tab entry and after a save. It does not auto-refresh.
 
 - **Overview:** shows the effective mode banner, instance health cards, ledger state counts, and recent actions.
 - **Instances:** lists, adds, edits, tests, and deletes Sonarr and Radarr connections.
@@ -366,13 +367,13 @@ The Settings tab sits after Actions.
 Runtime settings are stored in the SQLite database.
 The app stores them in `gui_settings` key `runtime_settings`.
 Settings apply immediately and survive a restart.
-`config.toml` only supplies bootstrap settings before the first save.
+`config.toml` still supplies bootstrap settings after the first save.
 The Settings tab never edits `server.host`, `server.port`, or GUI credentials.
 Bootstrap settings also include baseline overrides and seed instances.
 
 The Settings form has these sections:
 
-- **Webhook:** sets the token, clears the token, and shows exact webhook paths.
+- **Webhook:** sets the token, clears the token, and shows webhook path patterns.
 - **Path map:** maps one `source = target` entry per line.
 - **Language:** sets default languages, fallback flags, stream match, and Chinese family.
 - **Engine:** sets mode, check mode, retries, delays, caps, and lease.
@@ -383,10 +384,12 @@ The Settings form has these sections:
 - **Notify:** sets the notify URL and timeout.
 - **Hydra:** sets enabled, base URL, API key, and TV and movie categories.
 
-The webhook path list shows one exact path for each configured instance.
-Copy each path into the matching Sonarr or Radarr notification.
-With a token set, each path ends with the token.
+The webhook path list shows one path pattern for each configured instance.
+The browser never receives the webhook token.
+With a token set, each path ends with the literal `<token>` placeholder.
 The token path template is `/webhook/{instance_name}/<token>`.
+Replace `<token>` with the saved webhook token before you save the notification.
+A copied placeholder path without the real token returns `403`.
 
 Secrets are write-only in the GUI.
 The GET response shows `webhook_token_set` and `api_key_set`, never the secret values.
@@ -442,7 +445,7 @@ The server returns `403` for a wrong or missing token.
 
 Set `server.webhook_token` before you publish the port.
 The Settings tab can set the webhook token without a restart.
-The Settings tab shows exact webhook paths for each configured instance.
+The Settings tab shows webhook path patterns for each configured instance.
 With a token set, use `/webhook/<name>/<token>` in each notification.
 With no token set, use only the bare `/webhook/<name>` form.
 With no token set, the token URL form returns `404`.

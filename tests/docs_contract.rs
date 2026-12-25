@@ -255,10 +255,13 @@ fn readme_documents_gui_settings() {
         "Runtime settings are stored in the SQLite database.",
         "The app stores them in `gui_settings` key `runtime_settings`.",
         "Settings apply immediately and survive a restart.",
-        "`config.toml` only supplies bootstrap settings before the first save.",
+        "`config.toml` still supplies bootstrap settings after the first save.",
         "The Settings tab never edits `server.host`, `server.port`, or GUI credentials.",
+        // Refresh behavior.
+        "The active view refreshes every 5 seconds for Overview, Instances, Items, Overrides, and Actions.",
+        "The Settings tab loads on tab entry and after a save. It does not auto-refresh.",
         // Form sections.
-        "**Webhook:** sets the token, clears the token, and shows exact webhook paths.",
+        "**Webhook:** sets the token, clears the token, and shows webhook path patterns.",
         "maps one `source = target` entry per line.",
         "**Language:** sets default languages, fallback flags, stream match, and Chinese family.",
         "**Engine:** sets mode, check mode, retries, delays, caps, and lease.",
@@ -269,9 +272,12 @@ fn readme_documents_gui_settings() {
         "**Notify:** sets the notify URL and timeout.",
         "**Hydra:** sets enabled, base URL, API key, and TV and movie categories.",
         // Webhook path list.
-        "The webhook path list shows one exact path for each configured instance.",
-        "With a token set, each path ends with the token.",
+        "The webhook path list shows one path pattern for each configured instance.",
+        "The browser never receives the webhook token.",
+        "With a token set, each path ends with the literal `<token>` placeholder.",
         "The token path template is `/webhook/{instance_name}/<token>`.",
+        "Replace `<token>` with the saved webhook token before you save the notification.",
+        "A copied placeholder path without the real token returns `403`.",
         // Secret write-only, preserve, and clear rules.
         "Secrets are write-only in the GUI.",
         "The GET response shows `webhook_token_set` and `api_key_set`, never the secret values.",
@@ -298,6 +304,10 @@ fn readme_documents_gui_settings() {
     assert!(
         !text.contains("five tabs"),
         "README.md must not claim the GUI has five tabs"
+    );
+    assert!(
+        !text.contains("only supplies bootstrap settings"),
+        "README.md must not claim config.toml stops supplying bootstrap settings"
     );
 }
 

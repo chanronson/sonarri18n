@@ -145,6 +145,54 @@ fn js_requests_settings_route_and_handles_secrets() {
 }
 
 #[test]
+fn js_clears_settings_secrets_on_login_view() {
+    let js = asset("gui.js");
+    let show_login = js
+        .split("function showLogin(message)")
+        .nth(1)
+        .expect("gui.js must define showLogin")
+        .split("function showApp()")
+        .next()
+        .expect("showApp must follow showLogin");
+    for needle in [
+        "dom.settingsWebhookToken.value = \"\";",
+        "dom.settingsWebhookClear.checked = false;",
+        "dom.settingsHydraApiKey.value = \"\";",
+    ] {
+        assert!(
+            show_login.contains(needle),
+            "showLogin must clear settings secrets: {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn js_parses_settings_path_map_and_lists() {
+    let js = asset("gui.js");
+    for needle in [
+        "function parsePathMap(raw)",
+        "const trimmed = line.trim();",
+        "const equals = trimmed.indexOf(\"=\");",
+        "const source = trimmed.slice(0, equals).trim();",
+        "const target = trimmed.slice(equals + 1).trim();",
+        "function parseLanguageList(raw)",
+        ".map((code) => code.trim())",
+        "function parseCategoryList(raw)",
+        "trimmed.split(\",\")",
+        "/^\\d+$/.test(token)",
+        "Number.isSafeInteger(value)",
+        "function parseIntegerInput(node, label, errors)",
+        "const raw = node.value.trim();",
+        "/^\\d+$/.test(raw)",
+    ] {
+        assert!(
+            js.contains(needle),
+            "gui.js must parse settings inputs: {needle:?}"
+        );
+    }
+}
+
+#[test]
 fn css_has_settings_styles() {
     let css = asset("gui.css");
     for needle in [
@@ -280,21 +328,38 @@ fn index_uses_embedded_logo_as_brand_and_favicon() {
 }
 
 #[test]
-fn css_has_no_external_urls() {
-    for (name, text) in [
-        ("gui.css", asset("gui.css")),
-        ("index.html", asset("index.html")),
+fn assets_have_no_external_resource_urls() {
+    let css = asset("gui.css").to_ascii_lowercase();
+    for needle in ["http://", "https://", "cdn"] {
+        assert!(
+            !css.contains(needle),
+            "gui.css must not contain external URL or CDN marker {needle:?}"
+        );
+    }
+    let html = asset("index.html");
+    let lower = html.to_ascii_lowercase();
+    for needle in [
+        "src=\"http://",
+        "src=\"https://",
+        "href=\"http://",
+        "href=\"https://",
+        "url(http://",
+        "url(https://",
+        "cdn",
     ] {
-        let lower = text.to_ascii_lowercase();
         assert!(
-            !lower.contains("http://"),
-            "{name} must not contain external http:// URLs"
+            !lower.contains(needle),
+            "index.html must not load external resources or CDN content: {needle:?}"
         );
+    }
+    for placeholder in [
+        "id=\"settings-notify-url\" type=\"text\" placeholder=\"http://notify.local/hook\"",
+        "id=\"settings-hydra-base-url\" type=\"text\" placeholder=\"http://hydra:5076\"",
+    ] {
         assert!(
-            !lower.contains("https://"),
-            "{name} must not contain external https:// URLs"
+            html.contains(placeholder),
+            "index.html must show an absolute URL placeholder: {placeholder:?}"
         );
-        assert!(!lower.contains("cdn"), "{name} must not reference a CDN");
     }
 }
 

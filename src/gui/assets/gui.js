@@ -307,6 +307,11 @@
     closeDeleteDialog();
     closeInstanceDeleteDialog();
     resetInstanceForm();
+    dom.settingsWebhookToken.value = "";
+    dom.settingsWebhookClear.checked = false;
+    dom.settingsHydraApiKey.value = "";
+    setText(dom.settingsStatus, "");
+    setText(dom.settingsError, "");
     hideDetail();
     clearBanner();
     setText(dom.pollStatus, "");
