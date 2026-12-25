@@ -30,6 +30,12 @@ pub trait ArrClient: Send + Sync {
     async fn episodes_for_series(&self, series_id: i64) -> Result<Vec<Episode>, ArrError>;
     async fn episode_file(&self, id: i64) -> Result<EpisodeFile, ArrError>;
     async fn movie_file(&self, id: i64) -> Result<MovieFile, ArrError>;
+    async fn episode_files(&self) -> Result<Vec<EpisodeFile>, ArrError> {
+        Err(ArrError::unsupported("episode_files"))
+    }
+    async fn movie_files(&self) -> Result<Vec<MovieFile>, ArrError> {
+        Err(ArrError::unsupported("movie_files"))
+    }
     async fn history(&self, query: &HistoryQuery) -> Result<HistoryPage, ArrError>;
     async fn queue(&self) -> Result<Vec<QueueItem>, ArrError>;
     async fn mark_failed(&self, history_id: i64) -> Result<(), ArrError>;
@@ -296,6 +302,45 @@ impl HttpArrClient {
         })
     }
 
+    async fn get_list_or_single<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        operation: &str,
+    ) -> Result<Vec<T>, ArrError> {
+        let response = self.read_v3_response(path, operation).await?;
+        let value: Value = serde_json::from_slice(&response.bytes).map_err(|err| {
+            self.invalid_json_error(
+                operation,
+                response.content_type.as_deref(),
+                &response.bytes,
+                err,
+            )
+        })?;
+        let items = match value {
+            Value::Array(items) => Value::Array(items),
+            Value::Null => Value::Array(Vec::new()),
+            Value::Object(map) => match map.get("records").or_else(|| map.get("items")) {
+                Some(Value::Array(_)) => map
+                    .get("records")
+                    .or_else(|| map.get("items"))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new())),
+                Some(Value::Object(_)) => {
+                    let item = map
+                        .get("records")
+                        .or_else(|| map.get("items"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    Value::Array(vec![item])
+                }
+                Some(Value::Null) => Value::Array(Vec::new()),
+                _ => Value::Array(vec![Value::Object(map)]),
+            },
+            _ => return Err(self.bad_payload(operation, "expected array or object")),
+        };
+        serde_json::from_value(items).map_err(|err| self.bad_payload(operation, err))
+    }
+
     async fn get_vec_or_single<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -468,6 +513,16 @@ impl ArrClient for HttpArrClient {
 
     async fn movie_file(&self, id: i64) -> Result<MovieFile, ArrError> {
         self.get_json(&format!("/moviefile/{id}"), "GET /moviefile/{id}")
+            .await
+    }
+
+    async fn episode_files(&self) -> Result<Vec<EpisodeFile>, ArrError> {
+        self.get_list_or_single("/episodefile", "GET /episodefile")
+            .await
+    }
+
+    async fn movie_files(&self) -> Result<Vec<MovieFile>, ArrError> {
+        self.get_list_or_single("/moviefile", "GET /moviefile")
             .await
     }
 

@@ -378,6 +378,7 @@ fn sonarr_file(
                 episode_number: Some(*number as i32),
             })
             .collect(),
+        ..EpisodeFile::default()
     }
 }
 
@@ -699,6 +700,7 @@ async fn sweep_paginates_oldest_first_and_advances_cursor_after_ingest() {
         mtime: Some(1_700_000_000),
         languages: vec![],
         media_info: None,
+        ..MovieFile::default()
     });
     let mut grab = sonarr_record(12, "2023-11-14T02:00:00Z", "dl-grab");
     grab.event_type = "grab".to_string();
@@ -1336,6 +1338,7 @@ async fn radarr_replacement_via_movie_lookup_revives_not_done_gone() {
         mtime: Some(1_700_000_100),
         languages: vec![],
         media_info: None,
+        ..MovieFile::default()
     });
     env.client.set_history_page(history_page(1, 0, vec![]));
 
@@ -1548,6 +1551,7 @@ async fn poller_pagination_cap_failure_is_isolated_per_instance() {
         mtime: Some(1_700_000_000),
         languages: vec![],
         media_info: None,
+        ..MovieFile::default()
     });
 
     let report = env.poller.sweep_once(NOW).await.unwrap();

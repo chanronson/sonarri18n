@@ -390,6 +390,27 @@ pub struct Episode {
 pub struct EpisodeFile {
     #[serde(default)]
     pub id: i64,
+    #[serde(
+        default,
+        rename = "seriesId",
+        alias = "series_id",
+        deserialize_with = "deserialize_opt_i64"
+    )]
+    pub series_id: Option<i64>,
+    #[serde(
+        default,
+        rename = "seasonNumber",
+        alias = "season_number",
+        deserialize_with = "deserialize_opt_i32"
+    )]
+    pub season_number: Option<i32>,
+    #[serde(
+        default,
+        rename = "episodeNumber",
+        alias = "episode_number",
+        deserialize_with = "deserialize_opt_i32"
+    )]
+    pub episode_number: Option<i32>,
     #[serde(default)]
     pub path: String,
     #[serde(default, deserialize_with = "deserialize_opt_i64")]
@@ -413,6 +434,13 @@ pub struct EpisodeFile {
 pub struct MovieFile {
     #[serde(default)]
     pub id: i64,
+    #[serde(
+        default,
+        rename = "movieId",
+        alias = "movie_id",
+        deserialize_with = "deserialize_opt_i64"
+    )]
+    pub movie_id: Option<i64>,
     #[serde(default)]
     pub path: String,
     #[serde(default, deserialize_with = "deserialize_opt_i64")]

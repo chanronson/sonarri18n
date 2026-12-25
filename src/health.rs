@@ -397,6 +397,18 @@ impl ArrClient for HealthyArrClient {
         result
     }
 
+    async fn episode_files(&self) -> Result<Vec<EpisodeFile>, ArrError> {
+        let result = self.inner.episode_files().await;
+        self.record(&result);
+        result
+    }
+
+    async fn movie_files(&self) -> Result<Vec<MovieFile>, ArrError> {
+        let result = self.inner.movie_files().await;
+        self.record(&result);
+        result
+    }
+
     async fn history(&self, query: &HistoryQuery) -> Result<HistoryPage, ArrError> {
         let result = self.inner.history(query).await;
         self.record(&result);

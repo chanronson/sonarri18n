@@ -7,6 +7,7 @@ use sonarri18n::arr::{
 };
 use sonarri18n::config::{InstanceConfig, InstanceKind};
 use sonarri18n::evidence::{RawLanguageList, RawStreamLanguage};
+use serde_json::json;
 use wiremock::matchers::path;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -395,6 +396,76 @@ fn derivation_fixture_set_covers_profile_and_custom_format_cases() {
     ))
     .unwrap();
     assert_eq!(numeric.original_language, Some(LanguageRef::Id(5)));
+}
+
+#[tokio::test]
+async fn library_list_reads_tolerate_array_envelope_and_single() {
+    let server = MockServer::start().await;
+    v3_stub("GET", "/api/v3/episodefile", API_KEY)
+        .respond_with(fixture_response("episodefiles.json"))
+        .mount(&server)
+        .await;
+    v3_stub("GET", "/api/v3/moviefile", API_KEY)
+        .respond_with(fixture_response("moviefiles.json"))
+        .mount(&server)
+        .await;
+
+    let client = client_for(&server);
+    let episode_files = client.episode_files().await.unwrap();
+    assert_eq!(episode_files.len(), 1);
+    assert_eq!(episode_files[0].id, 42);
+    assert_eq!(episode_files[0].series_id, Some(7));
+    assert_eq!(episode_files[0].season_number, Some(1));
+    assert_eq!(episode_files[0].episode_number, Some(1));
+    let movie_files = client.movie_files().await.unwrap();
+    assert_eq!(movie_files.len(), 1);
+    assert_eq!(movie_files[0].id, 88);
+    assert_eq!(movie_files[0].movie_id, Some(9));
+    assert_v3_request(&server, "GET", "/api/v3/episodefile", API_KEY).await;
+    assert_v3_request(&server, "GET", "/api/v3/moviefile", API_KEY).await;
+
+    let episode: serde_json::Value =
+        serde_json::from_str(&arr_fixture("episodefiles.json")).unwrap();
+    let episode_object = episode[0].clone();
+    let movie: serde_json::Value = serde_json::from_str(&arr_fixture("moviefiles.json")).unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(path("/api/v3/episodefile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"records": [episode_object]})))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/v3/moviefile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": movie})))
+        .mount(&server)
+        .await;
+    let client = client_for(&server);
+    assert_eq!(client.episode_files().await.unwrap()[0].series_id, Some(7));
+    assert_eq!(client.movie_files().await.unwrap()[0].movie_id, Some(9));
+
+    let server = MockServer::start().await;
+    Mock::given(path("/api/v3/episodefile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 44,
+            "series_id": "8",
+            "season_number": 2,
+            "episode_number": 3,
+            "path": "/tv/Test Show/S02E03.mkv",
+            "episodes": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/v3/moviefile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(null)))
+        .mount(&server)
+        .await;
+    let client = client_for(&server);
+    let single = client.episode_files().await.unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].id, 44);
+    assert_eq!(single[0].series_id, Some(8));
+    assert_eq!(single[0].season_number, Some(2));
+    assert_eq!(single[0].episode_number, Some(3));
+    assert!(client.movie_files().await.unwrap().is_empty());
 }
 
 #[test]
