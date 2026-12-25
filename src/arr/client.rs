@@ -43,6 +43,11 @@ pub trait ArrClient: Send + Sync {
     async fn release_push(&self, push: &ReleasePush) -> Result<(), ArrError>;
 }
 
+struct ReadResponse {
+    bytes: Vec<u8>,
+    content_type: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct HttpArrClient {
     root: String,
@@ -131,7 +136,41 @@ impl HttpArrClient {
         )
     }
 
-    async fn read_bytes_url(&self, url: &str, operation: &str) -> Result<Vec<u8>, ArrError> {
+    fn invalid_json_error(
+        &self,
+        operation: &str,
+        content_type: Option<&str>,
+        bytes: &[u8],
+        error: impl std::fmt::Display,
+    ) -> ArrError {
+        // Sanitize the FULL body before truncation so no secret fragment
+        // survives at the preview boundary.
+        let safe_body = self.sanitize(String::from_utf8_lossy(bytes).into_owned());
+        let preview: String = safe_body.trim().chars().take(120).collect();
+        let safe_content_type = content_type.map(|value| self.sanitize(value.to_string()));
+        let is_html = safe_content_type.as_deref().is_some_and(|value| {
+            value
+                .to_ascii_lowercase()
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim() == "text/html")
+        }) || safe_body.trim_start().starts_with('<');
+        let mut message = format!("invalid payload from {operation}: {error}");
+        if let Some(value) = &safe_content_type {
+            message.push_str(&format!("; content-type: {value}"));
+        }
+        if !preview.is_empty() {
+            message.push_str(&format!("; body preview: {preview:?}"));
+        }
+        if is_html {
+            message.push_str(
+                "; non-JSON HTML response (reverse proxy or login page?): configure proxy bypass for /api/* or use a direct *arr URL",
+            );
+        }
+        ArrError::new(ArrErrorKind::BadPayload, None, self.sanitize(message))
+    }
+
+    async fn read_bytes_url(&self, url: &str, operation: &str) -> Result<ReadResponse, ArrError> {
         let mut last_error: Option<ArrError> = None;
         for attempt in 1..=MAX_READ_ATTEMPTS {
             let error = match self
@@ -143,11 +182,37 @@ impl HttpArrClient {
             {
                 Ok(response) => {
                     let status = response.status();
+                    let content_type = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
                     if status.is_success() {
                         match response.bytes().await {
-                            Ok(bytes) => return Ok(bytes.to_vec()),
+                            Ok(bytes) => {
+                                return Ok(ReadResponse {
+                                    bytes: bytes.to_vec(),
+                                    content_type,
+                                });
+                            }
                             Err(err) => self.map_reqwest_error(err, operation),
                         }
+                    } else if status.is_redirection() {
+                        let code = status.as_u16();
+                        let location = response
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("(no location)")
+                            .to_string();
+                        let location = self.sanitize(location);
+                        ArrError::new(
+                            ArrErrorKind::Rejected,
+                            Some(code),
+                            self.sanitize(format!(
+                                "HTTP {code} redirect to {location}: redirects are not followed; check the instance URL or configure your auth proxy to bypass /api/* for sonarri18n"
+                            )),
+                        )
                     } else {
                         let body = response.text().await.unwrap_or_default();
                         self.map_status_error(status.as_u16(), &body)
@@ -175,7 +240,11 @@ impl HttpArrClient {
         }))
     }
 
-    async fn read_v3_bytes(&self, path: &str, operation: &str) -> Result<Vec<u8>, ArrError> {
+    async fn read_v3_response(
+        &self,
+        path: &str,
+        operation: &str,
+    ) -> Result<ReadResponse, ArrError> {
         let url = format!("{}{}", self.v3_base, path);
         self.read_bytes_url(&url, operation).await
     }
@@ -185,8 +254,15 @@ impl HttpArrClient {
         path: &str,
         operation: &str,
     ) -> Result<T, ArrError> {
-        let bytes = self.read_v3_bytes(path, operation).await?;
-        serde_json::from_slice(&bytes).map_err(|err| self.bad_payload(operation, err))
+        let response = self.read_v3_response(path, operation).await?;
+        serde_json::from_slice(&response.bytes).map_err(|err| {
+            self.invalid_json_error(
+                operation,
+                response.content_type.as_deref(),
+                &response.bytes,
+                err,
+            )
+        })
     }
 
     async fn get_vec_or_single<T: DeserializeOwned>(
@@ -194,9 +270,15 @@ impl HttpArrClient {
         path: &str,
         operation: &str,
     ) -> Result<Vec<T>, ArrError> {
-        let bytes = self.read_v3_bytes(path, operation).await?;
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|err| self.bad_payload(operation, err))?;
+        let response = self.read_v3_response(path, operation).await?;
+        let value: Value = serde_json::from_slice(&response.bytes).map_err(|err| {
+            self.invalid_json_error(
+                operation,
+                response.content_type.as_deref(),
+                &response.bytes,
+                err,
+            )
+        })?;
         match value {
             Value::Array(_) => {
                 serde_json::from_value(value).map_err(|err| self.bad_payload(operation, err))
@@ -244,11 +326,18 @@ impl HttpArrClient {
             .map_err(|err| self.map_reqwest_error(err, operation))?;
         let status = response.status();
         if status.is_success() {
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
             let bytes = response
                 .bytes()
                 .await
                 .map_err(|err| self.map_reqwest_error(err, operation))?;
-            serde_json::from_slice(&bytes).map_err(|err| self.bad_payload(operation, err))
+            serde_json::from_slice(&bytes).map_err(|err| {
+                self.invalid_json_error(operation, content_type.as_deref(), &bytes, err)
+            })
         } else {
             let body = response.text().await.unwrap_or_default();
             Err(self.map_status_error(status.as_u16(), &body))
@@ -260,8 +349,8 @@ impl HttpArrClient {
 impl ArrClient for HttpArrClient {
     async fn api_version(&self) -> Result<ApiVersionInfo, ArrError> {
         let url = format!("{}/api", self.root);
-        let bytes = self.read_bytes_url(&url, "GET /api").await?;
-        match serde_json::from_slice::<ApiVersionInfo>(&bytes) {
+        let response = self.read_bytes_url(&url, "GET /api").await?;
+        match serde_json::from_slice::<ApiVersionInfo>(&response.bytes) {
             Ok(info) => {
                 tracing::info!(
                     operation = "api_version",
@@ -354,9 +443,15 @@ impl ArrClient for HttpArrClient {
     }
 
     async fn queue(&self) -> Result<Vec<QueueItem>, ArrError> {
-        let bytes = self.read_v3_bytes("/queue", "GET /queue").await?;
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|err| self.bad_payload("GET /queue", err))?;
+        let response = self.read_v3_response("/queue", "GET /queue").await?;
+        let value: Value = serde_json::from_slice(&response.bytes).map_err(|err| {
+            self.invalid_json_error(
+                "GET /queue",
+                response.content_type.as_deref(),
+                &response.bytes,
+                err,
+            )
+        })?;
         let items = match value {
             Value::Array(items) => Value::Array(items),
             Value::Null => Value::Array(Vec::new()),

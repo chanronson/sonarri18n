@@ -398,3 +398,60 @@ async fn test_connection_success_redacts_one_off_and_stored_keys() {
         "stored app name not redacted: {stored_app_name}"
     );
 }
+
+#[tokio::test]
+async fn test_connection_reports_auth_proxy_redirect_and_html_clearly() {
+    let key = "proxy-secret-key-123";
+    let health = Arc::new(HealthRegistry::new(&[]));
+    let manager = InstanceManager::new(health, Arc::new(RedactSet::empty()));
+
+    // Auth proxy redirect to login is not followed.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", "https://auth.example/login")
+                .set_body_string(format!("<html>redirect {key}</html>")),
+        )
+        .mount(&server)
+        .await;
+    let config = instance("redirect-instance", &server.uri());
+    let result = manager.test_connection(&config, key.to_string()).await;
+    assert!(!result.ok);
+    let error = result.error.expect("error present");
+    assert!(error.contains("HTTP 302"), "{error}");
+    assert!(error.contains("redirect"), "{error}");
+    assert!(error.contains("https://auth.example/login"), "{error}");
+    assert!(error.contains("redirects are not followed"), "{error}");
+    assert!(!error.contains(key), "redirect error leaked key: {error}");
+
+    // Proxy login page returned as 200 text/html gives clear guidance.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "current": "4.0.0"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/system/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("<html><body>Authelia login for {key}</body></html>"),
+            "text/html; charset=utf-8",
+        ))
+        .mount(&server)
+        .await;
+    let config = instance("html-instance", &server.uri());
+    let result = manager.test_connection(&config, key.to_string()).await;
+    assert!(!result.ok);
+    let error = result.error.expect("error present");
+    assert!(error.contains("text/html"), "{error}");
+    assert!(error.contains("non-JSON HTML response"), "{error}");
+    assert!(error.contains("configure proxy bypass"), "{error}");
+    assert!(!error.contains(key), "HTML error leaked key: {error}");
+    assert!(
+        error.contains("REDACTED"),
+        "HTML error missing redaction: {error}"
+    );
+}

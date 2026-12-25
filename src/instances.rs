@@ -214,6 +214,7 @@ fn failed_connection(error: ArrError, redactor: &RedactSet) -> TestConnectionRes
 
 fn build_http_client(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
