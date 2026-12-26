@@ -1288,9 +1288,15 @@ impl Store {
 
     pub async fn record_file_check(&self, check: &FileCheckRow) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT OR IGNORE INTO file_checks(file_fingerprint, item_pk, verdict, reason, \
+            "INSERT INTO file_checks(file_fingerprint, item_pk, verdict, reason, \
              evidence_source, corroboration_json, audio_json, subtitles_json, at) \
-             VALUES (?,?,?,?,?,?,?,?,?)",
+             VALUES (?,?,?,?,?,?,?,?,?) \
+             ON CONFLICT(file_fingerprint) DO UPDATE SET \
+             item_pk=excluded.item_pk, verdict=excluded.verdict, reason=excluded.reason, \
+             evidence_source=excluded.evidence_source, \
+             corroboration_json=excluded.corroboration_json, \
+             audio_json=excluded.audio_json, subtitles_json=excluded.subtitles_json, \
+             at=excluded.at",
         )
         .bind(&check.file_fingerprint)
         .bind(check.item_pk)
