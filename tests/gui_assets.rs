@@ -528,3 +528,101 @@ fn css_has_bulk_toolbar_styles() {
         );
     }
 }
+
+#[test]
+fn index_has_language_check_card_and_detail_layout() {
+    let html = asset("index.html");
+    for id in [
+        "language-check",
+        "language-check-meta",
+        "language-expected",
+        "language-audio",
+        "language-subtitles",
+        "language-hint",
+        "detail-summary-fields",
+        "detail-technical",
+        "detail-fields",
+    ] {
+        let needle = format!("id=\"{id}\"");
+        assert!(html.contains(&needle), "index.html must contain {needle}");
+    }
+    for label in [
+        "Language check",
+        "Technical details",
+        "Expected",
+        "Audio",
+        "Subtitles",
+    ] {
+        assert!(
+            html.contains(label),
+            "index.html must contain detail label {label:?}"
+        );
+    }
+    for option in [
+        "<option value=\"Pending\">Pending</option>",
+        "<option value=\"InProgress\">In progress</option>",
+        "<option value=\"WaitingAction\">Waiting action</option>",
+        "<option value=\"DonePass\">Done pass</option>",
+        "<option value=\"DoneUnknown\">Done unknown</option>",
+        "<option value=\"DoneExhausted\">Exhausted</option>",
+        "<option value=\"DoneManual\">Manual</option>",
+        "<option value=\"DoneGone\">Gone</option>",
+        "<option value=\"WouldRemediate\">Would remediate</option>",
+    ] {
+        assert!(
+            html.contains(option),
+            "index.html must contain friendly state option {option:?}"
+        );
+    }
+}
+
+#[test]
+fn js_implements_language_card_and_items_cleanups() {
+    let js = asset("gui.js");
+    for needle in [
+        "function formatCount(",
+        "function renderLanguageChips(",
+        "function renderDetailLanguage(",
+        "function renderDetailSummary(",
+        "function renderDetailFields(",
+        "renderDetailLanguage(item);",
+        "renderDetailSummary(item);",
+        "renderDetailFields(item);",
+        "language-chip",
+        "language-check-meta",
+        "detail-summary-fields",
+        "detail-technical",
+        "toLocaleString",
+        "file.audio",
+        "file.subtitles",
+        "syncFilterInstances(instancesResult.value)",
+        "buildItemsParams",
+    ] {
+        assert!(
+            js.contains(needle),
+            "gui.js must implement language card or Items cleanup: {needle:?}"
+        );
+    }
+    assert!(
+        !js.contains("innerHTML"),
+        "gui.js must not contain the string innerHTML"
+    );
+}
+
+#[test]
+fn css_has_language_card_styles() {
+    let css = asset("gui.css");
+    for needle in [
+        ".language-check",
+        ".language-grid",
+        ".language-chip",
+        ".language-chip.match",
+        ".summary-fields",
+        ".technical-details",
+    ] {
+        assert!(
+            css.contains(needle),
+            "gui.css must contain language card style {needle:?}"
+        );
+    }
+}

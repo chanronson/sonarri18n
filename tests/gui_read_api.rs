@@ -469,6 +469,8 @@ async fn items_filter_pagination_and_detail() {
             reason: Some(ReasonCode::Mismatch),
             evidence_source: Some(EvidenceSource::Probe),
             corroboration_json: Some("{\"filename_tokens\":[\"en\"]}".to_string()),
+            audio_json: "[\"ja\"]".to_string(),
+            subtitles_json: "[\"en\"]".to_string(),
             at: now + 1,
         })
         .await
@@ -517,6 +519,8 @@ async fn items_filter_pagination_and_detail() {
             "reason",
             "evidence_source",
             "expected",
+            "audio",
+            "subtitles",
             "check_mode",
             "probe_retries",
             "remediation_attempts",
@@ -539,6 +543,8 @@ async fn items_filter_pagination_and_detail() {
     assert_eq!(alpha["reason"], "ok");
     assert_eq!(alpha["evidence_source"], "probe");
     assert_eq!(alpha["expected"], serde_json::json!(["en", "ja"]));
+    assert_eq!(alpha["audio"], serde_json::json!([]));
+    assert_eq!(alpha["subtitles"], serde_json::json!([]));
     assert_eq!(alpha["check_mode"], "any");
     assert_eq!(alpha["probe_retries"], 0);
     assert_eq!(alpha["remediation_attempts"], 0);
@@ -580,6 +586,11 @@ async fn items_filter_pagination_and_detail() {
         .collect();
     assert_eq!(titles, vec!["Gamma", "Delta"]);
 
+    let mut updated_a = row_a;
+    updated_a.audio_json = "[\"ja\"]".to_string();
+    updated_a.subtitles_json = "[\"en\"]".to_string();
+    store.save_item(&updated_a, now + 3).await.unwrap();
+
     let detail: Value = client
         .get(format!("{base}/api/items/{}", encode_segment(&key_a)))
         .header("cookie", &cookie)
@@ -592,6 +603,8 @@ async fn items_filter_pagination_and_detail() {
     assert_eq!(keys(&detail), key_set(&["item", "files", "actions"]));
     assert_eq!(detail["item"]["title"], "Alpha");
     assert_eq!(detail["item"]["expected"], serde_json::json!(["en", "ja"]));
+    assert_eq!(detail["item"]["audio"], serde_json::json!(["ja"]));
+    assert_eq!(detail["item"]["subtitles"], serde_json::json!(["en"]));
     let files = detail["files"].as_array().unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(
@@ -602,6 +615,8 @@ async fn items_filter_pagination_and_detail() {
             "reason",
             "evidence_source",
             "corroboration_json",
+            "audio",
+            "subtitles",
             "at"
         ])
     );
@@ -613,6 +628,8 @@ async fn items_filter_pagination_and_detail() {
         files[0]["corroboration_json"],
         "{\"filename_tokens\":[\"en\"]}"
     );
+    assert_eq!(files[0]["audio"], serde_json::json!(["ja"]));
+    assert_eq!(files[0]["subtitles"], serde_json::json!(["en"]));
     assert_eq!(files[0]["at"], now + 1);
     let actions = detail["actions"].as_array().unwrap();
     assert_eq!(actions.len(), 1);
@@ -633,6 +650,97 @@ async fn items_filter_pagination_and_detail() {
     assert_eq!(missing.status().as_u16(), 404);
     let missing_body: Value = missing.json().await.unwrap();
     assert_eq!(missing_body["error"], "not_found");
+}
+
+#[tokio::test]
+async fn language_evidence_redacts_configured_secrets() {
+    let live = Arc::new(RwLock::new(LiveState::default()));
+    let (server, store) = start_server(live, config(), env()).await;
+    let base = &server.base_url;
+    let now = 1_700_000_000_000;
+    let key = make_item_key("sonarr-main", InstanceKind::Sonarr, 103, &[3]);
+    let seed = seed(
+        &key,
+        "sonarr-main",
+        InstanceKind::Sonarr,
+        103,
+        "Secret Languages",
+        ItemState::DonePass,
+        Some(Verdict::Pass),
+        &format!(r#"["en","{SONARR_KEY}"]"#),
+    );
+    let mut row = store.upsert_item(&seed, now).await.unwrap();
+    row.audio_json = format!(r#"["{SONARR_KEY}","ja"]"#);
+    row.subtitles_json = format!(r#"["en","{PASSWORD}"]"#);
+    store.save_item(&row, now + 1).await.unwrap();
+    store
+        .record_file_check(&FileCheckRow {
+            file_fingerprint: "L|redacted-langs".to_string(),
+            item_pk: row.pk,
+            verdict: Some(Verdict::Fail),
+            reason: Some(ReasonCode::Mismatch),
+            evidence_source: Some(EvidenceSource::Probe),
+            corroboration_json: None,
+            audio_json: format!(r#"["{RADARR_KEY}"]"#),
+            subtitles_json: format!(r#"["{SONARR_KEY}"]"#),
+            at: now + 2,
+        })
+        .await
+        .unwrap();
+
+    let (token, _csrf) = login(base).await;
+    let cookie = format!("sonarri18n_gui_session={token}");
+    let client = reqwest::Client::new();
+    let page: Value = client
+        .get(format!("{base}/api/items?limit=10&offset=0"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let view = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["item_key"] == key)
+        .unwrap();
+    assert_eq!(view["expected"], serde_json::json!(["en", "REDACTED"]));
+    assert_eq!(view["audio"], serde_json::json!(["REDACTED", "ja"]));
+    assert_eq!(view["subtitles"], serde_json::json!(["en", "REDACTED"]));
+    let page_body = serde_json::to_string(view).unwrap();
+    assert!(!page_body.contains(SONARR_KEY));
+    assert!(!page_body.contains(PASSWORD));
+
+    let detail: Value = client
+        .get(format!("{base}/api/items/{}", encode_segment(&key)))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        detail["item"]["expected"],
+        serde_json::json!(["en", "REDACTED"])
+    );
+    assert_eq!(
+        detail["item"]["audio"],
+        serde_json::json!(["REDACTED", "ja"])
+    );
+    assert_eq!(
+        detail["item"]["subtitles"],
+        serde_json::json!(["en", "REDACTED"])
+    );
+    let file = &detail["files"][0];
+    assert_eq!(file["audio"], serde_json::json!(["REDACTED"]));
+    assert_eq!(file["subtitles"], serde_json::json!(["REDACTED"]));
+    let detail_body = serde_json::to_string(&detail).unwrap();
+    assert!(!detail_body.contains(SONARR_KEY));
+    assert!(!detail_body.contains(RADARR_KEY));
+    assert!(!detail_body.contains(PASSWORD));
 }
 
 #[tokio::test]

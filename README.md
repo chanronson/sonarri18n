@@ -295,7 +295,8 @@ The delete dialog repeats this recycle-bin requirement.
 The Items tab uses dropdown filters for instance, state, and verdict.
 The `filter-instance` dropdown lists `All instances` plus the configured instance names.
 The Items tab refreshes the instance list from `GET /api/instances`.
-The `filter-state` dropdown lists `All states` plus the exact stored state values.
+The `filter-state` dropdown lists `All states` plus friendly state labels: `Pending`, `In progress`, `Waiting action`, `Done pass`, `Done unknown`, `Exhausted`, `Manual`, `Gone`, and `Would remediate`.
+The option values stay exact stored state values.
 The `filter-verdict` dropdown lists `All verdicts` plus `Pass`, `Fail`, `Unknown`, and `SkippedManual`.
 Filter query parameters and server filtering stay unchanged.
 
@@ -323,6 +324,33 @@ A busy item is skipped and does not fail the whole request or block other items.
 The server returns per-item results, never one combined pass/fail result.
 After completion, selection clears, the item list refreshes, and an open detail panel refreshes.
 The result table uses only safe DOM methods for server data.
+
+### Item detail and language evidence
+
+The item detail view starts with a Language check card.
+The card meta shows `Check mode: <value> · Evidence: <value>`.
+Three labeled chip groups show Expected, Audio, and Subtitles.
+The card shows the actual probed audio and subtitle languages beside the expected languages.
+Expected chips use the expected style.
+Audio and subtitle codes that match expected use the green match style with a visible check mark.
+Empty chip groups show a muted `—`.
+When both audio and subtitles are empty, the card shows `No language evidence recorded. Run Re-check now.`
+Existing old ledger rows have no stored language evidence.
+Old ledger rows show `—` and `No language evidence recorded. Run Re-check now.` until checked again.
+
+A short summary shows State, Verdict, Reason, and Updated.
+A collapsed Technical details section shows Item key, Instance, Kind, Media ID, Episode, Path, Probe retries, Remediation attempts, Guard stops, Next action, Cache incomplete, and Annotation.
+The File checks table shows file-check history and includes Audio and Subtitles columns beside Fingerprint, Verdict, Reason, Source, Corroboration, and Time.
+
+The Items total uses `Showing <N> of <total> items` with thousands separators, for example `Showing 100 of 65,275 items`.
+The page range also uses thousands separators, for example `1–100 of 65,275`.
+When `/api/instances` removes the selected instance, the Items tab clears the instance filter and refetches items before render.
+The Items tab does not show a transient empty page for the removed instance.
+
+The `ItemView` API object adds `audio` and `subtitles` string arrays.
+Each `file_checks` row serializes as a `FileCheckView` in the item detail `files` array.
+`FileCheckView` adds `audio` and `subtitles` string arrays.
+The server redacts every language code in `expected`, `audio`, and `subtitles`.
 
 ### Bulk item HTTP API
 

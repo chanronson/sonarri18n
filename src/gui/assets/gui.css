@@ -485,6 +485,86 @@ pre {
   margin: 0;
 }
 
+.language-check {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  margin-top: 0.9rem;
+}
+
+.language-check h3 {
+  margin-bottom: 0.25rem;
+}
+
+.language-check > .muted {
+  margin: 0 0 0.7rem;
+  font-size: 0.9rem;
+}
+
+.language-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: 0.65rem 1rem;
+}
+
+.language-label {
+  display: block;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+  margin-bottom: 0.3rem;
+}
+
+.language-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 1.7rem;
+}
+
+.language-chip {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.language-chip.expected {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.language-chip.match {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.language-check .notice {
+  margin: 0.7rem 0 0;
+}
+
+.summary-fields {
+  margin: 0.9rem 0;
+}
+
+.technical-details {
+  margin: 0.9rem 0;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.45rem 0.75rem;
+}
+
+.technical-details summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
 .fields {
   display: grid;
   grid-template-columns: minmax(9rem, 14rem) 1fr;

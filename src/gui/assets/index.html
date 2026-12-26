@@ -147,14 +147,14 @@
             <select id="filter-state">
               <option value="">All states</option>
               <option value="Pending">Pending</option>
-              <option value="InProgress">InProgress</option>
-              <option value="WaitingAction">WaitingAction</option>
-              <option value="DonePass">DonePass</option>
-              <option value="DoneUnknown">DoneUnknown</option>
-              <option value="DoneExhausted">DoneExhausted</option>
-              <option value="DoneManual">DoneManual</option>
-              <option value="DoneGone">DoneGone</option>
-              <option value="WouldRemediate">WouldRemediate</option>
+              <option value="InProgress">In progress</option>
+              <option value="WaitingAction">Waiting action</option>
+              <option value="DonePass">Done pass</option>
+              <option value="DoneUnknown">Done unknown</option>
+              <option value="DoneExhausted">Exhausted</option>
+              <option value="DoneManual">Manual</option>
+              <option value="DoneGone">Gone</option>
+              <option value="WouldRemediate">Would remediate</option>
             </select>
           </label>
           <label>Verdict
@@ -224,13 +224,36 @@
             <h2 id="detail-title">Item detail</h2>
             <button type="button" id="detail-close-btn">Close</button>
           </div>
-          <dl id="detail-fields" class="fields"></dl>
+          <section id="language-check" class="language-check">
+            <h3>Language check</h3>
+            <p id="language-check-meta" class="muted"></p>
+            <div class="language-grid">
+              <div class="language-group">
+                <span class="language-label">Expected</span>
+                <div id="language-expected" class="language-chips"></div>
+              </div>
+              <div class="language-group">
+                <span class="language-label">Audio</span>
+                <div id="language-audio" class="language-chips"></div>
+              </div>
+              <div class="language-group">
+                <span class="language-label">Subtitles</span>
+                <div id="language-subtitles" class="language-chips"></div>
+              </div>
+            </div>
+            <p id="language-hint" class="notice hidden"></p>
+          </section>
+          <dl id="detail-summary-fields" class="fields summary-fields"></dl>
           <div class="controls">
             <button type="button" id="recheck-btn">Re-check now</button>
             <button type="button" id="force-btn">Force remediation</button>
             <button type="button" id="delete-btn" class="danger">Delete file via *arr</button>
           </div>
           <p id="detail-notice" class="notice" role="status"></p>
+          <details id="detail-technical" class="technical-details">
+            <summary>Technical details</summary>
+            <dl id="detail-fields" class="fields"></dl>
+          </details>
           <h3>File checks</h3>
           <div id="detail-files" class="table-wrap"></div>
           <h3>Actions</h3>

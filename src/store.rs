@@ -345,6 +345,8 @@ pub struct ItemRow {
     pub reason: Option<ReasonCode>,
     pub evidence_source: Option<EvidenceSource>,
     pub corroboration_json: Option<String>,
+    pub audio_json: String,
+    pub subtitles_json: String,
     pub state: ItemState,
     pub probe_retries: u32,
     pub remediation_attempts: u32,
@@ -422,6 +424,8 @@ pub struct FileCheckRow {
     pub reason: Option<ReasonCode>,
     pub evidence_source: Option<EvidenceSource>,
     pub corroboration_json: Option<String>,
+    pub audio_json: String,
+    pub subtitles_json: String,
     pub at: i64,
 }
 
@@ -542,9 +546,10 @@ pub struct ProbeCacheRow {
 const ITEM_COLUMNS: &str = "pk, item_key, instance, kind, media_id, title, episode_label, \
     episode_ids_json, file_id, download_id, history_id, path, size, mtime_ns, inode, ctime_ns, \
     file_fingerprint, expected_json, check_mode, verdict, reason, evidence_source, \
-    corroboration_json, state, probe_retries, remediation_attempts, guard_stops, next_action_at, \
-    current_step, recheck_next_step, arr_command_id, arr_search_issued_at, round_started_at, \
-    annotation, cache_incomplete, lease_owner, lease_expires_at, first_seen_at, updated_at";
+    corroboration_json, audio_json, subtitles_json, state, probe_retries, remediation_attempts, \
+    guard_stops, next_action_at, current_step, recheck_next_step, arr_command_id, \
+    arr_search_issued_at, round_started_at, annotation, cache_incomplete, lease_owner, \
+    lease_expires_at, first_seen_at, updated_at";
 
 fn enum_text<T: Serialize>(value: &Option<T>) -> Option<String> {
     value.as_ref().map(|v| {
@@ -633,6 +638,8 @@ fn file_check_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<FileCheckRow, St
         reason: parse_reason(row.try_get("reason")?)?,
         evidence_source: parse_evidence_source(row.try_get("evidence_source")?)?,
         corroboration_json: row.try_get("corroboration_json")?,
+        audio_json: row.try_get("audio_json")?,
+        subtitles_json: row.try_get("subtitles_json")?,
         at: row.try_get("at")?,
     })
 }
@@ -665,6 +672,8 @@ fn item_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ItemRow, StoreError> {
         reason: parse_reason(row.try_get("reason")?)?,
         evidence_source: parse_evidence_source(row.try_get("evidence_source")?)?,
         corroboration_json: row.try_get("corroboration_json")?,
+        audio_json: row.try_get("audio_json")?,
+        subtitles_json: row.try_get("subtitles_json")?,
         state: ItemState::from_str(&row.try_get::<String, _>("state")?)?,
         probe_retries: to_u32(row.try_get("probe_retries")?, "probe_retries")?,
         remediation_attempts: to_u32(row.try_get("remediation_attempts")?, "remediation_attempts")?,
@@ -688,6 +697,20 @@ fn item_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ItemRow, StoreError> {
         first_seen_at: row.try_get("first_seen_at")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+/// Extracts `(table, column)` from one 0005 `ALTER TABLE ... ADD COLUMN` line.
+fn migration_0005_column(statement: &str) -> Result<(&str, &str), StoreError> {
+    let statement = statement.trim_end_matches(';').trim();
+    let (table, column_def) = statement
+        .strip_prefix("ALTER TABLE ")
+        .and_then(|rest| rest.split_once(" ADD COLUMN "))
+        .ok_or_else(|| invalid(format!("unexpected 0005 migration statement: {statement}")))?;
+    let (column, _) = column_def
+        .trim_start()
+        .split_once(' ')
+        .ok_or_else(|| invalid(format!("unexpected 0005 migration statement: {statement}")))?;
+    Ok((table.trim(), column.trim()))
 }
 
 #[derive(Debug, Clone)]
@@ -729,6 +752,26 @@ impl Store {
         sqlx::raw_sql(include_str!("../migrations/0004_instances.sql"))
             .execute(&pool)
             .await?;
+        // Migration 0005 (language evidence): ALTER TABLE is not repeatable,
+        // so check each column independently and add only the missing ones.
+        // `BEGIN IMMEDIATE` takes the write lock before the checks, so
+        // concurrent opens serialize and re-check inside the same transaction.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        for statement in include_str!("../migrations/0005_language_evidence.sql")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let (table, column) = migration_0005_column(statement)?;
+            let columns: Vec<String> =
+                sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                    .fetch_all(&mut *tx)
+                    .await?;
+            if !columns.iter().any(|name| name == column) {
+                sqlx::query(statement).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
         Ok(Store { pool })
     }
 
@@ -1028,6 +1071,8 @@ impl Store {
             .bind(enum_text(&item.reason))
             .bind(enum_text(&item.evidence_source))
             .bind(&item.corroboration_json)
+            .bind(&item.audio_json)
+            .bind(&item.subtitles_json)
             .bind(item.state.as_str())
             .bind(item.probe_retries as i64)
             .bind(item.remediation_attempts as i64)
@@ -1059,8 +1104,9 @@ impl Store {
                  episode_label=?, episode_ids_json=?, file_id=?, download_id=?, history_id=?, \
                  path=?, size=?, mtime_ns=?, inode=?, ctime_ns=?, file_fingerprint=?, \
                  expected_json=?, check_mode=?, verdict=?, reason=?, evidence_source=?, \
-                 corroboration_json=?, state=?, probe_retries=?, remediation_attempts=?, \
-                 guard_stops=?, next_action_at=?, current_step=?, recheck_next_step=?, \
+                 corroboration_json=?, audio_json=?, subtitles_json=?, state=?, probe_retries=?, \
+                 remediation_attempts=?, guard_stops=?, next_action_at=?, current_step=?, \
+                 recheck_next_step=?, \
                  arr_command_id=?, arr_search_issued_at=?, round_started_at=?, annotation=?, \
                  cache_incomplete=?, lease_owner=?, lease_expires_at=?, updated_at=? WHERE pk=?",
             ),
@@ -1243,7 +1289,8 @@ impl Store {
     pub async fn record_file_check(&self, check: &FileCheckRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT OR IGNORE INTO file_checks(file_fingerprint, item_pk, verdict, reason, \
-             evidence_source, corroboration_json, at) VALUES (?,?,?,?,?,?,?)",
+             evidence_source, corroboration_json, audio_json, subtitles_json, at) \
+             VALUES (?,?,?,?,?,?,?,?,?)",
         )
         .bind(&check.file_fingerprint)
         .bind(check.item_pk)
@@ -1251,6 +1298,8 @@ impl Store {
         .bind(enum_text(&check.reason))
         .bind(enum_text(&check.evidence_source))
         .bind(&check.corroboration_json)
+        .bind(&check.audio_json)
+        .bind(&check.subtitles_json)
         .bind(check.at)
         .execute(&self.pool)
         .await?;
@@ -1676,7 +1725,7 @@ impl Store {
     pub async fn list_file_checks(&self, item_pk: i64) -> Result<Vec<FileCheckRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT file_fingerprint, item_pk, verdict, reason, evidence_source, \
-             corroboration_json, at FROM file_checks WHERE item_pk=? \
+             corroboration_json, audio_json, subtitles_json, at FROM file_checks WHERE item_pk=? \
              ORDER BY at, file_fingerprint",
         )
         .bind(item_pk)

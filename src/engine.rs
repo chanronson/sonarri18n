@@ -682,6 +682,10 @@ fn expected_to_json(expected: Option<&ExpectedLanguages>) -> String {
     serde_json::to_string(&codes).unwrap_or_else(|_| "[]".to_string())
 }
 
+fn lang_codes_to_json(codes: &[LangCode]) -> String {
+    serde_json::to_string(codes).unwrap_or_else(|_| "[]".to_string())
+}
+
 fn expected_from_json(json: &str) -> Result<ExpectedLanguages, EngineError> {
     if json.trim().is_empty() {
         return Ok(ExpectedLanguages {
@@ -1727,6 +1731,8 @@ impl Engine {
                     row.reason = None;
                     row.evidence_source = None;
                     row.corroboration_json = None;
+                    row.audio_json = "[]".to_string();
+                    row.subtitles_json = "[]".to_string();
                     row
                 }
             }
@@ -1852,6 +1858,8 @@ impl Engine {
         row.reason = None;
         row.evidence_source = None;
         row.corroboration_json = None;
+        row.audio_json = "[]".to_string();
+        row.subtitles_json = "[]".to_string();
         if !same_fingerprint {
             row.file_id = identity.file_id;
             row.path = identity.path;
@@ -1943,6 +1951,8 @@ impl Engine {
             item.reason = Some(ReasonCode::ManualImport);
             item.evidence_source = Some(EvidenceSource::None);
             item.corroboration_json = None;
+            item.audio_json = "[]".to_string();
+            item.subtitles_json = "[]".to_string();
             item.state = ItemState::DoneManual;
             item.next_action_at = None;
             clear_lease(&mut item);
@@ -1999,6 +2009,8 @@ impl Engine {
             item.reason = Some(ReasonCode::NoExpectedLanguage);
             item.evidence_source = Some(EvidenceSource::None);
             item.corroboration_json = None;
+            item.audio_json = "[]".to_string();
+            item.subtitles_json = "[]".to_string();
             item.state = ItemState::DoneUnknown;
             item.next_action_at = None;
             clear_lease(&mut item);
@@ -2112,6 +2124,8 @@ impl Engine {
             .corroboration
             .as_ref()
             .map(|corroboration| serde_json::to_string(corroboration).unwrap_or_default());
+        item.audio_json = lang_codes_to_json(&outcome.audio);
+        item.subtitles_json = lang_codes_to_json(&outcome.subtitles);
         self.record_check(&item, now_ms).await?;
         let reason_str = reason_code_text(outcome.reason);
         let config = self.effective_config();
@@ -2268,6 +2282,8 @@ impl Engine {
                 reason: item.reason,
                 evidence_source: item.evidence_source,
                 corroboration_json: item.corroboration_json.clone(),
+                audio_json: item.audio_json.clone(),
+                subtitles_json: item.subtitles_json.clone(),
                 at: now_ms,
             };
             self.store.record_file_check(&check).await?;
