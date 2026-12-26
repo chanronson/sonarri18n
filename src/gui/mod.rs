@@ -1752,21 +1752,28 @@ fn item_result_json(
     })
 }
 
-async fn bulk_recheck_items(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Result<Json<BulkItemsBody>, JsonRejection>,
-) -> Result<Json<Value>, ApiError> {
-    let (session, rt) = require_auth(&state, &headers, now_ms())?;
-    require_csrf(&rt, &headers, &session)?;
-    let Json(body) = body.map_err(|_| bad_request(&rt, "invalid request body"))?;
-    let keys = validate_bulk_item_keys(&rt, body.item_keys)?;
-    let now = now_ms();
+#[derive(Clone, Copy)]
+enum BulkItemAction {
+    Recheck,
+    ForceRemediate,
+}
+
+async fn run_bulk_item_action(
+    state: &AppState,
+    rt: &GuiRuntime,
+    keys: Vec<String>,
+    action: BulkItemAction,
+) -> Value {
     let mut results = Vec::with_capacity(keys.len());
     for key in keys {
         let item_key = red_string(&key, &rt.redactor);
-        let result = match state.engine.gui_recheck(&key, now).await {
-            Ok(result) => match item_action_payload(&state, &rt, &key, result).await {
+        let now = now_ms();
+        let outcome = match action {
+            BulkItemAction::Recheck => state.engine.gui_recheck(&key, now).await,
+            BulkItemAction::ForceRemediate => state.engine.gui_force_remediate(&key, now).await,
+        };
+        let result = match outcome {
+            Ok(result) => match item_action_payload(state, rt, &key, result).await {
                 Ok(payload) => item_result_json(item_key, 200, None, None, Some(payload)),
                 Err(api) => item_result_json(
                     item_key,
@@ -1777,7 +1784,7 @@ async fn bulk_recheck_items(
                 ),
             },
             Err(error) => {
-                let api = engine_error(&rt, error);
+                let api = engine_error(rt, error);
                 item_result_json(
                     item_key,
                     api.status.as_u16(),
@@ -1789,7 +1796,21 @@ async fn bulk_recheck_items(
         };
         results.push(result);
     }
-    Ok(Json(json!({"results": results})))
+    json!({"results": results})
+}
+
+async fn bulk_recheck_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<BulkItemsBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let Json(body) = body.map_err(|_| bad_request(&rt, "invalid request body"))?;
+    let keys = validate_bulk_item_keys(&rt, body.item_keys)?;
+    Ok(Json(
+        run_bulk_item_action(&state, &rt, keys, BulkItemAction::Recheck).await,
+    ))
 }
 
 async fn bulk_force_remediate_items(
@@ -1808,35 +1829,9 @@ async fn bulk_force_remediate_items(
             "dry run is active",
         ));
     }
-    let now = now_ms();
-    let mut results = Vec::with_capacity(keys.len());
-    for key in keys {
-        let item_key = red_string(&key, &rt.redactor);
-        let result = match state.engine.gui_force_remediate(&key, now).await {
-            Ok(result) => match item_action_payload(&state, &rt, &key, result).await {
-                Ok(payload) => item_result_json(item_key, 200, None, None, Some(payload)),
-                Err(api) => item_result_json(
-                    item_key,
-                    api.status.as_u16(),
-                    Some(api.code),
-                    Some(api.message),
-                    None,
-                ),
-            },
-            Err(error) => {
-                let api = engine_error(&rt, error);
-                item_result_json(
-                    item_key,
-                    api.status.as_u16(),
-                    Some(api.code),
-                    Some(api.message),
-                    None,
-                )
-            }
-        };
-        results.push(result);
-    }
-    Ok(Json(json!({"results": results})))
+    Ok(Json(
+        run_bulk_item_action(&state, &rt, keys, BulkItemAction::ForceRemediate).await,
+    ))
 }
 
 #[derive(Deserialize)]

@@ -175,6 +175,7 @@
     itemsOffset: 0,
     selectedItemKeys: new Set(),
     pageItems: [],
+    filterInstanceSignature: null,
     effectiveMode: "dry_run",
     bulkBusy: false,
     bulkTitles: {},
@@ -318,6 +319,7 @@
     state.itemsOffset = 0;
     state.selectedItemKeys.clear();
     state.pageItems = [];
+    state.filterInstanceSignature = null;
     state.effectiveMode = "dry_run";
     state.bulkBusy = false;
     state.bulkTitles = {};
@@ -749,13 +751,19 @@
     setText(dom.instanceDeleteDialogError, "");
   }
 
-  async function loadFilterInstances() {
-    const data = await api("/api/instances");
+  function syncFilterInstances(data) {
     const instances = Array.isArray(data && data.instances) ? data.instances : [];
     const names = instances
       .map((instance) => instance && instance.name)
       .filter((name) => typeof name === "string" && name.length > 0);
+    const signature = JSON.stringify(names);
     const selected = dom.filterInstance.value;
+    if (signature === state.filterInstanceSignature) {
+      if (selected && !names.includes(selected)) {
+        dom.filterInstance.value = "";
+      }
+      return;
+    }
     const allOption = make("option", "", "All instances");
     allOption.value = "";
     const options = [allOption];
@@ -765,13 +773,11 @@
       options.push(option);
     }
     dom.filterInstance.replaceChildren(...options);
+    state.filterInstanceSignature = signature;
     dom.filterInstance.value = names.includes(selected) ? selected : "";
   }
 
   async function loadItems() {
-    await loadFilterInstances();
-    const overview = await api("/api/overview");
-    state.effectiveMode = overview && overview.mode === "enforce" ? "enforce" : "dry_run";
     const params = new URLSearchParams();
     const instance = dom.filterInstance.value.trim();
     const stateFilter = dom.filterState.value.trim();
@@ -787,8 +793,27 @@
     }
     params.set("limit", String(ITEMS_PAGE_SIZE));
     params.set("offset", String(state.itemsOffset));
-    const data = await api(`/api/items?${params.toString()}`);
-    renderItems(data);
+    const [instancesResult, overviewResult, itemsResult] = await Promise.allSettled([
+      api("/api/instances"),
+      api("/api/overview"),
+      api(`/api/items?${params.toString()}`),
+    ]);
+    for (const result of [instancesResult, overviewResult]) {
+      if (result.status === "rejected" && result.reason && result.reason.status === 401) {
+        throw result.reason;
+      }
+    }
+    if (itemsResult.status === "rejected") {
+      throw itemsResult.reason;
+    }
+    if (overviewResult.status === "fulfilled") {
+      const overview = overviewResult.value;
+      state.effectiveMode = overview && overview.mode === "enforce" ? "enforce" : "dry_run";
+    }
+    if (instancesResult.status === "fulfilled") {
+      syncFilterInstances(instancesResult.value);
+    }
+    renderItems(itemsResult.value);
   }
 
   function renderItems(data) {
@@ -943,6 +968,19 @@
     dom.bulkResults.classList.remove("hidden");
   }
 
+  async function refreshAfterBulk() {
+    try {
+      await loadItems();
+      if (state.selectedItemKey) {
+        await refreshDetailIfSelected(state.selectedItemKey);
+      }
+    } catch (error) {
+      if (error.status !== 401) {
+        showError(error.message || "Refresh failed");
+      }
+    }
+  }
+
   async function runBulkAction(kind) {
     if (state.bulkBusy || state.actionBusy) {
       return;
@@ -983,10 +1021,23 @@
       : "/api/items/bulk/recheck";
     const actionName = isForce ? "Bulk Force remediation" : "Bulk Re-check now";
     try {
-      const data = await api(path, {
-        method: "POST",
-        body: { item_keys: keys },
-      });
+      let data;
+      try {
+        data = await api(path, {
+          method: "POST",
+          body: { item_keys: keys },
+        });
+      } catch (error) {
+        if (error.status === 401) {
+          return;
+        }
+        const message = error.message || "Bulk action failed";
+        setText(dom.bulkNotice, message);
+        showError(message);
+        state.selectedItemKeys.clear();
+        await refreshAfterBulk();
+        return;
+      }
       const results = Array.isArray(data && data.results) ? data.results : [];
       renderBulkResults(results);
       const failed = results.filter((result) => result.status !== 200).length;
@@ -1000,16 +1051,7 @@
         `${actionName} complete: ${results.length} results, ${failed} failed, ${notifications} notifications.`,
       );
       state.selectedItemKeys.clear();
-      await loadItems();
-      if (state.selectedItemKey) {
-        await refreshDetailIfSelected(state.selectedItemKey);
-      }
-    } catch (error) {
-      if (error.status !== 401) {
-        const message = error.message || "Bulk action failed";
-        setText(dom.bulkNotice, message);
-        showError(message);
-      }
+      await refreshAfterBulk();
     } finally {
       state.bulkBusy = false;
       syncSelectionUi();
@@ -1205,8 +1247,9 @@
   }
 
   function notificationSummary(prefix, notifications) {
+    const lead = prefix ? `${prefix} ` : "";
     if (!Array.isArray(notifications) || notifications.length === 0) {
-      return `${prefix} No notifications.`;
+      return `${lead}No notifications.`;
     }
     const parts = notifications.map((entry) => {
       const actions =
@@ -1216,7 +1259,7 @@
       const reason = entry.reason ? ` (${entry.reason})` : "";
       return `${entry.event}: ${entry.state}${reason}${actions}`;
     });
-    return `${prefix} ${parts.join("; ")}`;
+    return `${lead}${parts.join("; ")}`;
   }
 
   function openDeleteDialog(itemKey, title) {

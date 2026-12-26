@@ -469,6 +469,24 @@ async fn bulk_recheck_validates_body_without_mutation() {
         assert_eq!(error["error"], "bad_request", "body: {body}");
         assert_eq!(keys(&error), key_set(&["error", "message"]));
     }
+    let allowed: Vec<String> = (0..100).map(|index| format!("absent-{index}")).collect();
+    let response = client
+        .post(format!("{base}/api/items/bulk/recheck"))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .json(&json!({"item_keys": allowed}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 100);
+    for (index, result) in results.iter().enumerate() {
+        assert_eq!(result["item_key"], allowed[index].as_str());
+        assert_eq!(result["status"], 404);
+        assert_eq!(result["error"], "not_found");
+    }
     let after = get_row(&server.store, &target_key).await;
     assert_eq!(after, before);
 }
@@ -616,4 +634,53 @@ async fn bulk_routes_require_auth_and_csrf() {
     }
     let after = get_row(&server.store, &target_key).await;
     assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn bulk_results_redact_configured_secrets() {
+    let server = start_server(config()).await;
+    let base = &server.base_url;
+    let now = 1_700_000_000_000;
+    let secret_key = make_item_key("sonarr-main", InstanceKind::Sonarr, 241, &[1]);
+    let mut item_seed = seed(
+        &secret_key,
+        "sonarr-main",
+        InstanceKind::Sonarr,
+        Some(42),
+        &format!("Secret title {SONARR_KEY} {PASSWORD}"),
+        "[]",
+        ItemState::Pending,
+    );
+    item_seed.path = Some(format!("/media/{RADARR_KEY}/file.mkv"));
+    item_seed.annotation = Some(format!("note {SONARR_KEY}"));
+    server.store.upsert_item(&item_seed, now).await.unwrap();
+    let (token, csrf) = login(base).await;
+    let secret_request_key = format!("key-with-{SONARR_KEY}");
+    let response = reqwest::Client::new()
+        .post(format!("{base}/api/items/bulk/recheck"))
+        .header("cookie", cookie(&token))
+        .header("x-csrf-token", &csrf)
+        .json(&json!({"item_keys": [secret_key, secret_request_key]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    let rendered = body.to_string();
+    for secret in [SONARR_KEY, RADARR_KEY, PASSWORD] {
+        assert!(!rendered.contains(secret), "bulk response leaked a secret");
+    }
+    assert!(rendered.contains("REDACTED"));
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["status"], 200);
+    let item = results[0]["item"].to_string();
+    assert!(item.contains("REDACTED"));
+    assert!(!item.contains(SONARR_KEY));
+    assert!(!item.contains(RADARR_KEY));
+    assert!(!item.contains(PASSWORD));
+    let notifications = results[0]["notifications"].to_string();
+    assert!(!notifications.contains(SONARR_KEY));
+    assert_eq!(results[1]["item_key"], "key-with-REDACTED");
+    assert_eq!(results[1]["status"], 404);
 }
