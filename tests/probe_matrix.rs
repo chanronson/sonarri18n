@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+static TRACING_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn expected(codes: &[&str]) -> ExpectedLanguages {
     ExpectedLanguages {
         codes: codes.iter().map(|c| (*c).to_string()).collect(),
@@ -560,7 +562,11 @@ async fn outcome_matrix_and_precedence_are_exact() {
 // current_thread: set_default below is thread-local, so the task must not
 // migrate between worker threads across awaits (CI flake: 0 log matches).
 #[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
 async fn unmapped_path_warns_once_per_prefix() {
+    let _log_lock = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let buffer = Buffer::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(buffer.clone())

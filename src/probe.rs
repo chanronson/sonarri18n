@@ -294,14 +294,34 @@ fn warn_unmapped_once(arr_path: &str) {
     }
 }
 
+const SPAWN_RETRY_ATTEMPTS: usize = 25;
+const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+fn should_retry_spawn(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ExecutableFileBusy | std::io::ErrorKind::Interrupted
+    )
+}
+
 fn probe_version_line(path: &Path, timeout: Duration) -> Option<String> {
-    let mut child = std::process::Command::new(path)
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+    let mut attempt = 0usize;
+    let mut child = loop {
+        match std::process::Command::new(path)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(error) if should_retry_spawn(&error) && attempt + 1 < SPAWN_RETRY_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(SPAWN_RETRY_DELAY);
+            }
+            Err(_) => return None,
+        }
+    };
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -865,15 +885,22 @@ impl ProbeService {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = match command.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                let _permit = permit;
-                return if err.kind() == std::io::ErrorKind::NotFound {
-                    ProbeRun::Failed(ReasonCode::ProbeUnavailable)
-                } else {
-                    ProbeRun::Failed(ReasonCode::ProbeFailed)
-                };
+        let mut attempt = 0usize;
+        let child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(err) if should_retry_spawn(&err) && attempt + 1 < SPAWN_RETRY_ATTEMPTS => {
+                    attempt += 1;
+                    tokio::time::sleep(SPAWN_RETRY_DELAY).await;
+                }
+                Err(err) => {
+                    let _permit = permit;
+                    return if err.kind() == std::io::ErrorKind::NotFound {
+                        ProbeRun::Failed(ReasonCode::ProbeUnavailable)
+                    } else {
+                        ProbeRun::Failed(ReasonCode::ProbeFailed)
+                    };
+                }
             }
         };
         let timeout = Duration::from_secs(snapshot.timeout_secs);

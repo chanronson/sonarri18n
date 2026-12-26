@@ -636,3 +636,69 @@ fn probe_cache_key_includes_all_identity_components() {
         probe_cache_key(&file, 3, 111, 222, 333, "unknown").key
     );
 }
+
+#[test]
+fn probe_version_retries_when_script_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "busy-version.sh",
+        "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"ffprobe version busy\"; exit 0; fi\nexit 1\n",
+    );
+    let handle = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(handle);
+    });
+    let svc = service(
+        ProbeConfig::default(),
+        LanguageConfig::default(),
+        path_map(&[]),
+        Some(script),
+    );
+    releaser.join().unwrap();
+    assert_eq!(svc.ffprobe_version(), Some("ffprobe version busy"));
+}
+
+#[tokio::test]
+async fn probe_inspect_retries_when_script_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let media_dir = dir.path().join("media");
+    std::fs::create_dir(&media_dir).unwrap();
+    std::fs::write(media_dir.join("Show.mkv"), b"file").unwrap();
+    let script = write_script(
+        dir.path(),
+        "busy-inspect.sh",
+        "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"ffprobe version busy\"; exit 0; fi\ncat <<'EOF2'\n{\"streams\":[{\"codec_type\":\"audio\",\"tags\":{\"language\":\"eng\"}}]}\nEOF2\n",
+    );
+    let svc = service(
+        ProbeConfig::default(),
+        LanguageConfig::default(),
+        path_map(&[("/tv", media_dir.to_str().unwrap())]),
+        Some(script.clone()),
+    );
+    let handle = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(handle);
+    });
+    let outcome = svc
+        .inspect(
+            None,
+            "/tv/Show.mkv",
+            None,
+            &expected(&["en"]),
+            CheckMode::Audio,
+            None,
+        )
+        .await;
+    releaser.join().unwrap();
+    assert_eq!(outcome.verdict, Verdict::Pass);
+    assert_eq!(outcome.reason, ReasonCode::Ok);
+}
