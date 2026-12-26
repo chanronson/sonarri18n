@@ -778,6 +778,19 @@ async fn live_check_mode_precedence_per_kind_and_incomplete_cache_path() {
 }
 
 #[tokio::test]
+async fn accept_persists_actual_audio_and_subtitles_and_file_check() {
+    let rig = Rig::new(EngineMode::DryRun, |_| {}).await;
+    let p = rig.payload(7, &[1], "dl-1");
+    let item = rig.accept(&p, NOW).await;
+    assert_eq!(item.audio_json, "[\"ja\"]");
+    assert_eq!(item.subtitles_json, "[]");
+    let checks = rig.store.list_file_checks(item.pk).await.unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].audio_json, "[\"ja\"]");
+    assert_eq!(checks[0].subtitles_json, "[]");
+}
+
+#[tokio::test]
 async fn invalid_languages_json_returns_store_invalid() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("ledger.db")).await.unwrap();

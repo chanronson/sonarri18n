@@ -467,6 +467,8 @@ async fn list_file_checks_and_recent_actions() {
         reason: Some(ReasonCode::Ok),
         evidence_source: Some(EvidenceSource::Probe),
         corroboration_json: Some("{\"ok\":true}".to_string()),
+        audio_json: "[]".to_string(),
+        subtitles_json: "[]".to_string(),
         at,
     };
     store

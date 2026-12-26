@@ -438,6 +438,8 @@ async fn notify_dedup_same_transaction_survives_reopen() {
         reason: Some(ReasonCode::Ok),
         evidence_source: Some(EvidenceSource::Probe),
         corroboration_json: None,
+        audio_json: "[]".to_string(),
+        subtitles_json: "[]".to_string(),
         at: now,
     };
     store.record_file_check(&check).await.unwrap();
@@ -739,6 +741,74 @@ async fn revive_cache_incomplete_flag_flips_only_flagged_rows() {
     let row = store.get_item("other-instance").await.unwrap().unwrap();
     assert_eq!(row.state, ItemState::DoneUnknown);
     assert!(row.cache_incomplete);
+}
+
+#[tokio::test]
+async fn language_evidence_round_trip_and_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.db");
+    let store = Store::open(&path).await.unwrap();
+    let now: i64 = 1_700_000_000_000;
+    store
+        .upsert_item(&seed("lang-key", 1, ItemState::DonePass), now)
+        .await
+        .unwrap();
+    let mut row = store.get_item("lang-key").await.unwrap().unwrap();
+    assert_eq!(row.audio_json, "[]");
+    assert_eq!(row.subtitles_json, "[]");
+
+    row.audio_json = "[\"ja\"]".to_string();
+    row.subtitles_json = "[\"en\",\"fr\"]".to_string();
+    store.save_item(&row, now + 1).await.unwrap();
+    let reloaded = store.get_item("lang-key").await.unwrap().unwrap();
+    assert_eq!(reloaded.audio_json, "[\"ja\"]");
+    assert_eq!(reloaded.subtitles_json, "[\"en\",\"fr\"]");
+
+    let check = FileCheckRow {
+        file_fingerprint: "L|lang-fp".to_string(),
+        item_pk: row.pk,
+        verdict: Some(Verdict::Pass),
+        reason: Some(ReasonCode::Ok),
+        evidence_source: Some(EvidenceSource::Probe),
+        corroboration_json: None,
+        audio_json: "[\"ja\"]".to_string(),
+        subtitles_json: "[\"en\"]".to_string(),
+        at: now + 2,
+    };
+    store.record_file_check(&check).await.unwrap();
+    let checks = store.list_file_checks(row.pk).await.unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].audio_json, "[\"ja\"]");
+    assert_eq!(checks[0].subtitles_json, "[\"en\"]");
+
+    drop(store);
+    let reopened = Store::open(&path).await.unwrap();
+    let persisted = reopened.get_item("lang-key").await.unwrap().unwrap();
+    assert_eq!(persisted.audio_json, "[\"ja\"]");
+    assert_eq!(persisted.subtitles_json, "[\"en\",\"fr\"]");
+    let persisted_checks = reopened.list_file_checks(row.pk).await.unwrap();
+    assert_eq!(persisted_checks.len(), 1);
+    assert_eq!(persisted_checks[0].audio_json, "[\"ja\"]");
+    assert_eq!(persisted_checks[0].subtitles_json, "[\"en\"]");
+
+    let raw = raw_pool(&path).await;
+    for (table, column) in [
+        ("items", "audio_json"),
+        ("items", "subtitles_json"),
+        ("file_checks", "audio_json"),
+        ("file_checks", "subtitles_json"),
+    ] {
+        let columns: Vec<String> =
+            sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                .fetch_all(&raw)
+                .await
+                .unwrap();
+        assert!(
+            columns.iter().any(|name| name == column),
+            "missing column {table}.{column}"
+        );
+    }
+    raw.close().await;
 }
 
 #[tokio::test]

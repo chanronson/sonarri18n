@@ -1,0 +1,4 @@
+ALTER TABLE items ADD COLUMN audio_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE items ADD COLUMN subtitles_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE file_checks ADD COLUMN audio_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE file_checks ADD COLUMN subtitles_json TEXT NOT NULL DEFAULT '[]';

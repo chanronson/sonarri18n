@@ -469,6 +469,8 @@ async fn items_filter_pagination_and_detail() {
             reason: Some(ReasonCode::Mismatch),
             evidence_source: Some(EvidenceSource::Probe),
             corroboration_json: Some("{\"filename_tokens\":[\"en\"]}".to_string()),
+            audio_json: "[]".to_string(),
+            subtitles_json: "[]".to_string(),
             at: now + 1,
         })
         .await
