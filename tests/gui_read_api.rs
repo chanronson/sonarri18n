@@ -469,8 +469,8 @@ async fn items_filter_pagination_and_detail() {
             reason: Some(ReasonCode::Mismatch),
             evidence_source: Some(EvidenceSource::Probe),
             corroboration_json: Some("{\"filename_tokens\":[\"en\"]}".to_string()),
-            audio_json: "[]".to_string(),
-            subtitles_json: "[]".to_string(),
+            audio_json: "[\"ja\"]".to_string(),
+            subtitles_json: "[\"en\"]".to_string(),
             at: now + 1,
         })
         .await
@@ -519,6 +519,8 @@ async fn items_filter_pagination_and_detail() {
             "reason",
             "evidence_source",
             "expected",
+            "audio",
+            "subtitles",
             "check_mode",
             "probe_retries",
             "remediation_attempts",
@@ -541,6 +543,8 @@ async fn items_filter_pagination_and_detail() {
     assert_eq!(alpha["reason"], "ok");
     assert_eq!(alpha["evidence_source"], "probe");
     assert_eq!(alpha["expected"], serde_json::json!(["en", "ja"]));
+    assert_eq!(alpha["audio"], serde_json::json!([]));
+    assert_eq!(alpha["subtitles"], serde_json::json!([]));
     assert_eq!(alpha["check_mode"], "any");
     assert_eq!(alpha["probe_retries"], 0);
     assert_eq!(alpha["remediation_attempts"], 0);
@@ -582,6 +586,11 @@ async fn items_filter_pagination_and_detail() {
         .collect();
     assert_eq!(titles, vec!["Gamma", "Delta"]);
 
+    let mut updated_a = row_a;
+    updated_a.audio_json = "[\"ja\"]".to_string();
+    updated_a.subtitles_json = "[\"en\"]".to_string();
+    store.save_item(&updated_a, now + 3).await.unwrap();
+
     let detail: Value = client
         .get(format!("{base}/api/items/{}", encode_segment(&key_a)))
         .header("cookie", &cookie)
@@ -594,6 +603,8 @@ async fn items_filter_pagination_and_detail() {
     assert_eq!(keys(&detail), key_set(&["item", "files", "actions"]));
     assert_eq!(detail["item"]["title"], "Alpha");
     assert_eq!(detail["item"]["expected"], serde_json::json!(["en", "ja"]));
+    assert_eq!(detail["item"]["audio"], serde_json::json!(["ja"]));
+    assert_eq!(detail["item"]["subtitles"], serde_json::json!(["en"]));
     let files = detail["files"].as_array().unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(
@@ -604,6 +615,8 @@ async fn items_filter_pagination_and_detail() {
             "reason",
             "evidence_source",
             "corroboration_json",
+            "audio",
+            "subtitles",
             "at"
         ])
     );
@@ -615,6 +628,8 @@ async fn items_filter_pagination_and_detail() {
         files[0]["corroboration_json"],
         "{\"filename_tokens\":[\"en\"]}"
     );
+    assert_eq!(files[0]["audio"], serde_json::json!(["ja"]));
+    assert_eq!(files[0]["subtitles"], serde_json::json!(["en"]));
     assert_eq!(files[0]["at"], now + 1);
     let actions = detail["actions"].as_array().unwrap();
     assert_eq!(actions.len(), 1);

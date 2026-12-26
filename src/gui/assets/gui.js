@@ -80,6 +80,13 @@
     itemDetail: document.getElementById("item-detail"),
     detailTitle: document.getElementById("detail-title"),
     detailCloseBtn: document.getElementById("detail-close-btn"),
+    languageCheckMeta: document.getElementById("language-check-meta"),
+    languageExpected: document.getElementById("language-expected"),
+    languageAudio: document.getElementById("language-audio"),
+    languageSubtitles: document.getElementById("language-subtitles"),
+    languageHint: document.getElementById("language-hint"),
+    detailSummaryFields: document.getElementById("detail-summary-fields"),
+    detailTechnical: document.getElementById("detail-technical"),
     detailFields: document.getElementById("detail-fields"),
     recheckBtn: document.getElementById("recheck-btn"),
     forceBtn: document.getElementById("force-btn"),
@@ -230,6 +237,14 @@
       return value ? "true" : "false";
     }
     return String(value);
+  }
+
+  function formatCount(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) {
+      return String(value === null || value === undefined ? "" : value);
+    }
+    return numeric.toLocaleString("en-US");
   }
 
   function formatTime(ms) {
@@ -777,7 +792,7 @@
     dom.filterInstance.value = names.includes(selected) ? selected : "";
   }
 
-  async function loadItems() {
+  function buildItemsParams() {
     const params = new URLSearchParams();
     const instance = dom.filterInstance.value.trim();
     const stateFilter = dom.filterState.value.trim();
@@ -793,27 +808,39 @@
     }
     params.set("limit", String(ITEMS_PAGE_SIZE));
     params.set("offset", String(state.itemsOffset));
+    return params;
+  }
+
+  async function loadItems() {
     const [instancesResult, overviewResult, itemsResult] = await Promise.allSettled([
       api("/api/instances"),
       api("/api/overview"),
-      api(`/api/items?${params.toString()}`),
+      api(`/api/items?${buildItemsParams().toString()}`),
     ]);
     for (const result of [instancesResult, overviewResult]) {
       if (result.status === "rejected" && result.reason && result.reason.status === 401) {
         throw result.reason;
       }
     }
-    if (itemsResult.status === "rejected") {
-      throw itemsResult.reason;
-    }
     if (overviewResult.status === "fulfilled") {
       const overview = overviewResult.value;
       state.effectiveMode = overview && overview.mode === "enforce" ? "enforce" : "dry_run";
     }
+    let data;
     if (instancesResult.status === "fulfilled") {
+      const selectedBefore = dom.filterInstance.value;
       syncFilterInstances(instancesResult.value);
+      if (selectedBefore && dom.filterInstance.value !== selectedBefore) {
+        data = await api(`/api/items?${buildItemsParams().toString()}`);
+      }
     }
-    renderItems(itemsResult.value);
+    if (data === undefined) {
+      if (itemsResult.status === "rejected") {
+        throw itemsResult.reason;
+      }
+      data = itemsResult.value;
+    }
+    renderItems(data);
   }
 
   function renderItems(data) {
@@ -832,10 +859,16 @@
       }
     }
     const total = typeof data.total === "number" ? data.total : items.length;
-    setText(dom.itemsTotal, `Showing ${items.length} of ${total} items`);
+    setText(
+      dom.itemsTotal,
+      `Showing ${formatCount(items.length)} of ${formatCount(total)} items`,
+    );
     const start = items.length === 0 ? 0 : state.itemsOffset + 1;
     const end = state.itemsOffset + items.length;
-    setText(dom.itemsPageInfo, total === 0 ? "0" : `${start}–${end} of ${total}`);
+    setText(
+      dom.itemsPageInfo,
+      total === 0 ? "0" : `${formatCount(start)}–${formatCount(end)} of ${formatCount(total)}`,
+    );
     dom.itemsPrevBtn.disabled = state.itemsOffset <= 0;
     dom.itemsNextBtn.disabled = state.itemsOffset + ITEMS_PAGE_SIZE >= total;
 
@@ -1113,6 +1146,64 @@
     }
   }
 
+  function renderFieldList(node, fields) {
+    const nodes = [];
+    for (const [label, value] of fields) {
+      nodes.push(make("dt", "", label));
+      nodes.push(make("dd", "", formatValue(value)));
+    }
+    node.replaceChildren(...nodes);
+  }
+
+  function renderLanguageChips(node, codes, expected, isExpected) {
+    const list = Array.isArray(codes) ? codes : [];
+    if (list.length === 0) {
+      node.replaceChildren(make("span", "muted", "—"));
+      return;
+    }
+    const expectedSet = new Set(Array.isArray(expected) ? expected : []);
+    const chips = list.map((code) => {
+      const text = code === null || code === undefined ? "" : String(code);
+      const match = !isExpected && expectedSet.has(text);
+      const className = isExpected
+        ? "language-chip expected"
+        : match
+          ? "language-chip match"
+          : "language-chip";
+      return make("span", className, match ? `✓ ${text}` : text);
+    });
+    node.replaceChildren(...chips);
+  }
+
+  function renderDetailLanguage(item) {
+    setText(
+      dom.languageCheckMeta,
+      `Check mode: ${formatValue(item.check_mode)} · Evidence: ${formatValue(item.evidence_source)}`,
+    );
+    const expected = Array.isArray(item.expected) ? item.expected : [];
+    const audio = Array.isArray(item.audio) ? item.audio : [];
+    const subtitles = Array.isArray(item.subtitles) ? item.subtitles : [];
+    renderLanguageChips(dom.languageExpected, expected, [], true);
+    renderLanguageChips(dom.languageAudio, audio, expected, false);
+    renderLanguageChips(dom.languageSubtitles, subtitles, expected, false);
+    if (audio.length === 0 && subtitles.length === 0) {
+      setText(dom.languageHint, "No language evidence recorded. Run Re-check now.");
+      dom.languageHint.classList.remove("hidden");
+    } else {
+      setText(dom.languageHint, "");
+      dom.languageHint.classList.add("hidden");
+    }
+  }
+
+  function renderDetailSummary(item) {
+    renderFieldList(dom.detailSummaryFields, [
+      ["State", `${stateLabel(item.state)} (${item.state})`],
+      ["Verdict", item.verdict],
+      ["Reason", item.reason],
+      ["Updated", formatTime(item.updated_at)],
+    ]);
+  }
+
   function renderDetail(data) {
     const item = data.item;
     if (!item) {
@@ -1121,6 +1212,8 @@
     state.detailKey = item.item_key;
     state.detailItem = item;
     setText(dom.detailTitle, item.title);
+    renderDetailLanguage(item);
+    renderDetailSummary(item);
     renderDetailFields(item);
     renderDetailFiles(Array.isArray(data.files) ? data.files : []);
     renderDetailActions(Array.isArray(data.actions) ? data.actions : []);
@@ -1129,23 +1222,13 @@
   }
 
   function renderDetailFields(item) {
-    const fields = [
+    renderFieldList(dom.detailFields, [
       ["Item key", item.item_key],
       ["Instance", item.instance],
       ["Kind", item.kind],
       ["Media ID", item.media_id],
-      ["Title", item.title],
       ["Episode", item.episode_label],
       ["Path", item.path],
-      ["State", `${stateLabel(item.state)} (${item.state})`],
-      ["Verdict", item.verdict],
-      ["Reason", item.reason],
-      ["Evidence source", item.evidence_source],
-      [
-        "Expected",
-        Array.isArray(item.expected) && item.expected.length > 0 ? item.expected.join(", ") : null,
-      ],
-      ["Check mode", item.check_mode],
       ["Probe retries", item.probe_retries],
       ["Remediation attempts", item.remediation_attempts],
       ["Guard stops", item.guard_stops],
@@ -1157,14 +1240,7 @@
       ],
       ["Cache incomplete", item.cache_incomplete ? "yes" : "no"],
       ["Annotation", item.annotation],
-      ["Updated", formatTime(item.updated_at)],
-    ];
-    const nodes = [];
-    for (const [label, value] of fields) {
-      nodes.push(make("dt", "", label));
-      nodes.push(make("dd", "", formatValue(value)));
-    }
-    dom.detailFields.replaceChildren(...nodes);
+    ]);
   }
 
   function renderDetailFiles(files) {
@@ -1175,7 +1251,16 @@
     const table = document.createElement("table");
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
-    for (const label of ["Fingerprint", "Verdict", "Reason", "Source", "Corroboration", "Time"]) {
+    for (const label of [
+      "Fingerprint",
+      "Verdict",
+      "Reason",
+      "Source",
+      "Audio",
+      "Subtitles",
+      "Corroboration",
+      "Time",
+    ]) {
       headRow.appendChild(make("th", "", label));
     }
     thead.appendChild(headRow);
@@ -1186,6 +1271,8 @@
       row.appendChild(td(file.verdict));
       row.appendChild(td(file.reason));
       row.appendChild(td(file.evidence_source));
+      row.appendChild(td(file.audio));
+      row.appendChild(td(file.subtitles));
       row.appendChild(detailCell(file.corroboration_json));
       row.appendChild(td(formatTime(file.at)));
       tbody.appendChild(row);
@@ -1227,6 +1314,14 @@
     state.selectedItemKey = null;
     dom.itemDetail.classList.add("hidden");
     setText(dom.detailTitle, "Item detail");
+    dom.languageCheckMeta.replaceChildren();
+    dom.languageExpected.replaceChildren();
+    dom.languageAudio.replaceChildren();
+    dom.languageSubtitles.replaceChildren();
+    setText(dom.languageHint, "");
+    dom.languageHint.classList.add("hidden");
+    dom.detailSummaryFields.replaceChildren();
+    dom.detailTechnical.open = false;
     dom.detailFields.replaceChildren();
     dom.detailFiles.replaceChildren();
     dom.detailActions.replaceChildren();

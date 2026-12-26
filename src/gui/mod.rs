@@ -128,6 +128,8 @@ pub struct FileCheckView {
     pub reason: Option<String>,
     pub evidence_source: Option<String>,
     pub corroboration_json: Option<String>,
+    pub audio: Vec<String>,
+    pub subtitles: Vec<String>,
     pub at: i64,
 }
 
@@ -145,6 +147,8 @@ pub struct ItemView {
     pub reason: Option<String>,
     pub evidence_source: Option<String>,
     pub expected: Vec<String>,
+    pub audio: Vec<String>,
+    pub subtitles: Vec<String>,
     pub check_mode: String,
     pub probe_retries: u32,
     pub remediation_attempts: u32,
@@ -252,9 +256,16 @@ fn store_error(rt: &GuiRuntime, error: impl std::fmt::Display) -> ApiError {
     ApiError::internal(&rt.redactor, format!("store error: {error}"))
 }
 
+fn red_languages(raw: &str, field: &str, redactor: &RedactSet) -> Result<Vec<String>, ApiError> {
+    let codes: Vec<String> = serde_json::from_str(raw)
+        .map_err(|error| ApiError::internal(redactor, format!("invalid {field}: {error}")))?;
+    Ok(codes
+        .into_iter()
+        .map(|code| red_string(&code, redactor))
+        .collect())
+}
+
 fn item_view(row: &ItemRow, redactor: &RedactSet) -> Result<ItemView, ApiError> {
-    let expected: Vec<String> = serde_json::from_str(&row.expected_json)
-        .map_err(|error| ApiError::internal(redactor, format!("invalid expected_json: {error}")))?;
     Ok(ItemView {
         item_key: red_string(&row.item_key, redactor),
         instance: red_string(&row.instance, redactor),
@@ -267,10 +278,9 @@ fn item_view(row: &ItemRow, redactor: &RedactSet) -> Result<ItemView, ApiError> 
         verdict: row.verdict.as_ref().map(enum_string),
         reason: row.reason.as_ref().map(enum_string),
         evidence_source: row.evidence_source.as_ref().map(enum_string),
-        expected: expected
-            .into_iter()
-            .map(|code| red_string(&code, redactor))
-            .collect(),
+        expected: red_languages(&row.expected_json, "expected_json", redactor)?,
+        audio: red_languages(&row.audio_json, "audio_json", redactor)?,
+        subtitles: red_languages(&row.subtitles_json, "subtitles_json", redactor)?,
         check_mode: enum_string(&row.check_mode),
         probe_retries: row.probe_retries,
         remediation_attempts: row.remediation_attempts,
@@ -282,15 +292,17 @@ fn item_view(row: &ItemRow, redactor: &RedactSet) -> Result<ItemView, ApiError> 
     })
 }
 
-fn file_check_view(row: &FileCheckRow, redactor: &RedactSet) -> FileCheckView {
-    FileCheckView {
+fn file_check_view(row: &FileCheckRow, redactor: &RedactSet) -> Result<FileCheckView, ApiError> {
+    Ok(FileCheckView {
         file_fingerprint: red_string(&row.file_fingerprint, redactor),
         verdict: row.verdict.as_ref().map(enum_string),
         reason: row.reason.as_ref().map(enum_string),
         evidence_source: row.evidence_source.as_ref().map(enum_string),
         corroboration_json: red_opt(row.corroboration_json.clone(), redactor),
+        audio: red_languages(&row.audio_json, "audio_json", redactor)?,
+        subtitles: red_languages(&row.subtitles_json, "subtitles_json", redactor)?,
         at: row.at,
-    }
+    })
 }
 
 fn action_view(row: &ActionRow, redactor: &RedactSet) -> ActionView {
@@ -606,7 +618,7 @@ async fn item_detail(
     let files: Vec<FileCheckView> = files
         .iter()
         .map(|check| file_check_view(check, &rt.redactor))
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     let actions: Vec<ActionView> = actions
         .iter()
         .map(|action| action_view(action, &rt.redactor))
