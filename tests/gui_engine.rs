@@ -16,6 +16,7 @@ use sonarri18n::engine::{
 use sonarri18n::evidence::{CheckMode, ReasonCode, Verdict};
 use sonarri18n::lang::language_map_from_entries;
 use sonarri18n::lang::ChineseFamily;
+use sonarri18n::library::LibraryQueueOutcome;
 use sonarri18n::live::{load_live_state, LiveOverrides, LiveState};
 use sonarri18n::probe::ProbeService;
 use sonarri18n::redact::RedactSet;
@@ -28,6 +29,18 @@ use std::sync::{Arc, Mutex, RwLock};
 
 const NOW: i64 = 1_700_000_000_000;
 const JPN_AUDIO: &str = r#"{"streams":[{"codec_type":"audio","tags":{"language":"jpn"}}]}"#;
+const MULTI_LANGUAGE_PROBE: &str = r#"{"streams":[
+  {"codec_type":"audio","tags":{"language":"eng"}},
+  {"codec_type":"subtitle","tags":{"language":"deu"}},
+  {"codec_type":"audio","tags":{"language":"jpn"}},
+  {"codec_type":"subtitle","tags":{"language":"eng"}},
+  {"codec_type":"audio","tags":{"language":"eng"}},
+  {"codec_type":"subtitle","tags":{"language":"jpn"}},
+  {"codec_type":"audio","tags":{"language":"fra"}},
+  {"codec_type":"subtitle","tags":{"language":"eng"}},
+  {"codec_type":"subtitle","disposition":{"forced":1},"tags":{"language":"spa"}}
+]}"#;
+const EMPTY_PROBE: &str = r#"{"streams":[]}"#;
 
 #[derive(Default)]
 struct ArrState {
@@ -229,6 +242,14 @@ struct Rig {
 
 impl Rig {
     async fn new(mode: EngineMode, tweak: impl FnOnce(&mut Config)) -> Rig {
+        Self::with_probe_body(JPN_AUDIO, mode, tweak).await
+    }
+
+    async fn with_probe_body(
+        probe_body: &str,
+        mode: EngineMode,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let media_dir = dir.path().join("media");
         std::fs::create_dir_all(&media_dir).unwrap();
@@ -255,7 +276,7 @@ impl Rig {
         tweak(&mut cfg);
 
         let script =
-            common::write_ffprobe_script(dir.path(), &common::ffprobe_json_body(JPN_AUDIO));
+            common::write_ffprobe_script(dir.path(), &common::ffprobe_json_body(probe_body));
         let probe = Arc::new(
             ProbeService::new(&cfg.probe, &cfg.language, &cfg.path_map, Some(script)).unwrap(),
         );
@@ -788,6 +809,137 @@ async fn accept_persists_actual_audio_and_subtitles_and_file_check() {
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].audio_json, "[\"ja\"]");
     assert_eq!(checks[0].subtitles_json, "[]");
+}
+
+#[tokio::test]
+async fn accept_persists_multiple_audio_and_subtitle_codes_in_stream_order() {
+    let rig = Rig::with_probe_body(MULTI_LANGUAGE_PROBE, EngineMode::DryRun, |_| {}).await;
+    let p = rig.payload(7, &[1], "dl-1");
+    let item = rig.accept(&p, NOW).await;
+    assert_eq!(item.audio_json, r#"["en","ja","fr"]"#);
+    assert_eq!(item.subtitles_json, r#"["de","en","ja"]"#);
+    let audio: Vec<String> = serde_json::from_str(&item.audio_json).unwrap();
+    let subtitles: Vec<String> = serde_json::from_str(&item.subtitles_json).unwrap();
+    assert_eq!(audio, vec!["en", "ja", "fr"]);
+    assert_eq!(subtitles, vec!["de", "en", "ja"]);
+    let checks = rig.store.list_file_checks(item.pk).await.unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].audio_json, item.audio_json);
+    assert_eq!(checks[0].subtitles_json, item.subtitles_json);
+}
+
+#[tokio::test]
+async fn new_file_identity_clears_stale_language_evidence() {
+    let rig = Rig::with_probe_body(EMPTY_PROBE, EngineMode::DryRun, |_| {}).await;
+    let p = rig.payload(7, &[1], "dl-1");
+    let mut row = rig.accept(&p, NOW).await;
+    row.audio_json = r#"["ja","fr"]"#.to_string();
+    row.subtitles_json = r#"["en","de"]"#.to_string();
+    rig.save(&row).await;
+
+    let mut changed = rig.payload(7, &[1], "dl-2");
+    changed.path = Some("/media/show2.mkv".to_string());
+    changed.size = Some(9);
+    let row = rig.accept(&changed, NOW + 10).await;
+    assert_eq!(row.audio_json, "[]");
+    assert_eq!(row.subtitles_json, "[]");
+    let checks = rig.store.list_file_checks(row.pk).await.unwrap();
+    assert_eq!(checks.len(), 2);
+    let new_check = checks
+        .iter()
+        .find(|check| Some(check.file_fingerprint.as_str()) == row.file_fingerprint.as_deref())
+        .unwrap();
+    assert_eq!(new_check.audio_json, "[]");
+    assert_eq!(new_check.subtitles_json, "[]");
+}
+
+#[tokio::test]
+async fn manual_skip_and_no_expected_language_clear_stale_language_evidence() {
+    let rig = Rig::new(EngineMode::DryRun, |_| {}).await;
+
+    // Manual skip: no download_id on a non-library-scan row.
+    let p_manual = rig.payload(8, &[2], "dl-manual");
+    let mut row = rig.accept(&p_manual, NOW).await;
+    row.download_id = None;
+    row.state = ItemState::Pending;
+    row.file_fingerprint = Some("L|manual-fp".to_string());
+    row.audio_json = r#"["ja","fr"]"#.to_string();
+    row.subtitles_json = r#"["en","de"]"#.to_string();
+    rig.save(&row).await;
+    rig.engine
+        .process_item(&p_manual.item_key, NOW + 10)
+        .await
+        .unwrap();
+    let row = rig.item(&p_manual.item_key).await;
+    assert_eq!(row.state, ItemState::DoneManual);
+    assert_eq!(row.verdict, Some(Verdict::SkippedManual));
+    assert_eq!(row.reason, Some(ReasonCode::ManualImport));
+    assert_eq!(row.audio_json, "[]");
+    assert_eq!(row.subtitles_json, "[]");
+    let checks = rig.store.list_file_checks(row.pk).await.unwrap();
+    let check = checks
+        .iter()
+        .find(|check| check.file_fingerprint == "L|manual-fp")
+        .unwrap();
+    assert_eq!(check.audio_json, "[]");
+    assert_eq!(check.subtitles_json, "[]");
+
+    // No expected language: derivation rank 9 exits before probing.
+    let p_none = rig.payload(9, &[3], "dl-none");
+    let mut row = rig.accept(&p_none, NOW).await;
+    row.expected_json = "[]".to_string();
+    row.state = ItemState::Pending;
+    row.file_fingerprint = Some("L|no-expected-fp".to_string());
+    row.audio_json = r#"["ja"]"#.to_string();
+    row.subtitles_json = r#"["en"]"#.to_string();
+    rig.save(&row).await;
+    rig.engine
+        .process_item(&p_none.item_key, NOW + 10)
+        .await
+        .unwrap();
+    let row = rig.item(&p_none.item_key).await;
+    assert_eq!(row.state, ItemState::DoneUnknown);
+    assert_eq!(row.verdict, Some(Verdict::Unknown));
+    assert_eq!(row.reason, Some(ReasonCode::NoExpectedLanguage));
+    assert_eq!(row.audio_json, "[]");
+    assert_eq!(row.subtitles_json, "[]");
+    let checks = rig.store.list_file_checks(row.pk).await.unwrap();
+    let check = checks
+        .iter()
+        .find(|check| check.file_fingerprint == "L|no-expected-fp")
+        .unwrap();
+    assert_eq!(check.audio_json, "[]");
+    assert_eq!(check.subtitles_json, "[]");
+}
+
+#[tokio::test]
+async fn library_revive_clears_stale_language_evidence() {
+    let rig = Rig::new(EngineMode::DryRun, |_| {}).await;
+    let p = rig.payload(10, &[4], "dl-1");
+    let mut row = rig.accept(&p, NOW).await;
+    row.state = ItemState::DoneManual;
+    row.audio_json = r#"["ja"]"#.to_string();
+    row.subtitles_json = r#"["en"]"#.to_string();
+    rig.save(&row).await;
+    let checks_before = rig.store.list_file_checks(row.pk).await.unwrap().len();
+
+    let library = rig.payload(10, &[4], "");
+    assert_eq!(
+        rig.engine
+            .queue_library_file(&library, NOW + 10)
+            .await
+            .unwrap(),
+        LibraryQueueOutcome::Revived
+    );
+    let row = rig.item(&p.item_key).await;
+    assert_eq!(row.state, ItemState::Pending);
+    assert_eq!(row.audio_json, "[]");
+    assert_eq!(row.subtitles_json, "[]");
+    // Revive resets the row without recording a new file check.
+    assert_eq!(
+        rig.store.list_file_checks(row.pk).await.unwrap().len(),
+        checks_before
+    );
 }
 
 #[tokio::test]

@@ -699,6 +699,20 @@ fn item_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ItemRow, StoreError> {
     })
 }
 
+/// Extracts `(table, column)` from one 0005 `ALTER TABLE ... ADD COLUMN` line.
+fn migration_0005_column(statement: &str) -> Result<(&str, &str), StoreError> {
+    let statement = statement.trim_end_matches(';').trim();
+    let (table, column_def) = statement
+        .strip_prefix("ALTER TABLE ")
+        .and_then(|rest| rest.split_once(" ADD COLUMN "))
+        .ok_or_else(|| invalid(format!("unexpected 0005 migration statement: {statement}")))?;
+    let (column, _) = column_def
+        .trim_start()
+        .split_once(' ')
+        .ok_or_else(|| invalid(format!("unexpected 0005 migration statement: {statement}")))?;
+    Ok((table.trim(), column.trim()))
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: SqlitePool,
@@ -739,28 +753,25 @@ impl Store {
             .execute(&pool)
             .await?;
         // Migration 0005 (language evidence): ALTER TABLE is not repeatable,
-        // so apply it only when any of its four columns is absent.
-        let mut has_language_evidence = true;
-        for (table, column) in [
-            ("items", "audio_json"),
-            ("items", "subtitles_json"),
-            ("file_checks", "audio_json"),
-            ("file_checks", "subtitles_json"),
-        ] {
+        // so check each column independently and add only the missing ones.
+        // `BEGIN IMMEDIATE` takes the write lock before the checks, so
+        // concurrent opens serialize and re-check inside the same transaction.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        for statement in include_str!("../migrations/0005_language_evidence.sql")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let (table, column) = migration_0005_column(statement)?;
             let columns: Vec<String> =
                 sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}')"))
-                    .fetch_all(&pool)
+                    .fetch_all(&mut *tx)
                     .await?;
             if !columns.iter().any(|name| name == column) {
-                has_language_evidence = false;
-                break;
+                sqlx::query(statement).execute(&mut *tx).await?;
             }
         }
-        if !has_language_evidence {
-            sqlx::raw_sql(include_str!("../migrations/0005_language_evidence.sql"))
-                .execute(&pool)
-                .await?;
-        }
+        tx.commit().await?;
         Ok(Store { pool })
     }
 

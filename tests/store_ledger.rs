@@ -45,6 +45,58 @@ async fn raw_pool(path: &Path) -> sqlx::SqlitePool {
     sqlx::SqlitePool::connect(&url).await.unwrap()
 }
 
+/// Builds a pre-0005 ledger (0001, 0003, 0004) with an old item and check.
+/// 0001 already includes `cache_incomplete`, so 0002 is not applied here.
+async fn create_pre_0005_db(path: &Path) {
+    std::fs::write(path, b"").unwrap();
+    let pool = raw_pool(path).await;
+    for sql in [
+        include_str!("../migrations/0001_init.sql"),
+        include_str!("../migrations/0003_gui.sql"),
+        include_str!("../migrations/0004_instances.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO items (item_key, instance, kind, media_id, title, \
+         expected_json, check_mode, state, first_seen_at, updated_at) \
+         VALUES ('old-key','sonarr-main','sonarr',1,'Old Show','[\"en\"]','any','DonePass',1,1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO file_checks (file_fingerprint, item_pk, verdict, reason, \
+         evidence_source, corroboration_json, at) \
+         VALUES ('L|old-fp',1,'Pass','ok','probe',NULL,2)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
+async fn assert_language_columns(path: &Path) {
+    let raw = raw_pool(path).await;
+    for (table, column) in [
+        ("items", "audio_json"),
+        ("items", "subtitles_json"),
+        ("file_checks", "audio_json"),
+        ("file_checks", "subtitles_json"),
+    ] {
+        let columns: Vec<String> =
+            sqlx::query_scalar(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                .fetch_all(&raw)
+                .await
+                .unwrap();
+        assert!(
+            columns.iter().any(|name| name == column),
+            "missing column {table}.{column}"
+        );
+    }
+    raw.close().await;
+}
+
 #[tokio::test]
 async fn schema_round_trip_and_exact_predicates() {
     let dir = tempfile::tempdir().unwrap();
@@ -809,6 +861,62 @@ async fn language_evidence_round_trip_and_migration() {
         );
     }
     raw.close().await;
+}
+
+#[tokio::test]
+async fn language_evidence_migrates_pre_0005_ledger_with_old_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    create_pre_0005_db(&path).await;
+
+    let store = Store::open(&path).await.unwrap();
+    assert_language_columns(&path).await;
+    let row = store.get_item("old-key").await.unwrap().unwrap();
+    assert_eq!(row.audio_json, "[]");
+    assert_eq!(row.subtitles_json, "[]");
+    let checks = store.list_file_checks(row.pk).await.unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].audio_json, "[]");
+    assert_eq!(checks[0].subtitles_json, "[]");
+    drop(store);
+
+    // Reopening the migrated ledger stays idempotent.
+    let reopened = Store::open(&path).await.unwrap();
+    let row = reopened.get_item("old-key").await.unwrap().unwrap();
+    assert_eq!(row.audio_json, "[]");
+    assert_eq!(row.subtitles_json, "[]");
+    let checks = reopened.list_file_checks(row.pk).await.unwrap();
+    assert_eq!(checks[0].audio_json, "[]");
+    assert_eq!(checks[0].subtitles_json, "[]");
+}
+
+#[tokio::test]
+async fn language_evidence_migration_handles_partial_schema_and_concurrent_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.db");
+    create_pre_0005_db(&path).await;
+    // Simulate an interrupted 0005 migration: two of four columns present.
+    let pool = raw_pool(&path).await;
+    sqlx::raw_sql(
+        "ALTER TABLE items ADD COLUMN audio_json TEXT NOT NULL DEFAULT '[]'; \
+         ALTER TABLE file_checks ADD COLUMN subtitles_json TEXT NOT NULL DEFAULT '[]';",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let (first, second) = tokio::join!(Store::open(&path), Store::open(&path));
+    first.unwrap().ping().await.unwrap();
+    second.unwrap().ping().await.unwrap();
+    assert_language_columns(&path).await;
+    let reopened = Store::open(&path).await.unwrap();
+    let row = reopened.get_item("old-key").await.unwrap().unwrap();
+    assert_eq!(row.audio_json, "[]");
+    assert_eq!(row.subtitles_json, "[]");
+    let checks = reopened.list_file_checks(row.pk).await.unwrap();
+    assert_eq!(checks[0].audio_json, "[]");
+    assert_eq!(checks[0].subtitles_json, "[]");
 }
 
 #[tokio::test]
