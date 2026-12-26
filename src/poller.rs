@@ -345,7 +345,7 @@ impl Poller {
                     let count = found.records.len();
                     cumulative += count;
                     let total = found.total_records as usize;
-                    let crossed_cutoff = found.records.last().is_some_and(&at_or_before_cutoff);
+                    let crossed_cutoff = found.records.last().is_some_and(at_or_before_cutoff);
                     records.extend(found.records);
                     if count < PAGE_SIZE as usize || crossed_cutoff {
                         break;
