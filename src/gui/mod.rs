@@ -35,7 +35,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::Notify;
 
@@ -45,6 +45,7 @@ const GUI_JS: &str = include_str!("assets/gui.js");
 const LOGO_WEBP: &[u8] = include_bytes!("assets/logo.webp");
 const RECENT_ACTIONS_LIMIT: u32 = 20;
 const ACTIONS_DEFAULT_LIMIT: u32 = 100;
+const BULK_ITEMS_MAX: usize = 100;
 
 #[derive(Default)]
 pub struct LibraryScanRuntime {
@@ -92,6 +93,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/auth/logout", post(logout))
         .route("/api/overview", get(overview))
         .route("/api/items", get(list_items))
+        .route("/api/items/bulk/recheck", post(bulk_recheck_items))
+        .route(
+            "/api/items/bulk/force-remediate",
+            post(bulk_force_remediate_items),
+        )
         .route("/api/items/{item_key}", get(item_detail))
         .route("/api/items/{item_key}/recheck", post(recheck_item))
         .route(
@@ -1610,12 +1616,12 @@ async fn test_instance(
     Ok(Json(result))
 }
 
-async fn item_action_response(
+async fn item_action_payload(
     state: &AppState,
     rt: &GuiRuntime,
     item_key: &str,
     result: ProcessResult,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Value, ApiError> {
     // Dispatch each trigger once. The engine transaction already wrote the
     // notify_log dedup row; dispatch only sends the outbound HTTP request
     // (same contract as the webhook and poller paths).
@@ -1651,10 +1657,21 @@ async fn item_action_response(
             })
         })
         .collect();
-    Ok(Json(json!({
+    Ok(json!({
         "item": item_view(&row, &rt.redactor)?,
         "notifications": notifications,
-    })))
+    }))
+}
+
+async fn item_action_response(
+    state: &AppState,
+    rt: &GuiRuntime,
+    item_key: &str,
+    result: ProcessResult,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        item_action_payload(state, rt, item_key, result).await?,
+    ))
 }
 
 async fn recheck_item(
@@ -1685,6 +1702,141 @@ async fn force_remediate_item(
         .await
         .map_err(|error| engine_error(&rt, error))?;
     item_action_response(&state, &rt, &item_key, result).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkItemsBody {
+    item_keys: Vec<String>,
+}
+
+fn validate_bulk_item_keys(rt: &GuiRuntime, keys: Vec<String>) -> Result<Vec<String>, ApiError> {
+    if keys.is_empty() {
+        return Err(bad_request(rt, "item_keys must not be empty"));
+    }
+    if keys.len() > BULK_ITEMS_MAX {
+        return Err(bad_request(rt, "too many item_keys"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(keys.len());
+    for key in keys {
+        if key.is_empty() {
+            return Err(bad_request(rt, "item_key must not be empty"));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(bad_request(rt, "duplicate item_key"));
+        }
+        ordered.push(key);
+    }
+    Ok(ordered)
+}
+
+fn item_result_json(
+    item_key: String,
+    status: u16,
+    error: Option<String>,
+    message: Option<String>,
+    payload: Option<Value>,
+) -> Value {
+    let (item, notifications) = match payload {
+        Some(payload) => (payload["item"].clone(), payload["notifications"].clone()),
+        None => (Value::Null, json!([])),
+    };
+    json!({
+        "item_key": item_key,
+        "status": status,
+        "error": error,
+        "message": message,
+        "item": item,
+        "notifications": notifications,
+    })
+}
+
+async fn bulk_recheck_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<BulkItemsBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let Json(body) = body.map_err(|_| bad_request(&rt, "invalid request body"))?;
+    let keys = validate_bulk_item_keys(&rt, body.item_keys)?;
+    let now = now_ms();
+    let mut results = Vec::with_capacity(keys.len());
+    for key in keys {
+        let item_key = red_string(&key, &rt.redactor);
+        let result = match state.engine.gui_recheck(&key, now).await {
+            Ok(result) => match item_action_payload(&state, &rt, &key, result).await {
+                Ok(payload) => item_result_json(item_key, 200, None, None, Some(payload)),
+                Err(api) => item_result_json(
+                    item_key,
+                    api.status.as_u16(),
+                    Some(api.code),
+                    Some(api.message),
+                    None,
+                ),
+            },
+            Err(error) => {
+                let api = engine_error(&rt, error);
+                item_result_json(
+                    item_key,
+                    api.status.as_u16(),
+                    Some(api.code),
+                    Some(api.message),
+                    None,
+                )
+            }
+        };
+        results.push(result);
+    }
+    Ok(Json(json!({"results": results})))
+}
+
+async fn bulk_force_remediate_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<BulkItemsBody>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let Json(body) = body.map_err(|_| bad_request(&rt, "invalid request body"))?;
+    let keys = validate_bulk_item_keys(&rt, body.item_keys)?;
+    if state.engine.effective_mode() != EngineMode::Enforce {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "dry_run_active",
+            "dry run is active",
+        ));
+    }
+    let now = now_ms();
+    let mut results = Vec::with_capacity(keys.len());
+    for key in keys {
+        let item_key = red_string(&key, &rt.redactor);
+        let result = match state.engine.gui_force_remediate(&key, now).await {
+            Ok(result) => match item_action_payload(&state, &rt, &key, result).await {
+                Ok(payload) => item_result_json(item_key, 200, None, None, Some(payload)),
+                Err(api) => item_result_json(
+                    item_key,
+                    api.status.as_u16(),
+                    Some(api.code),
+                    Some(api.message),
+                    None,
+                ),
+            },
+            Err(error) => {
+                let api = engine_error(&rt, error);
+                item_result_json(
+                    item_key,
+                    api.status.as_u16(),
+                    Some(api.code),
+                    Some(api.message),
+                    None,
+                )
+            }
+        };
+        results.push(result);
+    }
+    Ok(Json(json!({"results": results})))
 }
 
 #[derive(Deserialize)]
