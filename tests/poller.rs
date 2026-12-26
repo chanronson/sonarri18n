@@ -1760,3 +1760,79 @@ async fn poller_sweep_force_import_error_does_not_fail_sweep() {
         "calls: {calls:?}"
     );
 }
+
+#[tokio::test]
+async fn sweep_stops_history_paging_after_crossing_cursor() {
+    let env = Env::new(ENG_AUDIO, false, vec![sonarr_instance()]).await;
+    env.store
+        .set_meta(
+            "last_poll_cursor.sonarr-main",
+            r#"{"date":"2023-11-14T01:00:00Z","id":50}"#,
+            NOW,
+        )
+        .await
+        .unwrap();
+    let page1: Vec<HistoryRecord> = (1..=100)
+        .map(|id| {
+            let mut record = grab_record(1000 + id);
+            record.date = "2023-11-14T02:00:00Z".to_string();
+            record
+        })
+        .collect();
+    let mut page2: Vec<HistoryRecord> = (1..=99)
+        .map(|id| {
+            let mut record = grab_record(2000 + id);
+            record.date = "2023-11-14T02:30:00Z".to_string();
+            record
+        })
+        .collect();
+    let mut older = grab_record(3000);
+    older.date = "2023-11-14T00:30:00Z".to_string();
+    page2.push(older);
+    env.client.set_history_page(history_page(1, 999_999, page1));
+    env.client.set_history_page(history_page(2, 999_999, page2));
+    env.client.set_history_page(history_page(
+        3,
+        999_999,
+        (1..=100).map(grab_record).collect(),
+    ));
+
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert!(report.failed_instances.is_empty(), "{:?}", report.errors);
+    let pages: Vec<u32> = env.client.history_calls().iter().map(|q| q.page).collect();
+    assert_eq!(pages, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn sweep_stops_history_paging_after_crossing_lookback() {
+    let env = Env::new(ENG_AUDIO, false, vec![sonarr_instance()]).await;
+    let page1: Vec<HistoryRecord> = (1..=100)
+        .map(|id| {
+            let mut record = grab_record(1000 + id);
+            record.date = "2023-11-14T21:00:00Z".to_string();
+            record
+        })
+        .collect();
+    let mut page2: Vec<HistoryRecord> = (1..=99)
+        .map(|id| {
+            let mut record = grab_record(2000 + id);
+            record.date = "2023-11-14T20:00:00Z".to_string();
+            record
+        })
+        .collect();
+    let mut older = grab_record(3000);
+    older.date = "2023-11-12T00:00:00Z".to_string();
+    page2.push(older);
+    env.client.set_history_page(history_page(1, 999_999, page1));
+    env.client.set_history_page(history_page(2, 999_999, page2));
+    env.client.set_history_page(history_page(
+        3,
+        999_999,
+        (1..=100).map(grab_record).collect(),
+    ));
+
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert!(report.failed_instances.is_empty(), "{:?}", report.errors);
+    let pages: Vec<u32> = env.client.history_calls().iter().map(|q| q.page).collect();
+    assert_eq!(pages, vec![1, 2]);
+}

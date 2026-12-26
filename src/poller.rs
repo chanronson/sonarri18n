@@ -323,6 +323,13 @@ impl Poller {
         // and fail with a typed error without advancing the cursor.
         const PAGE_SIZE: u32 = 100;
         const MAX_PAGES: u32 = 1000;
+        let at_or_before_cutoff = |record: &HistoryRecord| match &cursor {
+            Some(cursor) => {
+                record.date.as_str() < cursor.date.as_str()
+                    || (record.date.as_str() == cursor.date.as_str() && record.id <= cursor.id)
+            }
+            None => record.date.as_str() < since.as_str(),
+        };
         let mut records: Vec<HistoryRecord> = Vec::new();
         let mut cumulative: usize = 0;
         let mut page: u32 = 1;
@@ -338,8 +345,9 @@ impl Poller {
                     let count = found.records.len();
                     cumulative += count;
                     let total = found.total_records as usize;
+                    let crossed_cutoff = found.records.last().is_some_and(&at_or_before_cutoff);
                     records.extend(found.records);
-                    if count < PAGE_SIZE as usize {
+                    if count < PAGE_SIZE as usize || crossed_cutoff {
                         break;
                     }
                     if total > 0 && total != u32::MAX as usize && cumulative >= total {
@@ -369,7 +377,10 @@ impl Poller {
                         || (r.date.as_str() == cursor.date.as_str() && r.id > cursor.id)
                 })
                 .collect(),
-            None => records,
+            None => records
+                .into_iter()
+                .filter(|r| r.date.as_str() >= since.as_str())
+                .collect(),
         };
 
         let mut ingested = 0usize;

@@ -1885,10 +1885,13 @@ Retention: no automatic purge in v1 (ledger stays small); documented.
   (default 24 h), then set `first_run_done`.
 - **Pagination:** `GET /api/v3/history?since=<cursor>&page=<n>&pageSize=100`,
   increment `page` until returned `records` is empty (or `totalRecords`
-  reached). One **sweep** = all pages fetched; records are processed
-  **oldest-first** (sort by `date` ascending client-side, tiebreak `id`
-  ascending). Filter client-side by cursor `(date, id)` and
-  `downloadId` (server filters UNVERIFIED §20).
+  reached). Stop paging once a full page crosses the cursor `(date, id)`
+  or the initial lookback cutoff; *arr history is newest-first, and
+  servers may ignore `since` (server filters UNVERIFIED §20). One
+  **sweep** = pages fetched; records are processed **oldest-first**
+  (sort by `date` ascending client-side, tiebreak `id` ascending).
+  Filter client-side by cursor `(date, id)`, initial lookback cutoff,
+  and `downloadId`.
 - **Consumed history record fields (§12):** `id`, `downloadId`, `date`,
   `eventType`, `sourceTitle`, `seriesId`/`movieId`, `episodeId`/
   `episodeFileId` (Sonarr), `movieFileId` (Radarr). **Ingest ONLY
