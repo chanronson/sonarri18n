@@ -594,6 +594,8 @@ A later webhook or history ingest may refresh the row through the normal path.
 The poller skips per-sweep file reconciliation for `library_scan` rows.
 This keeps large scans from making one *arr read per file on every sweep.
 A later `Scan library` compares file identity and revives changed files.
+A later `Scan library` refreshes expected languages and check mode for `Pending` `library_scan` rows.
+It does not reset state, retry counters, or schedules.
 The app does not scan automatically.
 Click `Scan library` to run a scan on demand.
 If the poller is not running, queued rows stay `Pending` until a later poll sweep.

@@ -1793,6 +1793,21 @@ impl Engine {
                 "item missing after library insert".to_string(),
             ));
         };
+        if existing.state == ItemState::Pending
+            && existing.annotation.as_deref() == Some(LIBRARY_SCAN_ANNOTATION)
+        {
+            self.store
+                .update_pending_library_derivation(
+                    &existing.item_key,
+                    existing.updated_at,
+                    &seed.expected_json,
+                    seed.check_mode,
+                    seed.cache_incomplete,
+                    now_ms,
+                )
+                .await?;
+            return Ok(LibraryQueueOutcome::Unchanged);
+        }
         if matches!(
             existing.state,
             ItemState::Pending | ItemState::InProgress | ItemState::WaitingAction

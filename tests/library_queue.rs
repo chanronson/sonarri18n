@@ -1,7 +1,7 @@
 mod common;
 
 use common::{ffprobe_json_body, write_ffprobe_script, FakeArrClient};
-use sonarri18n::arr::ArrClient;
+use sonarri18n::arr::{ArrClient, LanguageRef};
 use sonarri18n::config::{Config, InstanceConfig, InstanceKind};
 use sonarri18n::engine::{DownloadPayload, Engine};
 use sonarri18n::evidence::{CheckMode, EvidenceSource, ReasonCode, Verdict};
@@ -37,6 +37,10 @@ struct Env {
 
 impl Env {
     async fn new(script_body: Option<&str>) -> Env {
+        Self::new_with(script_body, |_| {}).await
+    }
+
+    async fn new_with(script_body: Option<&str>, tweak: impl FnOnce(&mut Config)) -> Env {
         let dir = tempfile::tempdir().unwrap();
         let media_dir = dir.path().join("media");
         std::fs::create_dir_all(&media_dir).unwrap();
@@ -47,6 +51,7 @@ impl Env {
             media_dir.to_string_lossy().into_owned(),
         );
         cfg.instances.push(instance());
+        tweak(&mut cfg);
         let ffprobe = match script_body {
             Some(body) => write_ffprobe_script(dir.path(), &ffprobe_json_body(body)),
             None => dir.path().join("missing-ffprobe"),
@@ -454,4 +459,83 @@ async fn queue_new_item_with_download_id_keeps_annotation() {
         .unwrap();
     assert_eq!(row.download_id.as_deref(), Some("dl-new"));
     assert_eq!(row.annotation, None);
+}
+
+#[tokio::test]
+async fn queue_refreshes_pending_library_scan_expected_languages() {
+    let env = Env::new_with(None, |cfg| {
+        cfg.language.use_original_language_fallback = true;
+    })
+    .await;
+    let path = "/library/show.mkv";
+    let fp = fingerprint(path, 100, 1_700_000_000);
+    let mut seed = seed(7, &[3, 4], path, &fp, ItemState::Pending);
+    seed.annotation = Some("library_scan".to_string());
+    seed.download_id = None;
+    seed.history_id = None;
+    seed.verdict = None;
+    seed.reason = None;
+    seed.evidence_source = None;
+    seed.next_action_at = None;
+    let mut row = env.store.upsert_item(&seed, NOW).await.unwrap();
+    row.probe_retries = 2;
+    row.next_action_at = Some(NOW + 5_000);
+    env.store.save_item(&row, NOW).await.unwrap();
+
+    let mut payload = payload(path);
+    payload.original_language = Some(LanguageRef::Name("Japanese".to_string()));
+    let outcome = env
+        .engine
+        .queue_library_file(&payload, NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(outcome, LibraryQueueOutcome::Unchanged);
+
+    let row = env
+        .store
+        .get_item(&payload.item_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, ItemState::Pending);
+    assert_eq!(row.expected_json, r#"["ja"]"#);
+    assert_eq!(row.check_mode, CheckMode::Any);
+    assert_eq!(row.probe_retries, 2);
+    assert_eq!(row.next_action_at, Some(NOW + 5_000));
+    assert_eq!(row.annotation.as_deref(), Some("library_scan"));
+    assert_eq!(row.updated_at, NOW + 1);
+}
+
+#[tokio::test]
+async fn queue_does_not_refresh_pending_non_library_rows() {
+    let env = Env::new_with(None, |cfg| {
+        cfg.language.use_original_language_fallback = true;
+    })
+    .await;
+    let path = "/library/show.mkv";
+    let fp = fingerprint(path, 100, 1_700_000_000);
+    let mut seed = seed(7, &[3, 4], path, &fp, ItemState::Pending);
+    seed.annotation = None;
+    seed.verdict = None;
+    seed.reason = None;
+    seed.evidence_source = None;
+    seed.next_action_at = None;
+    env.store.upsert_item(&seed, NOW).await.unwrap();
+
+    let mut payload = payload(path);
+    payload.original_language = Some(LanguageRef::Name("Japanese".to_string()));
+    let outcome = env
+        .engine
+        .queue_library_file(&payload, NOW + 1)
+        .await
+        .unwrap();
+    assert_eq!(outcome, LibraryQueueOutcome::Unchanged);
+    let row = env
+        .store
+        .get_item(&payload.item_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.expected_json, r#"["en"]"#);
+    assert_eq!(row.updated_at, NOW);
 }

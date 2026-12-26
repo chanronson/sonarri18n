@@ -171,7 +171,8 @@ For each mapped file:
 |---|---|---|
 | None | n/a | Insert `Pending`; count `created`. |
 | Any `InProgress` lease, active or expired | any | Leave unchanged; count `unchanged`. |
-| `Pending` or `WaitingAction` | any | Leave unchanged; count `unchanged`. |
+| `Pending` with `library_scan` annotation | any | Refresh expected languages and check mode; keep state and counters; count `unchanged`. |
+| Other `Pending` or `WaitingAction` | any | Leave unchanged; count `unchanged`. |
 | `DonePass` | yes | Leave unchanged; count `unchanged`. |
 | Terminal other than `DonePass` | yes | Revive to `Pending`; count `revived`. |
 | Any non-busy row | no | Install new file identity and revive to `Pending`; count `revived`. |

@@ -895,6 +895,33 @@ impl Store {
         Ok(true)
     }
 
+    /// Refreshes derivation fields for a `Pending` library-scan row.
+    /// Preserves state, retry counters, schedules, and lease fields.
+    pub async fn update_pending_library_derivation(
+        &self,
+        item_key: &str,
+        expected_updated_at: i64,
+        expected_json: &str,
+        check_mode: CheckMode,
+        cache_incomplete: bool,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE items SET expected_json=?, check_mode=?, cache_incomplete=?, updated_at=? \
+             WHERE item_key=? AND updated_at=? AND state='Pending' \
+             AND annotation='library_scan'",
+        )
+        .bind(expected_json)
+        .bind(enum_text(&Some(check_mode)).unwrap_or_default())
+        .bind(cache_incomplete as i64)
+        .bind(now_ms)
+        .bind(item_key)
+        .bind(expected_updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn upsert_item(&self, seed: &ItemSeed, now_ms: i64) -> Result<ItemRow, StoreError> {
         sqlx::query(
             "INSERT INTO items (item_key, instance, kind, media_id, title, episode_label, \
