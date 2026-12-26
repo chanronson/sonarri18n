@@ -411,3 +411,36 @@ fn web_gui_spec_points_to_instances_spec() {
         );
     }
 }
+
+#[test]
+fn readme_documents_gui_item_bulk_actions() {
+    let text = readme();
+    let required: &[&str] = &[
+        // Dropdown filters on the Items tab.
+        "dropdown filters",
+        "All instances",
+        "All states",
+        "All verdicts",
+        // Current-page selection.
+        "current page",
+        "selected count",
+        // Bulk actions and their mode rules.
+        "Bulk Re-check now",
+        "Bulk Force remediation",
+        "enforce mode only",
+        "explicit confirmation",
+        "per-item results",
+        // Busy items, request limit, and no bulk delete.
+        "409 item_busy",
+        "100 item keys",
+        "No bulk delete",
+        // Bulk API routes and response fields.
+        "POST /api/items/bulk/recheck",
+        "POST /api/items/bulk/force-remediate",
+        "results",
+        "notifications",
+    ];
+    for needle in required {
+        assert!(text.contains(needle), "README.md must contain {needle:?}");
+    }
+}
