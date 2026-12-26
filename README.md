@@ -290,6 +290,66 @@ Enable the *arr recycle bin before you use the delete control.
 Without a recycle bin, deletion is permanent.
 The delete dialog repeats this recycle-bin requirement.
 
+### Items filters and bulk actions
+
+The Items tab uses dropdown filters for instance, state, and verdict.
+The `filter-instance` dropdown lists `All instances` plus the configured instance names.
+The Items tab refreshes the instance list from `GET /api/instances`.
+The `filter-state` dropdown lists `All states` plus the exact stored state values.
+The `filter-verdict` dropdown lists `All verdicts` plus `Pass`, `Fail`, `Unknown`, and `SkippedManual`.
+Filter query parameters and server filtering stay unchanged.
+
+The Items table has a checkbox column and a select-all checkbox `items-select-all`.
+Checkboxes select items on the current page only.
+The visible selected count is `items-selected-count` and shows `<N> selected`.
+Selection clears on filter submit, filter reset, previous page, and next page.
+The 5-second refresh removes selected keys that are not on the current page.
+A checkbox click does not open item detail.
+
+- **Bulk Re-check now:** runs Re-check now for the selected items. It works in `dry_run` and `enforce`.
+- **Bulk Force remediation:** runs Force remediation for the selected items. It is enforce mode only. The UI asks for explicit confirmation with `window.confirm` before it sends the request.
+- No bulk delete control exists. Bulk delete through *arr is not available.
+
+The bulk buttons are disabled when no item is selected, during a bulk request, and during a detail action.
+`bulk-force-btn` is disabled unless the effective mode is `enforce`.
+`bulk-force-hint` explains the enforce requirement in `dry_run`.
+The UI sends only keys selected on the current page.
+
+The Items tab shows per-item results in a table after a bulk action.
+Each result row shows the item title and key, the status, the result code, and the detail text.
+Result rows stay in request order.
+A busy item returns a per-item `409 item_busy` result.
+A busy item is skipped and does not fail the whole request or block other items.
+The server returns per-item results, never one combined pass/fail result.
+After completion, selection clears, the item list refreshes, and an open detail panel refreshes.
+The result table uses only safe DOM methods for server data.
+
+### Bulk item HTTP API
+
+Both bulk routes require a valid session cookie and the `X-CSRF-Token` header:
+
+- `POST /api/items/bulk/recheck`
+- `POST /api/items/bulk/force-remediate`
+
+The request body has only `item_keys`:
+
+```json
+{"item_keys":["key-1","key-2"]}
+```
+
+Validation returns `400 bad_request` with a redacted message when `item_keys` is empty, has more than 100 item keys, has an empty key, has a duplicate key, or the body has invalid JSON or extra fields.
+The limit is 100 item keys per request.
+
+`POST /api/items/bulk/force-remediate` returns top-level `409 dry_run_active` when the effective mode is not `enforce`, and it processes no item.
+The engine checks the effective mode again for each item.
+
+A successful response has `200` and a `results` array.
+Each result has the exact keys `item_key`, `status`, `error`, `message`, `item`, and `notifications`.
+On item success, `status` is `200`, `error` and `message` are `null`, `item` is the post-action `ItemView`, and `notifications` uses the `NotifyView` shape.
+On a per-item error, `status` is the HTTP status number, `error` is `not_found`, `item_busy`, `dry_run_active`, `no_file_id`, or `internal`, and `message` is the redacted message.
+On a per-item error, `item` is `null` and `notifications` is `[]`.
+Successful item actions dispatch notifications with the same contract as the single-item handlers.
+
 ### GUI instances
 
 The SQLite database is the source of truth for instances.

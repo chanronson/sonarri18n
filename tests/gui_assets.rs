@@ -430,3 +430,101 @@ fn action_response_refresh_only_when_item_still_selected() {
         "action responses must not bypass the selection guard"
     );
 }
+
+#[test]
+fn index_has_dropdown_filters_and_bulk_controls() {
+    let html = asset("index.html");
+    for needle in [
+        "<select id=\"filter-instance\"",
+        "<select id=\"filter-state\"",
+        "<select id=\"filter-verdict\"",
+        "All instances",
+        "All states",
+        "All verdicts",
+        "value=\"Pass\"",
+        "value=\"Fail\"",
+        "value=\"Unknown\"",
+        "value=\"SkippedManual\"",
+        "Pending",
+        "InProgress",
+        "WaitingAction",
+        "DonePass",
+        "DoneUnknown",
+        "DoneExhausted",
+        "DoneManual",
+        "DoneGone",
+        "WouldRemediate",
+        "id=\"items-select-all\"",
+        "aria-label=\"Select all items on this page\"",
+        "id=\"items-selected-count\"",
+        "id=\"bulk-recheck-btn\"",
+        "id=\"bulk-force-btn\"",
+        "id=\"bulk-force-hint\"",
+        "id=\"bulk-notice\"",
+        "id=\"bulk-results\"",
+        "id=\"bulk-results-tbody\"",
+    ] {
+        assert!(
+            html.contains(needle),
+            "index.html must contain dropdown filter or bulk control {needle:?}"
+        );
+    }
+    assert!(
+        !html.contains("bulk-delete"),
+        "index.html must not contain bulk-delete"
+    );
+    assert!(
+        !html.to_ascii_lowercase().contains("delete selected"),
+        "index.html must not offer Delete selected"
+    );
+}
+
+#[test]
+fn js_implements_page_selection_and_bulk_actions() {
+    let js = asset("gui.js");
+    for needle in [
+        "/api/items/bulk/recheck",
+        "/api/items/bulk/force-remediate",
+        "/api/instances",
+        "selectedItemKeys",
+        "pageItems",
+        "effectiveMode",
+        "bulkBusy",
+        "bulkTitles",
+        "window.confirm",
+        "item_keys: keys",
+        "state.effectiveMode !== \"enforce\"",
+        "items-selected-count",
+        "bulk-results-tbody",
+        "notificationSummary",
+        "refreshDetailIfSelected",
+    ] {
+        assert!(
+            js.contains(needle),
+            "gui.js must implement page selection or bulk action behavior: {needle:?}"
+        );
+    }
+    assert!(
+        !js.contains("innerHTML"),
+        "gui.js must not contain the string innerHTML"
+    );
+    assert!(
+        !js.contains("bulk-delete"),
+        "gui.js must not contain bulk-delete"
+    );
+    assert!(
+        !js.to_ascii_lowercase().contains("delete selected"),
+        "gui.js must not offer delete selected"
+    );
+}
+
+#[test]
+fn css_has_bulk_toolbar_styles() {
+    let css = asset("gui.css");
+    for needle in [".bulk-bar", ".bulk-results", ".checkbox-cell"] {
+        assert!(
+            css.contains(needle),
+            "gui.css must contain bulk toolbar style {needle:?}"
+        );
+    }
+}

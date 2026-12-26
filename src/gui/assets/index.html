@@ -139,13 +139,32 @@
       <section id="tab-items" class="tab-panel hidden" data-panel="items">
         <form id="items-filter-form" class="filters">
           <label>Instance
-            <input id="filter-instance" type="text" placeholder="sonarr-main">
+            <select id="filter-instance">
+              <option value="">All instances</option>
+            </select>
           </label>
           <label>State
-            <input id="filter-state" type="text" placeholder="DonePass">
+            <select id="filter-state">
+              <option value="">All states</option>
+              <option value="Pending">Pending</option>
+              <option value="InProgress">InProgress</option>
+              <option value="WaitingAction">WaitingAction</option>
+              <option value="DonePass">DonePass</option>
+              <option value="DoneUnknown">DoneUnknown</option>
+              <option value="DoneExhausted">DoneExhausted</option>
+              <option value="DoneManual">DoneManual</option>
+              <option value="DoneGone">DoneGone</option>
+              <option value="WouldRemediate">WouldRemediate</option>
+            </select>
           </label>
           <label>Verdict
-            <input id="filter-verdict" type="text" placeholder="Pass">
+            <select id="filter-verdict">
+              <option value="">All verdicts</option>
+              <option value="Pass">Pass</option>
+              <option value="Fail">Fail</option>
+              <option value="Unknown">Unknown</option>
+              <option value="SkippedManual">SkippedManual</option>
+            </select>
           </label>
           <button type="submit">Filter</button>
           <button type="button" id="filter-reset-btn">Reset</button>
@@ -158,10 +177,18 @@
             <button type="button" id="items-next-btn">Next</button>
           </div>
         </div>
+        <div id="bulk-bar" class="bulk-bar">
+          <span id="items-selected-count" class="muted">0 selected</span>
+          <button type="button" id="bulk-recheck-btn" disabled>Bulk Re-check now</button>
+          <button type="button" id="bulk-force-btn" disabled>Bulk Force remediation</button>
+          <span id="bulk-force-hint" class="muted"></span>
+        </div>
+        <p id="bulk-notice" class="notice" role="status"></p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
+                <th class="checkbox-cell"><input id="items-select-all" type="checkbox" aria-label="Select all items on this page"></th>
                 <th>Title</th>
                 <th>Episode</th>
                 <th>Instance</th>
@@ -175,6 +202,22 @@
             <tbody id="items-tbody"></tbody>
           </table>
         </div>
+        <section id="bulk-results" class="bulk-results hidden">
+          <h3>Bulk action results</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Item</th>
+                  <th>Status</th>
+                  <th>Result</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="bulk-results-tbody"></tbody>
+            </table>
+          </div>
+        </section>
 
         <section id="item-detail" class="detail hidden">
           <div class="detail-header">

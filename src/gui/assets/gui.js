@@ -68,7 +68,15 @@
     itemsPrevBtn: document.getElementById("items-prev-btn"),
     itemsNextBtn: document.getElementById("items-next-btn"),
     itemsPageInfo: document.getElementById("items-page-info"),
+    itemsSelectAll: document.getElementById("items-select-all"),
+    itemsSelectedCount: document.getElementById("items-selected-count"),
     itemsTbody: document.getElementById("items-tbody"),
+    bulkRecheckBtn: document.getElementById("bulk-recheck-btn"),
+    bulkForceBtn: document.getElementById("bulk-force-btn"),
+    bulkForceHint: document.getElementById("bulk-force-hint"),
+    bulkNotice: document.getElementById("bulk-notice"),
+    bulkResults: document.getElementById("bulk-results"),
+    bulkResultsTbody: document.getElementById("bulk-results-tbody"),
     itemDetail: document.getElementById("item-detail"),
     detailTitle: document.getElementById("detail-title"),
     detailCloseBtn: document.getElementById("detail-close-btn"),
@@ -165,6 +173,12 @@
     editingInstanceName: null,
     pendingDeleteInstance: null,
     itemsOffset: 0,
+    selectedItemKeys: new Set(),
+    pageItems: [],
+    filterInstanceSignature: null,
+    effectiveMode: "dry_run",
+    bulkBusy: false,
+    bulkTitles: {},
     refreshTimer: null,
     refreshing: false,
     actionBusy: false,
@@ -303,7 +317,17 @@
     state.detailRequestId += 1;
     state.pendingDeleteKey = null;
     state.itemsOffset = 0;
+    state.selectedItemKeys.clear();
+    state.pageItems = [];
+    state.filterInstanceSignature = null;
+    state.effectiveMode = "dry_run";
+    state.bulkBusy = false;
+    state.bulkTitles = {};
     state.actionBusy = false;
+    setText(dom.bulkNotice, "");
+    dom.bulkResults.classList.add("hidden");
+    dom.bulkResultsTbody.replaceChildren();
+    syncSelectionUi();
     dom.appView.classList.add("hidden");
     dom.loginView.classList.remove("hidden");
     setText(dom.loginError, message || "");
@@ -727,6 +751,32 @@
     setText(dom.instanceDeleteDialogError, "");
   }
 
+  function syncFilterInstances(data) {
+    const instances = Array.isArray(data && data.instances) ? data.instances : [];
+    const names = instances
+      .map((instance) => instance && instance.name)
+      .filter((name) => typeof name === "string" && name.length > 0);
+    const signature = JSON.stringify(names);
+    const selected = dom.filterInstance.value;
+    if (signature === state.filterInstanceSignature) {
+      if (selected && !names.includes(selected)) {
+        dom.filterInstance.value = "";
+      }
+      return;
+    }
+    const allOption = make("option", "", "All instances");
+    allOption.value = "";
+    const options = [allOption];
+    for (const name of names) {
+      const option = make("option", "", name);
+      option.value = name;
+      options.push(option);
+    }
+    dom.filterInstance.replaceChildren(...options);
+    state.filterInstanceSignature = signature;
+    dom.filterInstance.value = names.includes(selected) ? selected : "";
+  }
+
   async function loadItems() {
     const params = new URLSearchParams();
     const instance = dom.filterInstance.value.trim();
@@ -743,12 +793,44 @@
     }
     params.set("limit", String(ITEMS_PAGE_SIZE));
     params.set("offset", String(state.itemsOffset));
-    const data = await api(`/api/items?${params.toString()}`);
-    renderItems(data);
+    const [instancesResult, overviewResult, itemsResult] = await Promise.allSettled([
+      api("/api/instances"),
+      api("/api/overview"),
+      api(`/api/items?${params.toString()}`),
+    ]);
+    for (const result of [instancesResult, overviewResult]) {
+      if (result.status === "rejected" && result.reason && result.reason.status === 401) {
+        throw result.reason;
+      }
+    }
+    if (itemsResult.status === "rejected") {
+      throw itemsResult.reason;
+    }
+    if (overviewResult.status === "fulfilled") {
+      const overview = overviewResult.value;
+      state.effectiveMode = overview && overview.mode === "enforce" ? "enforce" : "dry_run";
+    }
+    if (instancesResult.status === "fulfilled") {
+      syncFilterInstances(instancesResult.value);
+    }
+    renderItems(itemsResult.value);
   }
 
   function renderItems(data) {
     const items = Array.isArray(data.items) ? data.items : [];
+    state.pageItems = items;
+    state.bulkTitles = {};
+    for (const item of items) {
+      if (item && typeof item.item_key === "string") {
+        state.bulkTitles[item.item_key] = item.title || item.item_key;
+      }
+    }
+    const pageKeys = new Set(items.map((item) => item.item_key));
+    for (const key of Array.from(state.selectedItemKeys)) {
+      if (!pageKeys.has(key)) {
+        state.selectedItemKeys.delete(key);
+      }
+    }
     const total = typeof data.total === "number" ? data.total : items.length;
     setText(dom.itemsTotal, `Showing ${items.length} of ${total} items`);
     const start = items.length === 0 ? 0 : state.itemsOffset + 1;
@@ -758,7 +840,8 @@
     dom.itemsNextBtn.disabled = state.itemsOffset + ITEMS_PAGE_SIZE >= total;
 
     if (items.length === 0) {
-      emptyTable(dom.itemsTbody, 8, "No items match the filter.");
+      emptyTable(dom.itemsTbody, 9, "No items match the filter.");
+      syncSelectionUi();
       return;
     }
     const rows = items.map((item) => {
@@ -769,6 +852,31 @@
       }
       row.dataset.itemKey = item.item_key;
       row.tabIndex = 0;
+      const checkboxCell = document.createElement("td");
+      checkboxCell.className = "checkbox-cell";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = state.selectedItemKeys.has(item.item_key);
+      checkbox.setAttribute(
+        "aria-label",
+        `Select ${item.title || item.item_key} for bulk actions`,
+      );
+      checkbox.addEventListener("click", (event) => {
+        event.stopPropagation();
+      });
+      checkbox.addEventListener("keydown", (event) => {
+        event.stopPropagation();
+      });
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          state.selectedItemKeys.add(item.item_key);
+        } else {
+          state.selectedItemKeys.delete(item.item_key);
+        }
+        syncSelectionUi();
+      });
+      checkboxCell.appendChild(checkbox);
+      row.appendChild(checkboxCell);
       row.appendChild(td(item.title));
       row.appendChild(td(item.episode_label));
       row.appendChild(td(item.instance));
@@ -782,6 +890,9 @@
       };
       row.addEventListener("click", open);
       row.addEventListener("keydown", (event) => {
+        if (event.target !== row) {
+          return;
+        }
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           open();
@@ -790,6 +901,161 @@
       return row;
     });
     dom.itemsTbody.replaceChildren(...rows);
+    syncSelectionUi();
+  }
+
+  function clearPageSelection() {
+    state.selectedItemKeys.clear();
+    syncSelectionUi();
+  }
+
+  function syncSelectionUi() {
+    const pageKeys = state.pageItems.map((item) => item.item_key);
+    let selectedOnPage = 0;
+    for (const key of pageKeys) {
+      if (state.selectedItemKeys.has(key)) {
+        selectedOnPage += 1;
+      }
+    }
+    const checkboxes = dom.itemsTbody.querySelectorAll(
+      "tr[data-item-key] input[type=\"checkbox\"]",
+    );
+    for (const checkbox of checkboxes) {
+      const row = checkbox.closest("tr");
+      checkbox.checked = Boolean(row && state.selectedItemKeys.has(row.dataset.itemKey));
+      checkbox.disabled = state.bulkBusy || state.actionBusy;
+    }
+    dom.itemsSelectAll.checked = pageKeys.length > 0 && selectedOnPage === pageKeys.length;
+    dom.itemsSelectAll.indeterminate = selectedOnPage > 0 && selectedOnPage < pageKeys.length;
+    dom.itemsSelectAll.disabled = pageKeys.length === 0 || state.bulkBusy || state.actionBusy;
+    setText(dom.itemsSelectedCount, `${selectedOnPage} selected`);
+    const disabled = selectedOnPage === 0 || state.bulkBusy || state.actionBusy;
+    dom.bulkRecheckBtn.disabled = disabled;
+    const enforce = state.effectiveMode === "enforce";
+    dom.bulkForceBtn.disabled = disabled || !enforce;
+    setText(
+      dom.bulkForceHint,
+      enforce ? "" : "Bulk Force remediation requires enforce mode.",
+    );
+  }
+
+  function renderBulkResults(results) {
+    if (results.length === 0) {
+      dom.bulkResults.classList.add("hidden");
+      dom.bulkResultsTbody.replaceChildren();
+      return;
+    }
+    const rows = results.map((result) => {
+      const row = document.createElement("tr");
+      const title = state.bulkTitles[result.item_key] || result.item_key;
+      const itemCell = document.createElement("td");
+      itemCell.appendChild(make("div", "", title));
+      itemCell.appendChild(make("div", "muted", result.item_key));
+      row.appendChild(itemCell);
+      const statusText =
+        result.status === 200 ? "200" : `${result.status} ${result.error || "error"}`;
+      row.appendChild(td(statusText));
+      row.appendChild(td(result.status === 200 ? "ok" : "failed"));
+      const notifications = Array.isArray(result.notifications) ? result.notifications : [];
+      const detail =
+        notifications.length > 0
+          ? notificationSummary("", notifications)
+          : result.message || "";
+      row.appendChild(td(detail || "—"));
+      return row;
+    });
+    dom.bulkResultsTbody.replaceChildren(...rows);
+    dom.bulkResults.classList.remove("hidden");
+  }
+
+  async function refreshAfterBulk() {
+    try {
+      await loadItems();
+      if (state.selectedItemKey) {
+        await refreshDetailIfSelected(state.selectedItemKey);
+      }
+    } catch (error) {
+      if (error.status !== 401) {
+        showError(error.message || "Refresh failed");
+      }
+    }
+  }
+
+  async function runBulkAction(kind) {
+    if (state.bulkBusy || state.actionBusy) {
+      return;
+    }
+    const keys = state.pageItems
+      .map((item) => item.item_key)
+      .filter((key) => state.selectedItemKeys.has(key));
+    if (keys.length === 0) {
+      setText(dom.bulkNotice, "Select at least one item on this page.");
+      syncSelectionUi();
+      return;
+    }
+    if (kind === "force" && state.effectiveMode !== "enforce") {
+      setText(dom.bulkNotice, "Bulk Force remediation requires enforce mode.");
+      syncSelectionUi();
+      return;
+    }
+    const isForce = kind === "force";
+    const confirmed = isForce
+      ? window.confirm(
+          `Force remediation for ${keys.length} selected item${keys.length === 1 ? "" : "s"}? Guards, attempt caps, and the 100 item key limit still apply.`,
+        )
+      : true;
+    if (!confirmed) {
+      return;
+    }
+    clearBanner();
+    state.bulkBusy = true;
+    setText(
+      dom.bulkNotice,
+      isForce
+        ? `Running bulk force remediation for ${keys.length} items...`
+        : `Running bulk re-check for ${keys.length} items...`,
+    );
+    syncSelectionUi();
+    const path = isForce
+      ? "/api/items/bulk/force-remediate"
+      : "/api/items/bulk/recheck";
+    const actionName = isForce ? "Bulk Force remediation" : "Bulk Re-check now";
+    try {
+      let data;
+      try {
+        data = await api(path, {
+          method: "POST",
+          body: { item_keys: keys },
+        });
+      } catch (error) {
+        if (error.status === 401) {
+          return;
+        }
+        const message = error.message || "Bulk action failed";
+        setText(dom.bulkNotice, message);
+        showError(message);
+        state.selectedItemKeys.clear();
+        await refreshAfterBulk();
+        return;
+      }
+      const results = Array.isArray(data && data.results) ? data.results : [];
+      renderBulkResults(results);
+      const failed = results.filter((result) => result.status !== 200).length;
+      const notifications = results.reduce(
+        (total, result) =>
+          total + (Array.isArray(result.notifications) ? result.notifications.length : 0),
+        0,
+      );
+      setText(
+        dom.bulkNotice,
+        `${actionName} complete: ${results.length} results, ${failed} failed, ${notifications} notifications.`,
+      );
+      state.selectedItemKeys.clear();
+      await refreshAfterBulk();
+    } finally {
+      state.bulkBusy = false;
+      syncSelectionUi();
+    }
   }
 
   function updateSelectedRow() {
@@ -972,6 +1238,7 @@
     dom.recheckBtn.disabled = busy;
     dom.forceBtn.disabled = busy;
     dom.deleteBtn.disabled = busy;
+    syncSelectionUi();
   }
 
   function setItemBusy(busy) {
@@ -980,8 +1247,9 @@
   }
 
   function notificationSummary(prefix, notifications) {
+    const lead = prefix ? `${prefix} ` : "";
     if (!Array.isArray(notifications) || notifications.length === 0) {
-      return `${prefix} No notifications.`;
+      return `${lead}No notifications.`;
     }
     const parts = notifications.map((entry) => {
       const actions =
@@ -991,7 +1259,7 @@
       const reason = entry.reason ? ` (${entry.reason})` : "";
       return `${entry.event}: ${entry.state}${reason}${actions}`;
     });
-    return `${prefix} ${parts.join("; ")}`;
+    return `${lead}${parts.join("; ")}`;
   }
 
   function openDeleteDialog(itemKey, title) {
@@ -1559,6 +1827,7 @@
     dom.itemsFilterForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       state.itemsOffset = 0;
+      clearPageSelection();
       clearBanner();
       await refreshActiveView(true);
     });
@@ -1568,6 +1837,7 @@
       dom.filterState.value = "";
       dom.filterVerdict.value = "";
       state.itemsOffset = 0;
+      clearPageSelection();
       clearBanner();
       await refreshActiveView(true);
     });
@@ -1577,14 +1847,40 @@
         return;
       }
       state.itemsOffset = Math.max(0, state.itemsOffset - ITEMS_PAGE_SIZE);
+      clearPageSelection();
       clearBanner();
       await refreshActiveView(true);
     });
 
     dom.itemsNextBtn.addEventListener("click", async () => {
       state.itemsOffset += ITEMS_PAGE_SIZE;
+      clearPageSelection();
       clearBanner();
       await refreshActiveView(true);
+    });
+
+    dom.itemsSelectAll.addEventListener("change", () => {
+      if (state.bulkBusy || state.actionBusy) {
+        syncSelectionUi();
+        return;
+      }
+      const selectAll = dom.itemsSelectAll.checked;
+      for (const item of state.pageItems) {
+        if (selectAll) {
+          state.selectedItemKeys.add(item.item_key);
+        } else {
+          state.selectedItemKeys.delete(item.item_key);
+        }
+      }
+      syncSelectionUi();
+    });
+
+    dom.bulkRecheckBtn.addEventListener("click", () => {
+      void runBulkAction("recheck");
+    });
+
+    dom.bulkForceBtn.addEventListener("click", () => {
+      void runBulkAction("force");
     });
 
     dom.detailCloseBtn.addEventListener("click", () => {
