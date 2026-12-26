@@ -161,7 +161,11 @@ fn filename_tokens_use_anchor_and_whole_segments() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn outcome_matrix_and_precedence_are_exact() {
+    let _log_lock = TRACING_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let media_dir = dir.path().join("media");
     std::fs::create_dir(&media_dir).unwrap();
