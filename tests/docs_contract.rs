@@ -444,3 +444,33 @@ fn readme_documents_gui_item_bulk_actions() {
         assert!(text.contains(needle), "README.md must contain {needle:?}");
     }
 }
+
+#[test]
+fn readme_documents_gui_language_evidence() {
+    let text = readme();
+    let required: &[&str] = &[
+        // Language check card and item detail layout.
+        "Language check",
+        "Expected",
+        "Audio",
+        "Subtitles",
+        "Check mode",
+        "Technical details",
+        // Actual probed language evidence and old-row behavior.
+        "actual probed audio and subtitle languages",
+        "old ledger rows",
+        "Re-check now",
+        // Items tab cleanups.
+        "friendly state labels",
+        "thousands separators",
+        // API fields.
+        "file_checks",
+        "audio",
+        "subtitles",
+        "ItemView",
+        "FileCheckView",
+    ];
+    for needle in required {
+        assert!(text.contains(needle), "README.md must contain {needle:?}");
+    }
+}
