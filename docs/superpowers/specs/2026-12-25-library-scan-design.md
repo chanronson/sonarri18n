@@ -223,6 +223,10 @@ sweep processes due `Pending` rows through `Engine::process_item`.
   health wrapper, so the triggered sweep can run after an earlier backoff.
 - If the poller is not running or polling is disabled without a trigger
   consumer, rows stay `Pending` until a later trigger or poll sweep.
+- Per-sweep file reconciliation skips rows whose annotation is
+  `library_scan`. This prevents one or two *arr reads per scanned file on
+  every poll sweep. A later scan compares the file fingerprint and revives
+  changed files.
 - Scans and sweeps may overlap. Scan never resets an `InProgress` or
   `WaitingAction` row. Its update re-checks the busy condition in the write
   transaction. Two scans are idempotent: both converge on the same row

@@ -591,6 +591,9 @@ A mismatch becomes `WouldRemediate` with intent actions.
 The scan sets annotation `library_scan` on scanned items without a `download_id`.
 This annotation lets the normal probe run instead of marking the file `DoneManual`.
 A later webhook or history ingest may refresh the row through the normal path.
+The poller skips per-sweep file reconciliation for `library_scan` rows.
+This keeps large scans from making one *arr read per file on every sweep.
+A later `Scan library` compares file identity and revives changed files.
 The app does not scan automatically.
 Click `Scan library` to run a scan on demand.
 If the poller is not running, queued rows stay `Pending` until a later poll sweep.

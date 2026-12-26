@@ -795,3 +795,22 @@ async fn cache_incomplete_column_survives_reopen_and_migrates_old_ledger() {
             .cache_incomplete
     );
 }
+
+#[tokio::test]
+async fn library_scan_rows_skip_poller_reconciliation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("ledger.db")).await.unwrap();
+    let now = 1_700_000_000_000;
+    let mut scanned = seed("scan-key", 1, ItemState::Pending);
+    scanned.annotation = Some("library_scan".to_string());
+    store.upsert_item(&scanned, now).await.unwrap();
+    store
+        .upsert_item(&seed("normal-key", 2, ItemState::Pending), now)
+        .await
+        .unwrap();
+
+    let recon = store.list_reconciliation_item_keys(now + 1).await.unwrap();
+    assert_eq!(recon, vec!["normal-key".to_string()]);
+    let due = store.list_due_item_keys(now + 1).await.unwrap();
+    assert_eq!(due, vec!["scan-key".to_string(), "normal-key".to_string()]);
+}

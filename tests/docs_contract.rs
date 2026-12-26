@@ -165,6 +165,7 @@ fn readme_documents_library_scan() {
         "`GET /api/v3/movie`",
         "`GET /api/v3/moviefile?movieId=<id>`",
         "`library_scan`",
+        "skips per-sweep file reconciliation for `library_scan` rows",
         "`DonePass`",
         "`dry_run` makes no mutating",
         "`enforce` runs the normal remediation",

@@ -1107,6 +1107,7 @@ impl Store {
     ) -> Result<Vec<String>, StoreError> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT item_key FROM items WHERE state != 'DoneManual' \
+             AND (annotation IS NULL OR annotation != 'library_scan') \
              AND (lease_owner IS NULL OR lease_expires_at < ?) ORDER BY pk",
         )
         .bind(now_ms)
