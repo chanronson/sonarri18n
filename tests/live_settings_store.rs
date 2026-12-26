@@ -336,6 +336,7 @@ fn effective_config_overlays_sections_and_mode_override() {
     settings.notify.url = "https://hooks.example/new".to_string();
     settings.notify.timeout_secs = 30;
     settings.force_import.enabled = false;
+    settings.force_import.enforce = true;
     settings.hydra = Some(valid_hydra());
 
     let mut live = LiveState {

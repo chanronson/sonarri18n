@@ -722,15 +722,21 @@ fn gui_unknown_key_rejected() {
 #[test]
 fn force_import_defaults_enabled() {
     assert!(ForceImportConfig::default().enabled);
+    assert!(!ForceImportConfig::default().enforce);
 
     let (_d, env) = env_with_minimal(&[("SONARR_API_KEY", "a")]);
     let cfg = load_config_with_env(&env).unwrap();
     assert!(cfg.force_import.enabled);
+    assert!(!cfg.force_import.enforce);
 
-    let body = format!("{}\n[force_import]\nenabled = false\n", minimal_toml());
+    let body = format!(
+        "{}\n[force_import]\nenabled = false\nenforce = true\n",
+        minimal_toml()
+    );
     let (_d, env) = env_with_config(&body, &[("SONARR_API_KEY", "a")]);
     let cfg = load_config_with_env(&env).unwrap();
     assert!(!cfg.force_import.enabled);
+    assert!(cfg.force_import.enforce);
 }
 
 #[test]

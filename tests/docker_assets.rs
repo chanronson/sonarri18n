@@ -250,6 +250,7 @@ fn docker_assets_match_runtime_contract() {
     assert!(config.hydra.is_none());
     assert!(config.gui.enabled);
     assert!(config.force_import.enabled);
+    assert!(!config.force_import.enforce);
 
     // .env.example documents all keys and allows empty NZBHYDRA_API_KEY.
     let env_example = asset(".env.example");

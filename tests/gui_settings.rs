@@ -501,7 +501,7 @@ async fn settings_put_persists_and_get_roundtrips_all_sections() {
         "url": "https://hooks.example.test/notify",
         "timeout_secs": 7
     });
-    body["force_import"] = json!({"enabled": false});
+    body["force_import"] = json!({"enabled": false, "enforce": true});
     body["hydra"] = hydra_input(false, "http://ignored.example", Value::Null);
 
     let response = put_settings(base, &token, &csrf, body).await;
@@ -570,6 +570,7 @@ async fn settings_put_persists_and_get_roundtrips_all_sections() {
     );
     assert_eq!(stored_settings.notify.timeout_secs, 7);
     assert!(!stored_settings.force_import.enabled);
+    assert!(stored_settings.force_import.enforce);
     assert!(stored_settings.hydra.is_none());
 
     assert_eq!(body["path_map"]["/tv"], "/media/tv");
@@ -592,6 +593,7 @@ async fn settings_put_persists_and_get_roundtrips_all_sections() {
     assert_eq!(body["notify"]["url"], "https://hooks.example.test/notify");
     assert_eq!(body["notify"]["timeout_secs"], 7);
     assert_eq!(body["force_import"]["enabled"], false);
+    assert_eq!(body["force_import"]["enforce"], true);
     assert_eq!(body["server"]["webhook_token_set"], true);
     assert_eq!(
         body["server"]["webhook_path_template"],

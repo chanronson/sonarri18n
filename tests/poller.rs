@@ -1718,6 +1718,37 @@ async fn poller_sweep_force_import_dry_run_has_no_mutations() {
 }
 
 #[tokio::test]
+async fn poller_force_import_enforce_toggle_mutates_while_engine_dry_run() {
+    let env = Env::new_with(ENG_AUDIO, false, vec![sonarr_instance()], |cfg| {
+        cfg.engine.mode = EngineMode::DryRun;
+        cfg.force_import.enforce = true;
+    })
+    .await;
+    env.client.set_force_queue(vec![stuck_sonarr_item()]);
+    env.client.set_manual_import_candidates(
+        "/downloads/Stuck.Show.S01E01",
+        vec![sonarr_manual_candidate()],
+    );
+    env.client.set_history_page(history_page(1, 0, vec![]));
+
+    let report = env.poller.sweep_once(NOW).await.unwrap();
+    assert!(report.failed_instances.is_empty(), "{report:?}");
+    let calls = env.client.force_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call, ForceCall::Scan { .. })),
+        "force import must mutate with the toggle on: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call, ForceCall::ManualImport { .. })),
+        "force import must manual-import with the toggle on: {calls:?}"
+    );
+}
+
+#[tokio::test]
 async fn poller_sweep_skips_force_import_when_disabled() {
     let env = Env::new_with(ENG_AUDIO, false, vec![sonarr_instance()], |cfg| {
         cfg.force_import.enabled = false;

@@ -93,6 +93,7 @@ fn index_has_settings_tab_and_fields() {
         "settings-polling-interval",
         "settings-polling-lookback",
         "settings-force-import-enabled",
+        "settings-force-import-enforce",
         "settings-notify-url",
         "settings-notify-timeout",
         "settings-hydra-enabled",

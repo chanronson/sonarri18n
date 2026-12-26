@@ -160,8 +160,11 @@ The GUI never changes `server.host`, `server.port`, or GUI credentials.
 
 - `force_import.enabled` defaults to `true`.
 - With `force_import.enabled = false`, the poller skips force import.
-- Force import uses the live effective engine mode.
-- `dry_run` makes no mutating calls.
+- `force_import.enforce` defaults to `false`.
+- With `force_import.enforce = true`, force import runs queue mutations even when `engine.mode = "dry_run"`.
+- This keeps the language engine in `dry_run`.
+- Force import otherwise uses the live effective engine mode.
+- `dry_run` makes no mutating calls when `force_import.enforce = false`.
 - `enforce` runs the queue mutations.
 
 ### GUI
@@ -551,9 +554,12 @@ A scan command error logs a warning.
 Force import continues with manual import lookup after a scan error.
 
 Force import follows the live effective engine mode.
-`dry_run` calls read APIs and logs planned actions.
-`dry_run` makes no delete, scan command, or manual import call.
+With `force_import.enforce = true`, force import mutates even when the engine mode is `dry_run`.
+The language engine stays in `dry_run` in that case.
+`dry_run` calls read APIs and logs planned actions when `force_import.enforce = false`.
+`dry_run` makes no delete, scan command, or manual import call when `force_import.enforce = false`.
 `enforce` runs the delete, scan command, and manual import calls.
+The Settings tab has a `Force import mutations in dry-run` checkbox for this setting.
 Force import sends no notification.
 It writes logs only.
 It runs once per poll sweep per instance.

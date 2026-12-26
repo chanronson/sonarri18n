@@ -133,6 +133,7 @@
     settingsPollingInterval: document.getElementById("settings-polling-interval"),
     settingsPollingLookback: document.getElementById("settings-polling-lookback"),
     settingsForceImportEnabled: document.getElementById("settings-force-import-enabled"),
+    settingsForceImportEnforce: document.getElementById("settings-force-import-enforce"),
     settingsNotifyUrl: document.getElementById("settings-notify-url"),
     settingsNotifyTimeout: document.getElementById("settings-notify-timeout"),
     settingsHydraEnabled: document.getElementById("settings-hydra-enabled"),
@@ -1262,9 +1263,10 @@
     dom.settingsRemediationHydra.checked = Boolean(remediation.hydra_fallback);
 
     dom.settingsPollingEnabled.checked = Boolean(polling.enabled);
+    dom.settingsForceImportEnabled.checked = Boolean(forceImport.enabled);
+    dom.settingsForceImportEnforce.checked = Boolean(forceImport.enforce);
     setInputNumber(dom.settingsPollingInterval, polling.interval_secs);
     setInputNumber(dom.settingsPollingLookback, polling.initial_lookback_hours);
-    dom.settingsForceImportEnabled.checked = Boolean(forceImport.enabled);
 
     dom.settingsNotifyUrl.value = notify.url || "";
     setInputNumber(dom.settingsNotifyTimeout, notify.timeout_secs);
@@ -1403,6 +1405,7 @@
         notify,
         force_import: {
           enabled: dom.settingsForceImportEnabled.checked,
+          enforce: dom.settingsForceImportEnforce.checked,
         },
         hydra: {
           enabled: dom.settingsHydraEnabled.checked,

@@ -233,11 +233,15 @@ impl Default for NotifyConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct ForceImportConfig {
     pub enabled: bool,
+    pub enforce: bool,
 }
 
 impl Default for ForceImportConfig {
     fn default() -> Self {
-        ForceImportConfig { enabled: true }
+        ForceImportConfig {
+            enabled: true,
+            enforce: false,
+        }
     }
 }
 

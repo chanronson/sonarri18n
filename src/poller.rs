@@ -175,7 +175,8 @@ impl Poller {
                     .await;
             }
             if effective.force_import.enabled {
-                let enforce = self.engine.effective_mode() == EngineMode::Enforce;
+                let enforce = self.engine.effective_mode() == EngineMode::Enforce
+                    || effective.force_import.enforce;
                 if let Err(error) = self
                     .force_import
                     .process_instance(&instance, &client, enforce)

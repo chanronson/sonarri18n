@@ -34,9 +34,12 @@ download folder has no files. Send no Slack or outbound webhook messages.
   the queue item with `removeFromClient=true` and `blocklist=false`.
 - G8. Run at most once per queue item per mode; track handled queue IDs in
   memory and prune entries when the item leaves the queue.
-- G9. Respect `engine.mode`. `enforce` mutates. `dry_run` still calls
-  read APIs, logs planned actions, and makes zero mutating calls.
-- G10. Add `[force_import] enabled` (default `true`). When false, skip.
+- G9. Respect `engine.mode` by default. `enforce` mutates. `dry_run`
+  still calls read APIs, logs planned actions, and makes zero mutating
+  calls. With `force_import.enforce = true`, force import mutates even
+  when the engine mode is `dry_run`; the language engine stays `dry_run`.
+- G10. Add `[force_import] enabled` (default `true`) and `enforce`
+  (default `false`). When `enabled` is false, skip.
 
 ## 3. Non-goals
 
@@ -60,6 +63,7 @@ download folder has no files. Send no Slack or outbound webhook messages.
 ```toml
 [force_import]
 enabled = true
+enforce = false
 ```
 
 Unknown keys still fail validation through `deny_unknown_fields`.
