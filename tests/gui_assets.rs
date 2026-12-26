@@ -288,6 +288,7 @@ fn js_requests_all_api_routes() {
         "/delete-file",
         "/api/poll/now",
         "/api/library/scan",
+        "/api/library/scan/status",
     ];
     for route in routes {
         assert!(

@@ -160,6 +160,7 @@ fn readme_documents_library_scan() {
         "## Library scan",
         "Scan library",
         "`POST /api/library/scan`",
+        "`GET /api/library/scan/status`",
         "`GET /api/v3/series`",
         "`GET /api/v3/episodefile?seriesId=<id>`",
         "`GET /api/v3/movie`",

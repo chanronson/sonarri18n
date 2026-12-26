@@ -236,36 +236,50 @@ sweep processes due `Pending` rows through `Engine::process_item`.
 ## 10. HTTP API and GUI
 
 Add authenticated, CSRF-protected route `POST /api/library/scan`. It takes
-no body and returns `202 Accepted`:
+no body, starts a background scan, and returns `202 Accepted`:
+
+```json
+{"started": true, "running": true}
+```
+
+A second request while a scan runs returns
+`202 {"started":false,"running":true}` without starting another scan.
+
+Add authenticated `GET /api/library/scan/status`:
 
 ```json
 {
-  "triggered": true,
-  "scanned": 12,
-  "created": 9,
-  "revived": 1,
-  "unchanged": 2,
-  "failed": 0,
-  "instances": [
-    {
-      "instance": "sonarr-main",
-      "kind": "sonarr",
-      "scanned": 8,
-      "created": 6,
-      "revived": 1,
-      "unchanged": 1,
-      "failed": 0,
-      "error": null
-    }
-  ]
+  "running": false,
+  "report": {
+    "scanned": 12,
+    "created": 9,
+    "revived": 1,
+    "unchanged": 2,
+    "failed": 0,
+    "instances": [
+      {
+        "instance": "sonarr-main",
+        "kind": "sonarr",
+        "scanned": 8,
+        "created": 6,
+        "revived": 1,
+        "unchanged": 1,
+        "failed": 0,
+        "error": null
+      }
+    ]
+  }
 }
 ```
 
+- While a scan runs, `running` is `true` and `report` is `null`.
+- `report` is `null` before the first scan or after a restart.
 - `error` is a redacted instance-level list/read failure string or `null`.
 - Per-file metadata failures increment `failed` and log a warning.
 - Instance failures do not stop other instances.
-- The poller trigger fires after the scan. Add the response field `triggered`
-  as `true`.
+- The poller trigger fires after the background scan completes.
+- The background task does not depend on the HTTP connection. A proxy timeout
+  does not cancel it.
 
 GUI additions:
 

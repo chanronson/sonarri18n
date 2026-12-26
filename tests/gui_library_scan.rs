@@ -346,6 +346,25 @@ fn cookie(token: &str) -> String {
     format!("sonarri18n_gui_session={token}")
 }
 
+async fn wait_scan_report(base: &str, token: &str) -> Value {
+    let client = reqwest::Client::new();
+    for _ in 0..200 {
+        let response = client
+            .get(format!("{base}/api/library/scan/status"))
+            .header("cookie", cookie(token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let body: Value = response.json().await.unwrap();
+        if body["running"] == false {
+            return body;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("library scan did not finish");
+}
+
 #[tokio::test]
 async fn scan_route_requires_auth_and_csrf() {
     let arr = Arc::new(ScriptedArr::new());
@@ -355,6 +374,12 @@ async fn scan_route_requires_auth_and_csrf() {
 
     let response = client
         .post(format!("{base}/api/library/scan"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+    let response = client
+        .get(format!("{base}/api/library/scan/status"))
         .send()
         .await
         .unwrap();
@@ -426,13 +451,18 @@ async fn scan_route_returns_counts_creates_rows_and_triggers_poller() {
         .unwrap();
     assert_eq!(response.status().as_u16(), 202);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["triggered"], true);
-    assert_eq!(body["scanned"], 2);
-    assert_eq!(body["created"], 2);
-    assert_eq!(body["revived"], 0);
-    assert_eq!(body["unchanged"], 0);
-    assert_eq!(body["failed"], 0);
-    let instances = body["instances"].as_array().unwrap();
+    assert_eq!(body["started"], true);
+    assert_eq!(body["running"], true);
+
+    let status = wait_scan_report(base, &token).await;
+    assert_eq!(status["running"], false);
+    let report = &status["report"];
+    assert_eq!(report["scanned"], 2);
+    assert_eq!(report["created"], 2);
+    assert_eq!(report["revived"], 0);
+    assert_eq!(report["unchanged"], 0);
+    assert_eq!(report["failed"], 0);
+    let instances = report["instances"].as_array().unwrap();
     assert_eq!(instances.len(), 2);
     let sonarr = instances
         .iter()
@@ -481,11 +511,13 @@ async fn scan_route_redacts_instance_error() {
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 202);
-    let text = response.text().await.unwrap();
+    let post_text = response.text().await.unwrap();
+    assert!(!post_text.contains(SONARR_KEY));
+    let status = wait_scan_report(base, &token).await;
+    let text = serde_json::to_string(&status).unwrap();
     assert!(text.contains("REDACTED"));
     assert!(!text.contains(SONARR_KEY));
-    let body: Value = serde_json::from_str(&text).unwrap();
-    assert!(body["instances"][0]["error"]
+    assert!(status["report"]["instances"][0]["error"]
         .as_str()
         .unwrap()
         .contains("REDACTED"));

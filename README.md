@@ -568,7 +568,9 @@ The handled-item memory does not survive a restart.
 
 The GUI header has a `Scan library` button.
 It calls `POST /api/library/scan` with a valid session and CSRF header.
-The endpoint returns `202` with scan counts and per-instance results.
+The endpoint starts a background scan and returns `202`.
+The GUI polls `GET /api/library/scan/status` and shows the summary when complete.
+A reverse proxy timeout does not cancel the server scan.
 The scan reads `GET /api/v3/series` to list Sonarr series.
 It reads `GET /api/v3/episodefile?seriesId=<id>` for each series.
 It reads `GET /api/v3/movie` to list Radarr movies.

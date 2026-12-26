@@ -1516,17 +1516,30 @@
       dom.scanLibraryBtn.disabled = true;
       setText(dom.libraryScanStatus, "Scanning library...");
       try {
-        const data = await api("/api/library/scan", { method: "POST" });
-        const summary = `Library scan: ${data.scanned || 0} scanned, ${data.created || 0} created, ${data.revived || 0} revived, ${data.unchanged || 0} unchanged, ${data.failed || 0} failed.`;
-        const errors = Array.isArray(data.instances)
-          ? data.instances
-              .filter((entry) => entry && typeof entry.error === "string" && entry.error)
-              .map((entry) => `${entry.instance}: ${entry.error}`)
-          : [];
-        if (errors.length > 0) {
-          setText(dom.libraryScanStatus, `${summary} Errors: ${errors.join("; ")}`);
+        await api("/api/library/scan", { method: "POST" });
+        let status = null;
+        while (true) {
+          status = await api("/api/library/scan/status");
+          if (!status.running) {
+            break;
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        }
+        const data = status.report;
+        if (!data) {
+          setText(dom.libraryScanStatus, "Library scan finished.");
         } else {
-          setText(dom.libraryScanStatus, summary);
+          const summary = `Library scan: ${data.scanned || 0} scanned, ${data.created || 0} created, ${data.revived || 0} revived, ${data.unchanged || 0} unchanged, ${data.failed || 0} failed.`;
+          const errors = Array.isArray(data.instances)
+            ? data.instances
+                .filter((entry) => entry && typeof entry.error === "string" && entry.error)
+                .map((entry) => `${entry.instance}: ${entry.error}`)
+            : [];
+          if (errors.length > 0) {
+            setText(dom.libraryScanStatus, `${summary} Errors: ${errors.join("; ")}`);
+          } else {
+            setText(dom.libraryScanStatus, summary);
+          }
         }
         await refreshActiveView(false);
       } catch (error) {

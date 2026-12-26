@@ -18,7 +18,7 @@ use crate::evidence::CheckMode;
 use crate::health::InstanceHealthState;
 use crate::instances::TestConnectionResult;
 use crate::lang::{normalise_config_language, ChineseFamily};
-use crate::library::scan_library;
+use crate::library::{scan_library, LibraryScanReport};
 use crate::live::{load_live_state, LiveState};
 use crate::redact::{redact, RedactSet};
 use crate::server::AppState;
@@ -36,7 +36,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::Notify;
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -46,12 +46,19 @@ const LOGO_WEBP: &[u8] = include_bytes!("assets/logo.webp");
 const RECENT_ACTIONS_LIMIT: u32 = 20;
 const ACTIONS_DEFAULT_LIMIT: u32 = 100;
 
+#[derive(Default)]
+pub struct LibraryScanRuntime {
+    pub running: bool,
+    pub report: Option<LibraryScanReport>,
+}
+
 pub struct GuiRuntime {
     pub auth: Arc<GuiAuth>,
     pub sessions: SessionStore,
     pub live: Arc<RwLock<LiveState>>,
     pub poll_trigger: Arc<Notify>,
     pub redactor: Arc<RedactSet>,
+    pub library_scan: Mutex<LibraryScanRuntime>,
 }
 
 pub fn runtime_from_config(
@@ -70,6 +77,7 @@ pub fn runtime_from_config(
         live,
         poll_trigger,
         redactor,
+        library_scan: Mutex::new(LibraryScanRuntime::default()),
     })))
 }
 
@@ -104,6 +112,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/poll/now", post(poll_now))
         .route("/api/library/scan", post(scan_library_now))
+        .route("/api/library/scan/status", get(scan_library_status))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1724,40 +1733,96 @@ async fn poll_now(
     Ok((StatusCode::ACCEPTED, Json(json!({"triggered": true}))))
 }
 
-async fn scan_library_now(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let (session, rt) = require_auth(&state, &headers, now_ms())?;
-    require_csrf(&rt, &headers, &session)?;
-    let report = scan_library(&state.engine, &rt.redactor, now_ms()).await;
-    state.poll_trigger.notify_one();
+fn library_scan_report_json(report: &LibraryScanReport, redactor: &RedactSet) -> Value {
     let instances: Vec<Value> = report
         .instances
-        .into_iter()
+        .iter()
         .map(|entry| {
             json!({
-                "instance": red_string(&entry.instance, &rt.redactor),
+                "instance": red_string(&entry.instance, redactor),
                 "kind": entry.kind,
                 "scanned": entry.scanned,
                 "created": entry.created,
                 "revived": entry.revived,
                 "unchanged": entry.unchanged,
                 "failed": entry.failed,
-                "error": entry.error.map(|error| red_string(&error, &rt.redactor)),
+                "error": entry.error.as_deref().map(|error| red_string(error, redactor)),
             })
         })
         .collect();
+    json!({
+        "scanned": report.scanned,
+        "created": report.created,
+        "revived": report.revived,
+        "unchanged": report.unchanged,
+        "failed": report.failed,
+        "instances": instances,
+    })
+}
+
+async fn scan_library_now(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (session, rt) = require_auth(&state, &headers, now_ms())?;
+    require_csrf(&rt, &headers, &session)?;
+    let already_running = {
+        let mut guard = rt
+            .library_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.running {
+            true
+        } else {
+            guard.running = true;
+            guard.report = None;
+            false
+        }
+    };
+    if already_running {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"started": false, "running": true})),
+        ));
+    }
+
+    let engine = state.engine.clone();
+    let redactor = rt.redactor.clone();
+    let trigger = state.poll_trigger.clone();
+    let rt_task = rt.clone();
+    tokio::spawn(async move {
+        let report = scan_library(&engine, &redactor, now_ms()).await;
+        {
+            let mut guard = rt_task
+                .library_scan
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.report = Some(report);
+            guard.running = false;
+        }
+        trigger.notify_one();
+    });
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({
-            "triggered": true,
-            "scanned": report.scanned,
-            "created": report.created,
-            "revived": report.revived,
-            "unchanged": report.unchanged,
-            "failed": report.failed,
-            "instances": instances,
-        })),
+        Json(json!({"started": true, "running": true})),
     ))
+}
+
+async fn scan_library_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let (_session, rt) = require_auth(&state, &headers, now_ms())?;
+    let guard = rt
+        .library_scan
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let report = guard
+        .report
+        .as_ref()
+        .map(|report| library_scan_report_json(report, &rt.redactor));
+    Ok(Json(json!({
+        "running": guard.running,
+        "report": report,
+    })))
 }
