@@ -306,3 +306,87 @@ fn strict_scripted_expected_never_matches_no_script_stream() {
         MatchClass::Match
     );
 }
+
+#[test]
+fn normalise_language_maps_legacy_and_bcp47_aliases() {
+    let aliases = [
+        ("no", "no"),
+        ("nor", "no"),
+        ("nb", "no"),
+        ("nob", "no"),
+        ("nn", "no"),
+        ("nno", "no"),
+        ("ro", "ro"),
+        ("ron", "ro"),
+        ("rum", "ro"),
+        ("fa", "fa"),
+        ("fas", "fa"),
+        ("per", "fa"),
+        ("cs", "cs"),
+        ("ces", "cs"),
+        ("cze", "cs"),
+        ("el", "el"),
+        ("ell", "el"),
+        ("gre", "el"),
+        ("he", "he"),
+        ("heb", "he"),
+        ("hu", "hu"),
+        ("hun", "hu"),
+    ];
+    for (alias, expected) in aliases {
+        assert_eq!(
+            normalise_language(alias, ChineseFamily::Macrolanguage, None).as_deref(),
+            Some(expected),
+            "alias={alias}"
+        );
+    }
+}
+
+#[test]
+fn language_matches_no_against_norwegian_aliases() {
+    for alias in ["nob", "nb", "nn", "nno", "nor", "no"] {
+        assert_eq!(
+            language_matches(
+                &"no".into(),
+                Some(&alias.to_string()),
+                ChineseFamily::Macrolanguage
+            ),
+            MatchClass::Match,
+            "alias={alias}"
+        );
+    }
+}
+
+#[test]
+fn normalise_config_language_accepts_new_codes_and_full_names() {
+    let accepted = [
+        ("no", "no"),
+        ("ro", "ro"),
+        ("fa", "fa"),
+        ("cs", "cs"),
+        ("el", "el"),
+        ("he", "he"),
+        ("hu", "hu"),
+        ("czech", "cs"),
+        ("greek", "el"),
+        ("hebrew", "he"),
+        ("hungarian", "hu"),
+        ("romanian", "ro"),
+        ("persian", "fa"),
+        ("farsi", "fa"),
+        ("norwegian bokmal", "no"),
+        ("norwegian bokmål", "no"),
+        ("norwegian nynorsk", "no"),
+    ];
+    for (input, expected) in accepted {
+        assert_eq!(
+            normalise_config_language(input, ChineseFamily::Macrolanguage).as_deref(),
+            Some(expected),
+            "input={input}"
+        );
+    }
+    assert_eq!(
+        normalise_config_language("xx", ChineseFamily::Macrolanguage),
+        None
+    );
+}
