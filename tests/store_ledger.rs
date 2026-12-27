@@ -864,6 +864,67 @@ async fn language_evidence_round_trip_and_migration() {
 }
 
 #[tokio::test]
+async fn record_file_check_updates_evidence_on_same_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.db");
+    let store = Store::open(&path).await.unwrap();
+    let now: i64 = 1_700_000_000_000;
+    let old_item = store
+        .upsert_item(&seed("old-check-key", 1, ItemState::DonePass), now)
+        .await
+        .unwrap();
+    let new_item = store
+        .upsert_item(&seed("new-check-key", 2, ItemState::DonePass), now)
+        .await
+        .unwrap();
+
+    let stale = FileCheckRow {
+        file_fingerprint: "L|refresh-fp".to_string(),
+        item_pk: old_item.pk,
+        verdict: Some(Verdict::Fail),
+        reason: Some(ReasonCode::Mismatch),
+        evidence_source: Some(EvidenceSource::None),
+        corroboration_json: Some("{\"stale\":true}".to_string()),
+        audio_json: "[]".to_string(),
+        subtitles_json: "[]".to_string(),
+        at: now,
+    };
+    store.record_file_check(&stale).await.unwrap();
+
+    let fresh = FileCheckRow {
+        file_fingerprint: "L|refresh-fp".to_string(),
+        item_pk: new_item.pk,
+        verdict: Some(Verdict::Pass),
+        reason: Some(ReasonCode::Ok),
+        evidence_source: Some(EvidenceSource::Probe),
+        corroboration_json: Some("{\"fresh\":true}".to_string()),
+        audio_json: "[\"ja\"]".to_string(),
+        subtitles_json: "[\"en\"]".to_string(),
+        at: now + 50,
+    };
+    store.record_file_check(&fresh).await.unwrap();
+
+    assert!(store
+        .list_file_checks(old_item.pk)
+        .await
+        .unwrap()
+        .is_empty());
+    let checks = store.list_file_checks(new_item.pk).await.unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0], fresh);
+
+    let raw = raw_pool(&path).await;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM file_checks WHERE file_fingerprint='L|refresh-fp'",
+    )
+    .fetch_one(&raw)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    raw.close().await;
+}
+
+#[tokio::test]
 async fn language_evidence_migrates_pre_0005_ledger_with_old_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("old.db");

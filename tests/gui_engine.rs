@@ -13,7 +13,7 @@ use sonarri18n::engine::{
     derive_languages, derive_languages_with_live, resolve_check_mode, resolve_check_mode_with_live,
     DerivationInput, DownloadPayload, Engine, EngineError,
 };
-use sonarri18n::evidence::{CheckMode, ReasonCode, Verdict};
+use sonarri18n::evidence::{CheckMode, EvidenceSource, ReasonCode, Verdict};
 use sonarri18n::lang::language_map_from_entries;
 use sonarri18n::lang::ChineseFamily;
 use sonarri18n::library::LibraryQueueOutcome;
@@ -21,8 +21,8 @@ use sonarri18n::live::{load_live_state, LiveOverrides, LiveState};
 use sonarri18n::probe::ProbeService;
 use sonarri18n::redact::RedactSet;
 use sonarri18n::store::{
-    make_item_key, ActionOutcome, GuiOverrideWrite, ItemRow, ItemState, RemediationStep, Store,
-    StoreError,
+    make_item_key, ActionOutcome, FileCheckRow, GuiOverrideWrite, ItemRow, ItemState,
+    RemediationStep, Store, StoreError,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -826,6 +826,41 @@ async fn accept_persists_multiple_audio_and_subtitle_codes_in_stream_order() {
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].audio_json, item.audio_json);
     assert_eq!(checks[0].subtitles_json, item.subtitles_json);
+}
+
+#[tokio::test]
+async fn gui_recheck_refreshes_stale_file_check_on_same_fingerprint() {
+    let rig = Rig::new(EngineMode::DryRun, |_| {}).await;
+    let p = rig.payload(7, &[1], "dl-1");
+    rig.engine.queue_library_file(&p, NOW).await.unwrap();
+    let item = rig.item(&p.item_key).await;
+    let fingerprint = item.file_fingerprint.clone().unwrap();
+
+    let stale = FileCheckRow {
+        file_fingerprint: fingerprint.clone(),
+        item_pk: item.pk,
+        verdict: Some(Verdict::Pass),
+        reason: Some(ReasonCode::Ok),
+        evidence_source: Some(EvidenceSource::None),
+        corroboration_json: Some("{\"stale\":true}".to_string()),
+        audio_json: "[]".to_string(),
+        subtitles_json: "[]".to_string(),
+        at: NOW - 1_000,
+    };
+    rig.store.record_file_check(&stale).await.unwrap();
+
+    rig.engine.gui_recheck(&p.item_key, NOW + 10).await.unwrap();
+    let row = rig.item(&p.item_key).await;
+    let checks = rig.store.list_file_checks(row.pk).await.unwrap();
+    let matching: Vec<_> = checks
+        .iter()
+        .filter(|check| check.file_fingerprint == fingerprint)
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].audio_json, "[\"ja\"]");
+    assert_eq!(matching[0].verdict, row.verdict);
+    assert_eq!(matching[0].verdict, Some(Verdict::Fail));
+    assert_eq!(matching[0].at, NOW + 10);
 }
 
 #[tokio::test]
