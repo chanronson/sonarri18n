@@ -307,6 +307,68 @@ async fn nondefault_only_audio_with_require_default_is_unknown_und_only() {
 }
 
 #[tokio::test]
+async fn probe_cache_hit_canonicalizes_legacy_language_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let media_dir = dir.path().join("media");
+    std::fs::create_dir(&media_dir).unwrap();
+    let media_file = media_dir.join("Show.mkv");
+    std::fs::write(&media_file, b"legacy").unwrap();
+
+    let script = write_script(
+        dir.path(),
+        "legacy-ffprobe.sh",
+        "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo \"ffprobe version 1.0\"; exit 0; fi\ncat <<'EOF'\n{\"streams\":[{\"codec_type\":\"audio\",\"tags\":{\"language\":\"eng\"},\"disposition\":{\"default\":1,\"forced\":0,\"hearing_impaired\":0,\"comment\":0}}]}\nEOF\n",
+    );
+    let svc = service(
+        ProbeConfig::default(),
+        LanguageConfig::default(),
+        path_map(&[("/tv", media_dir.to_str().unwrap())]),
+        Some(script),
+    );
+    let cache = std::sync::Arc::new(MemoryCache::new());
+    let cache_port: std::sync::Arc<dyn ProbeCache> = cache.clone();
+
+    let first = svc
+        .inspect(
+            Some(cache_port.clone()),
+            "/tv/Show.mkv",
+            None,
+            &expected(&["en"]),
+            CheckMode::Any,
+            None,
+        )
+        .await;
+    assert_eq!(first.verdict, Verdict::Pass);
+    assert_eq!(cache.puts.load(Ordering::SeqCst), 1);
+
+    {
+        let mut inner = cache.inner.lock().unwrap();
+        let cached = inner.values_mut().next().expect("cached outcome");
+        cached.audio = vec!["nob".to_string()];
+        cached.subtitles = vec!["cze".to_string()];
+        cached.verdict = Verdict::Fail;
+        cached.reason = ReasonCode::Mismatch;
+    }
+
+    let second = svc
+        .inspect(
+            Some(cache_port),
+            "/tv/Show.mkv",
+            None,
+            &expected(&["no"]),
+            CheckMode::Any,
+            None,
+        )
+        .await;
+    assert_eq!(second.audio, vec!["no".to_string()]);
+    assert_eq!(second.subtitles, vec!["cs".to_string()]);
+    assert_eq!(second.verdict, Verdict::Pass);
+    assert_eq!(second.reason, ReasonCode::Ok);
+    assert_eq!(cache.gets.load(Ordering::SeqCst), 2);
+    assert_eq!(cache.puts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn probe_cache_hit_skips_ffprobe_and_stale_key_reprobes() {
     let dir = tempfile::tempdir().unwrap();
     let media_dir = dir.path().join("media");
