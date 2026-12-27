@@ -17,7 +17,7 @@ use crate::engine::{EngineError, ProcessResult};
 use crate::evidence::CheckMode;
 use crate::health::InstanceHealthState;
 use crate::instances::TestConnectionResult;
-use crate::lang::{normalise_config_language, ChineseFamily};
+use crate::lang::{normalise_config_language, normalise_language, ChineseFamily};
 use crate::library::{scan_library, LibraryScanReport};
 use crate::live::{load_live_state, LiveState};
 use crate::redact::{redact, RedactSet};
@@ -256,16 +256,32 @@ fn store_error(rt: &GuiRuntime, error: impl std::fmt::Display) -> ApiError {
     ApiError::internal(&rt.redactor, format!("store error: {error}"))
 }
 
-fn red_languages(raw: &str, field: &str, redactor: &RedactSet) -> Result<Vec<String>, ApiError> {
+fn red_languages(
+    raw: &str,
+    field: &str,
+    redactor: &RedactSet,
+    family: ChineseFamily,
+) -> Result<Vec<String>, ApiError> {
     let codes: Vec<String> = serde_json::from_str(raw)
         .map_err(|error| ApiError::internal(redactor, format!("invalid {field}: {error}")))?;
     Ok(codes
         .into_iter()
-        .map(|code| red_string(&code, redactor))
+        .map(|code| {
+            let redacted = red_string(&code, redactor);
+            if redacted != code {
+                return redacted;
+            }
+            let canonical = normalise_language(&code, family, None).unwrap_or(code);
+            red_string(&canonical, redactor)
+        })
         .collect())
 }
 
-fn item_view(row: &ItemRow, redactor: &RedactSet) -> Result<ItemView, ApiError> {
+fn item_view(
+    row: &ItemRow,
+    redactor: &RedactSet,
+    family: ChineseFamily,
+) -> Result<ItemView, ApiError> {
     Ok(ItemView {
         item_key: red_string(&row.item_key, redactor),
         instance: red_string(&row.instance, redactor),
@@ -278,9 +294,9 @@ fn item_view(row: &ItemRow, redactor: &RedactSet) -> Result<ItemView, ApiError> 
         verdict: row.verdict.as_ref().map(enum_string),
         reason: row.reason.as_ref().map(enum_string),
         evidence_source: row.evidence_source.as_ref().map(enum_string),
-        expected: red_languages(&row.expected_json, "expected_json", redactor)?,
-        audio: red_languages(&row.audio_json, "audio_json", redactor)?,
-        subtitles: red_languages(&row.subtitles_json, "subtitles_json", redactor)?,
+        expected: red_languages(&row.expected_json, "expected_json", redactor, family)?,
+        audio: red_languages(&row.audio_json, "audio_json", redactor, family)?,
+        subtitles: red_languages(&row.subtitles_json, "subtitles_json", redactor, family)?,
         check_mode: enum_string(&row.check_mode),
         probe_retries: row.probe_retries,
         remediation_attempts: row.remediation_attempts,
@@ -292,15 +308,19 @@ fn item_view(row: &ItemRow, redactor: &RedactSet) -> Result<ItemView, ApiError> 
     })
 }
 
-fn file_check_view(row: &FileCheckRow, redactor: &RedactSet) -> Result<FileCheckView, ApiError> {
+fn file_check_view(
+    row: &FileCheckRow,
+    redactor: &RedactSet,
+    family: ChineseFamily,
+) -> Result<FileCheckView, ApiError> {
     Ok(FileCheckView {
         file_fingerprint: red_string(&row.file_fingerprint, redactor),
         verdict: row.verdict.as_ref().map(enum_string),
         reason: row.reason.as_ref().map(enum_string),
         evidence_source: row.evidence_source.as_ref().map(enum_string),
         corroboration_json: red_opt(row.corroboration_json.clone(), redactor),
-        audio: red_languages(&row.audio_json, "audio_json", redactor)?,
-        subtitles: red_languages(&row.subtitles_json, "subtitles_json", redactor)?,
+        audio: red_languages(&row.audio_json, "audio_json", redactor, family)?,
+        subtitles: red_languages(&row.subtitles_json, "subtitles_json", redactor, family)?,
         at: row.at,
     })
 }
@@ -586,9 +606,10 @@ async fn list_items(
         .list_items_filtered(&filter)
         .await
         .map_err(|error| store_error(&rt, error))?;
+    let family = effective_language_family(&state);
     let mut items = Vec::with_capacity(rows.len());
     for row in &rows {
-        items.push(item_view(row, &rt.redactor)?);
+        items.push(item_view(row, &rt.redactor, family)?);
     }
     Ok(Json(json!({"items": items, "total": total})))
 }
@@ -615,16 +636,17 @@ async fn item_detail(
         .list_actions(row.pk)
         .await
         .map_err(|error| store_error(&rt, error))?;
+    let family = effective_language_family(&state);
     let files: Vec<FileCheckView> = files
         .iter()
-        .map(|check| file_check_view(check, &rt.redactor))
+        .map(|check| file_check_view(check, &rt.redactor, family))
         .collect::<Result<Vec<_>, _>>()?;
     let actions: Vec<ActionView> = actions
         .iter()
         .map(|action| action_view(action, &rt.redactor))
         .collect();
     Ok(Json(json!({
-        "item": item_view(&row, &rt.redactor)?,
+        "item": item_view(&row, &rt.redactor, family)?,
         "files": files,
         "actions": actions,
     })))
@@ -1669,8 +1691,9 @@ async fn item_action_payload(
             })
         })
         .collect();
+    let family = effective_language_family(state);
     Ok(json!({
-        "item": item_view(&row, &rt.redactor)?,
+        "item": item_view(&row, &rt.redactor, family)?,
         "notifications": notifications,
     }))
 }

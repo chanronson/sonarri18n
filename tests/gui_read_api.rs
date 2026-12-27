@@ -653,6 +653,81 @@ async fn items_filter_pagination_and_detail() {
 }
 
 #[tokio::test]
+async fn language_evidence_canonicalizes_legacy_codes() {
+    let live = Arc::new(RwLock::new(LiveState::default()));
+    let (server, store) = start_server(live, config(), env()).await;
+    let base = &server.base_url;
+    let now = 1_700_000_000_000;
+    let key = make_item_key("sonarr-main", InstanceKind::Sonarr, 104, &[4]);
+    let seed = seed(
+        &key,
+        "sonarr-main",
+        InstanceKind::Sonarr,
+        104,
+        "Legacy Languages",
+        ItemState::DonePass,
+        Some(Verdict::Pass),
+        r#"["no"]"#,
+    );
+    let mut row = store.upsert_item(&seed, now).await.unwrap();
+    row.audio_json = r#"["nob"]"#.to_string();
+    row.subtitles_json = r#"["cze","nob"]"#.to_string();
+    store.save_item(&row, now + 1).await.unwrap();
+    store
+        .record_file_check(&FileCheckRow {
+            file_fingerprint: "L|legacy-langs".to_string(),
+            item_pk: row.pk,
+            verdict: Some(Verdict::Pass),
+            reason: Some(ReasonCode::Ok),
+            evidence_source: Some(EvidenceSource::Probe),
+            corroboration_json: None,
+            audio_json: r#"["nob"]"#.to_string(),
+            subtitles_json: r#"["cze","nob"]"#.to_string(),
+            at: now + 2,
+        })
+        .await
+        .unwrap();
+
+    let (token, _csrf) = login(base).await;
+    let cookie = format!("sonarri18n_gui_session={token}");
+    let client = reqwest::Client::new();
+    let page: Value = client
+        .get(format!("{base}/api/items?limit=10&offset=0"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let view = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["item_key"] == key)
+        .unwrap();
+    assert_eq!(view["expected"], serde_json::json!(["no"]));
+    assert_eq!(view["audio"], serde_json::json!(["no"]));
+    assert_eq!(view["subtitles"], serde_json::json!(["cs", "no"]));
+
+    let detail: Value = client
+        .get(format!("{base}/api/items/{}", encode_segment(&key)))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["item"]["expected"], serde_json::json!(["no"]));
+    assert_eq!(detail["item"]["audio"], serde_json::json!(["no"]));
+    assert_eq!(detail["item"]["subtitles"], serde_json::json!(["cs", "no"]));
+    let file = &detail["files"][0];
+    assert_eq!(file["audio"], serde_json::json!(["no"]));
+    assert_eq!(file["subtitles"], serde_json::json!(["cs", "no"]));
+}
+
+#[tokio::test]
 async fn language_evidence_redacts_configured_secrets() {
     let live = Arc::new(RwLock::new(LiveState::default()));
     let (server, store) = start_server(live, config(), env()).await;

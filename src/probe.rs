@@ -52,6 +52,22 @@ impl ProbeCacheKey {
     }
 }
 
+fn canonicalize_cached_languages(
+    codes: Vec<LangCode>,
+    family: ChineseFamily,
+    language_map: Option<&LanguageMap>,
+) -> Vec<LangCode> {
+    let mut canonical = Vec::with_capacity(codes.len());
+    for code in codes {
+        let mapped =
+            normalise_language(&code, family, language_map).unwrap_or_else(|| code.clone());
+        if !canonical.contains(&mapped) {
+            canonical.push(mapped);
+        }
+    }
+    canonical
+}
+
 fn verdict_reason(verdict: Verdict) -> ReasonCode {
     match verdict {
         Verdict::Pass => ReasonCode::Ok,
@@ -663,9 +679,20 @@ impl ProbeService {
         if let Some(cache) = cache.as_ref() {
             match cache.probe_cache_get(&cache_key).await {
                 Ok(Some(mut outcome)) => {
-                    // The cache key covers file identity only. Re-evaluate
-                    // the cached stream languages against the current
-                    // expected set and check mode so live overrides apply.
+                    // The cache key covers file identity only. Canonicalise
+                    // legacy cached codes, then re-evaluate the stream
+                    // languages against the current expected set and check
+                    // mode so live overrides apply.
+                    outcome.audio = canonicalize_cached_languages(
+                        outcome.audio,
+                        snapshot.chinese_family,
+                        language_map,
+                    );
+                    outcome.subtitles = canonicalize_cached_languages(
+                        outcome.subtitles,
+                        snapshot.chinese_family,
+                        language_map,
+                    );
                     let verdict = evaluate_verdict(
                         &outcome.audio,
                         &outcome.subtitles,
